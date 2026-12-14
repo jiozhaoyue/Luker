@@ -22,6 +22,7 @@ import {
     getVectorConfigFromSettings,
     validateVectorConfig,
 } from './vector-index.js';
+import { isStrictAbortError, throwIfAborted } from '../../lib/abort-utils.js';
 
 const MODULE_NAME = 'memory_graph';
 
@@ -29,18 +30,6 @@ const MODULE_NAME = 'memory_graph';
 // resolve to a schema type. Kept as one bucket so no candidate is silently
 // dropped just because its type is unknown.
 const UNKNOWN_TYPE = '__unknown__';
-
-function isAbortError(error) {
-    return error?.name === 'AbortError';
-}
-
-function throwIfAborted(signal) {
-    if (signal?.aborted) {
-        const err = new Error('RAG recall aborted');
-        err.name = 'AbortError';
-        throw err;
-    }
-}
 
 export function normalizeQueryText(value) {
     return String(value ?? '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
@@ -63,6 +52,7 @@ export function hasRecallableNodes(store) {
 function createEmptyMeta() {
     return {
         vectorHits: 0,
+        excludedHits: 0,
         finalCount: 0,
         rerankApplied: false,
         rewriteApplied: false,
@@ -167,7 +157,7 @@ async function rerankBucket(query, bucket, rerankProfile, settings, store, signa
         bucketMeta.rerankApplied = true;
         return bucket;
     } catch (err) {
-        if (isAbortError(err)) throw err;
+        if (isStrictAbortError(err)) throw err;
         console.warn(`[${MODULE_NAME}] Rerank failed for bucket, falling back to vector order`, err);
         bucketMeta.skipReasons.push('Rerank failed, fell back to vector order');
         return bucket;
@@ -209,8 +199,13 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
         rewrittenQuery = null,
         perTypeK = null,
         defaultPerTypeK = null,
+        excludeNodeIds = null,
         signal = null,
     } = options;
+
+    const excludeSet = excludeNodeIds instanceof Set
+        ? excludeNodeIds
+        : new Set(excludeNodeIds || []);
 
     const meta = createEmptyMeta();
     const timings = {};
@@ -246,7 +241,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
 
     // Vector pre-filter — auto-lift topK so per-type quotas can fill.
     const effectiveTopK = computeEffectiveVectorTopK(vectorTopK, perTypeK, defaultPerTypeK, maxResults);
-    throwIfAborted(signal);
+    throwIfAborted(signal, 'RAG recall aborted');
     const tVec = performance.now();
     let vectorHits = [];
     try {
@@ -256,10 +251,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
             signal,
         });
     } catch (err) {
-        // Vector / embedding failures are not recall results. Propagate them
-        // so the caller can surface the failure and skip caching instead of
-        // treating an empty candidate list as a successful empty selection.
-        if (isAbortError(err)) throw err;
+        if (isStrictAbortError(err)) throw err;
         console.warn(`[${MODULE_NAME}] Vector search failed`, err);
         throw err;
     }
@@ -267,10 +259,16 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
     meta.vectorHits = vectorHits.length;
 
     // Filter out hits pointing at nodes not in the store (stale index rows).
+    // Also drop nodes the caller has already ruled out (always-inject set,
+    // recent raw-dialogue window) BEFORE per-type quotas slice each bucket.
+    // Filtering after the slice would let excluded nodes occupy quota slots
+    // and leave a type with zero selectable candidates even though lower-
+    // ranked selectable leaves exist.
     const scored = [];
     for (const hit of vectorHits) {
         const nodeId = String(hit.nodeId || '').trim();
         if (!nodeId || !store?.nodes?.[nodeId]) continue;
+        if (excludeSet.has(nodeId)) continue;
         scored.push({
             nodeId,
             nodeType: '', // filled in by bucketByType
@@ -279,6 +277,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
             finalScore: Number(hit.score) || 0,
         });
     }
+    meta.excludedHits = vectorHits.length - scored.length;
 
     // If neither perTypeK nor defaultPerTypeK is provided, run the legacy
     // single-pool path: no bucketing, one rerank call (if enabled), trim to
@@ -291,7 +290,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
     if (!bucketingConfigured) {
         let candidates = scored;
         if (useRerank && rerankProfile && candidates.length > 0) {
-            throwIfAborted(signal);
+            throwIfAborted(signal, 'RAG recall aborted');
             const tRerank = performance.now();
             const legacyBucketMeta = createBucketMeta();
             candidates = await rerankBucket(effectiveQuery, candidates, rerankProfile, settings, store, signal, legacyBucketMeta);
@@ -326,7 +325,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
         let capped = bucket.slice(0, quota);
 
         if (useRerank && rerankProfile && capped.length > 0) {
-            throwIfAborted(signal);
+            throwIfAborted(signal, 'RAG recall aborted');
             const tRerank = performance.now();
             capped = await rerankBucket(effectiveQuery, capped, rerankProfile, settings, store, signal, bucketMeta);
             tRerankTotal += performance.now() - tRerank;

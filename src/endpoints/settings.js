@@ -3,28 +3,58 @@ import path from 'node:path';
 
 import express from 'express';
 import _ from 'lodash';
+import bytes from 'bytes';
 
-import { getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
+import { createDrainingThrottle, getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
 import { getAllUserHandles, getUserDirectories } from '../users.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
 import { getSettingsRepo, getPresetRepo, getNamedDocRepo, getWorldInfoRepo } from '../storage/index.js';
 import { applyJsonPatch } from '../storage/repositories/json-patch.js';
-import { NotFoundError, PatchTestFailedError, PatchMissingParentError, UnsupportedPatchOpError } from '../storage/errors.js';
+import { ConflictError, NotFoundError, PatchTestFailedError, PatchMissingParentError, StorageReadOnlyError, UnsupportedPatchOpError } from '../storage/errors.js';
 import { buildSettingsFieldStructure, decodeResourcePointer } from '../../public/scripts/util/resource-fields.js';
-import { createPrivateRepresentation, sendJsonResource, sendPrivateRepresentation, sendResourceReadError } from '../http-resource-cache.js';
+import { resolveJsonResourceRepresentation, sendPrivateRepresentation, sendResourceReadError } from '../http-resource-cache.js';
+import { getBuiltinTheme, isBuiltinThemeName, listBuiltinThemeNames, listBuiltinThemes, stripInternalThemeFields } from '../themes/builtin-themes.js';
+import { ensureLegacyThemesMigrated, invalidateLegacyThemeMigration } from '../themes/theme-migration.js';
 
 const ENABLE_EXTENSIONS = !!getConfigValue('extensions.enabled', true, 'boolean');
 const ENABLE_EXTENSIONS_AUTO_UPDATE = !!getConfigValue('extensions.autoUpdate', true, 'boolean');
 const ENABLE_ACCOUNTS = !!getConfigValue('enableUserAccounts', false, 'boolean');
 
+/**
+ * Resolves the client-side gzip request compression policy from config.yaml.
+ * Read dynamically so config overrides in tests and restarts stay consistent.
+ * @returns {{ enabled: boolean, minPayloadSize: number, maxPayloadSize: number, timeout: number }}
+ */
+export function getRequestCompressionConfig() {
+    const enabled = !!getConfigValue('performance.requestCompression.enabled', false, 'boolean');
+    const rawMin = getConfigValue('performance.requestCompression.minPayloadSize', '256kb');
+    const rawMax = getConfigValue('performance.requestCompression.maxPayloadSize', '8mb');
+    const parsedMin = typeof rawMin === 'number' ? rawMin : bytes.parse(String(rawMin));
+    const parsedMax = typeof rawMax === 'number' ? rawMax : bytes.parse(String(rawMax));
+    const parsedTimeout = Number(getConfigValue('performance.requestCompression.timeout', 4000, 'number'));
+    return {
+        enabled,
+        minPayloadSize: Number.isFinite(parsedMin) && parsedMin >= 0 ? parsedMin : 262144,
+        maxPayloadSize: Number.isFinite(parsedMax) && parsedMax >= 0 ? parsedMax : 8388608,
+        timeout: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 4000,
+    };
+}
+
 // 10 minutes
 const AUTOSAVE_INTERVAL = 10 * 60 * 1000;
 
 /**
- * Map of functions to trigger settings autosave for a user.
- * @type {Map<string, function>}
+ * Autosave work belonging to a user data root and its storage repository.
+ * @type {Map<string, {run: () => void, flush: () => void, finish: () => Promise<void>}>}
  */
 const AUTOSAVE_FUNCTIONS = new Map();
+
+/**
+ * Active flush promises keyed by user data root so concurrent flush callers
+ * still wait for retiring backups without re-exposing the retiring throttle.
+ * @type {Map<string, Promise<void>>}
+ */
+const ACTIVE_FLUSHES = new Map();
 
 /**
  * Triggers autosave for a user every 10 minutes.
@@ -33,17 +63,60 @@ const AUTOSAVE_FUNCTIONS = new Map();
  * @returns {void}
  */
 function triggerAutoSave(handle, userDirectories) {
-    if (!AUTOSAVE_FUNCTIONS.has(handle)) {
-        const throttledAutoSave = _.throttle(
-            () => { backupUserSettings(handle, userDirectories, true).catch((err) => console.error('autosave failed:', err)); },
-            AUTOSAVE_INTERVAL,
-        );
-        AUTOSAVE_FUNCTIONS.set(handle, throttledAutoSave);
+    let entry = AUTOSAVE_FUNCTIONS.get(userDirectories.root);
+    if (!entry) {
+        const directories = { root: userDirectories.root, backups: userDirectories.backups };
+        const failures = [];
+        let pendingWork = Promise.resolve();
+        const throttle = createDrainingThrottle(() => {
+            pendingWork = pendingWork.then(() => backupUserSettings(handle, directories, true)).catch(error => {
+                failures.push(error);
+                console.error(`Settings autosave failed at ${directories.root}:`, error);
+            });
+        }, AUTOSAVE_INTERVAL);
+        entry = {
+            ...throttle,
+            finish: async () => {
+                await pendingWork;
+                if (failures.length === 1) throw failures[0];
+                if (failures.length > 1) throw new globalThis.AggregateError(failures, `Settings autosaves failed at ${directories.root}`);
+            },
+        };
+        AUTOSAVE_FUNCTIONS.set(directories.root, entry);
     }
+    entry.run();
+}
 
-    const functionToCall = AUTOSAVE_FUNCTIONS.get(handle);
-    if (functionToCall && typeof functionToCall === 'function') {
-        functionToCall();
+/**
+ * Cancels the root's autosave timer and joins its admitted and pending writes.
+ * @param {string} userRoot User data root being closed
+ * @returns {Promise<void>}
+ */
+export async function flushSettingsBackups(userRoot) {
+    const entry = AUTOSAVE_FUNCTIONS.get(userRoot);
+    if (!entry) {
+        const activeFlush = ACTIVE_FLUSHES.get(userRoot);
+        if (activeFlush) {
+            await activeFlush;
+        }
+        return;
+    }
+    // Detach before flushing so a concurrent triggerAutoSave creates a fresh
+    // tracked entry rather than re-arming a timer on this retiring instance.
+    AUTOSAVE_FUNCTIONS.delete(userRoot);
+    entry.flush();
+    const previousFlush = ACTIVE_FLUSHES.get(userRoot);
+    const finishPromise = entry.finish();
+    const combined = previousFlush
+        ? Promise.allSettled([previousFlush, finishPromise]).then(() => finishPromise)
+        : finishPromise;
+    ACTIVE_FLUSHES.set(userRoot, combined);
+    try {
+        await combined;
+    } finally {
+        if (ACTIVE_FLUSHES.get(userRoot) === combined) {
+            ACTIVE_FLUSHES.delete(userRoot);
+        }
     }
 }
 
@@ -69,12 +142,6 @@ function retainSelectedPresetContents(fileContents, fileNames, selectedName) {
 // body instead of every body.
 async function presetsFromRepo(handle, apiId, { includeContents = true, selectedName = '' } = {}) {
     const repo = getPresetRepo();
-    const entries = await repo.list(handle, apiId);
-    const fileNames = entries
-        .map((entry) => entry?.key?.name)
-        .filter((name) => typeof name === 'string' && name.length > 0)
-        .sort((a, b) => a.localeCompare(b));
-
     if (includeContents) {
         const docs = await repo.listWithDocs(handle, apiId);
         return {
@@ -82,6 +149,12 @@ async function presetsFromRepo(handle, apiId, { includeContents = true, selected
             fileNames: docs.map((entry) => entry.name),
         };
     }
+
+    const entries = await repo.list(handle, apiId);
+    const fileNames = entries
+        .map((entry) => entry?.key?.name)
+        .filter((name) => typeof name === 'string' && name.length > 0)
+        .sort((a, b) => a.localeCompare(b));
 
     const fileContents = await Promise.all(fileNames.map(async (name) => {
         if (name !== selectedName) {
@@ -115,6 +188,117 @@ async function namedDocsFromRepo(handle, bucket) {
     });
 }
 
+async function loadThemesForSettings(handle, { includeContents = true, selectedThemeName = '', selectedThemeSource = undefined } = {}) {
+    const builtinNames = listBuiltinThemeNames();
+    const builtinSet = new Set(builtinNames);
+    const normalizedSource = selectedThemeSource === 'builtin' || selectedThemeSource === 'user'
+        ? selectedThemeSource
+        : undefined;
+
+    if (includeContents) {
+        const builtinThemes = listBuiltinThemes();
+        const userThemes = await namedDocsFromRepo(handle, 'themes');
+        const userNameSet = new Set();
+        const combined = [];
+        for (const userTheme of userThemes) {
+            if (userTheme?.name) {
+                const cleanUserTheme = stripInternalThemeFields(userTheme);
+                userNameSet.add(userTheme.name);
+                // Preserve exact user doc shape when non-colliding (legacy callers
+                // expect unmodified user docs), while tagging colliding entries so
+                // consumers can distinguish user vs built-in explicitly.
+                if (builtinSet.has(userTheme.name)) {
+                    combined.push({ ...cleanUserTheme, source: 'user', builtin: false });
+                } else {
+                    combined.push(cleanUserTheme);
+                }
+            }
+        }
+        for (const builtinTheme of builtinThemes) {
+            combined.push({ ...builtinTheme, source: 'builtin', builtin: true });
+        }
+        combined.sort((a, b) => {
+            const cmp = a.name.localeCompare(b.name);
+            if (cmp !== 0) return cmp;
+            return (a.builtin ? 1 : 0) - (b.builtin ? 1 : 0);
+        });
+        const userNames = [...userNameSet].sort((a, b) => a.localeCompare(b));
+        const allNames = [...new Set([...builtinNames, ...userNames])].sort((a, b) => a.localeCompare(b));
+        return {
+            themes: combined,
+            theme_directory: { names: allNames, builtin: builtinNames, user: userNames },
+        };
+    }
+
+    const userEntries = await getNamedDocRepo().list(handle, 'themes');
+    const userNameSet = new Set();
+    for (const entry of userEntries) {
+        const name = entry?.key?.name;
+        if (typeof name === 'string' && name.length > 0) {
+            userNameSet.add(name);
+        }
+    }
+    const userNames = [...userNameSet].sort((a, b) => a.localeCompare(b));
+    const allNames = [...new Set([...builtinNames, ...userNames])].sort((a, b) => a.localeCompare(b));
+
+    let selectedDoc = null;
+    let resolvedSelectedSource = null;
+    if (typeof selectedThemeName === 'string' && selectedThemeName) {
+        // Honor explicit theme_source first, and fall back to the remaining
+        // source when a formerly colliding copy no longer exists.
+        const candidateSources = normalizedSource === 'builtin'
+            ? ['builtin', 'user']
+            : ['user', 'builtin'];
+
+        for (const candidateSource of candidateSources) {
+            if (candidateSource === 'user' && userNameSet.has(selectedThemeName)) {
+                const readResult = await getNamedDocRepo().read(handle, 'themes', selectedThemeName);
+                if (readResult.exists && !readResult.valid) {
+                    // Do not silently hide a corrupt user theme behind a built-in one.
+                    break;
+                }
+                const raw = readResult.exists && readResult.valid ? readResult.value : null;
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    const clean = stripInternalThemeFields(raw);
+                    const stamped = typeof clean.name === 'string' && clean.name ? clean : { ...clean, name: selectedThemeName };
+                    selectedDoc = { ...stamped, source: 'user', builtin: false };
+                    resolvedSelectedSource = 'user';
+                    break;
+                }
+            } else if (candidateSource === 'builtin' && isBuiltinThemeName(selectedThemeName)) {
+                const builtin = getBuiltinTheme(selectedThemeName);
+                if (builtin) {
+                    selectedDoc = { ...builtin, source: 'builtin', builtin: true };
+                    resolvedSelectedSource = 'builtin';
+                    break;
+                }
+            }
+        }
+    }
+
+    const themes = [];
+    for (const name of allNames) {
+        if (userNameSet.has(name)) {
+            if (selectedDoc && name === selectedThemeName && resolvedSelectedSource === 'user') {
+                themes.push(selectedDoc);
+            } else {
+                themes.push({ name, source: 'user', builtin: false, _summary: true });
+            }
+        }
+        if (builtinSet.has(name)) {
+            if (selectedDoc && name === selectedThemeName && resolvedSelectedSource === 'builtin') {
+                themes.push(selectedDoc);
+            } else {
+                themes.push({ name, source: 'builtin', builtin: true, _summary: true });
+            }
+        }
+    }
+    return {
+        themes,
+        theme_directory: { names: allNames, builtin: builtinNames, user: userNames },
+    };
+}
+
 async function loadOrInitializeSettings(request) {
     const handle = request.user.profile.handle;
     let parsedSettings = await getSettingsRepo().get(handle);
@@ -133,16 +317,63 @@ async function loadOrInitializeSettings(request) {
             await getSettingsRepo().save(handle, parsedSettings);
         }
     }
-    return parsedSettings;
+    await ensureLegacyThemesMigrated(handle);
+    const migrated = await getSettingsRepo().get(handle);
+    return migrated ?? parsedSettings;
 }
 
-export async function buildSettingsResponse(request, { includePresetContents = true, includeQuickReplyPresets = true } = {}) {
+async function loadOrInitializeSettingsReadEntry(request) {
+    const handle = request.user.profile.handle;
+    await ensureLegacyThemesMigrated(handle);
+    const existing = await getSettingsRepo().read(handle);
+    if (existing.exists) {
+        return { document: existing.value, cacheEntry: existing.cacheEntry ?? null };
+    }
+    const document = await loadOrInitializeSettings(request);
+    return { document, cacheEntry: null };
+}
+
+function buildSettingsDirectoryRepresentation({ account, document, cacheEntry }) {
+    const derivedKey = `settings-fields-dir:${account}`;
+    if (cacheEntry?.derived instanceof Map) {
+        const cached = cacheEntry.derived.get(derivedKey);
+        if (cached) {
+            return cached;
+        }
+    }
+    const { containers, values } = buildSettingsFieldStructure(document);
+    const fields = [...values.keys()]
+        .sort((a, b) => a.localeCompare(b))
+        .map((fieldPath) => ({
+            path: fieldPath,
+            etag: resolveJsonResourceRepresentation({
+                account,
+                resource: `settings:field:${fieldPath}`,
+                value: values.get(fieldPath),
+                cacheEntry,
+            }).etag,
+        }));
+    const directoryRepresentation = resolveJsonResourceRepresentation({
+        account,
+        resource: 'settings:fields',
+        value: { containers, fields },
+        cacheEntry,
+    });
+    if (cacheEntry?.derived instanceof Map) {
+        cacheEntry.derived.set(derivedKey, directoryRepresentation);
+    }
+    return directoryRepresentation;
+}
+
+export async function buildSettingsResponse(request, { includePresetContents = true, includeQuickReplyPresets = true, includeThemeContents = true } = {}) {
     const handle = request.user.profile.handle;
     const parsedSettings = await loadOrInitializeSettings(request);
     const settings = JSON.stringify(parsedSettings);
     const selectedKoboldPreset = parsedSettings?.kai_settings?.preset_settings ?? parsedSettings?.preset_settings;
     const selectedNovelPreset = parsedSettings?.preset_settings_novel;
-    const selectedOpenAIPreset = parsedSettings?.oai_settings?.preset_settings_openai ?? parsedSettings?.preset_settings_openai;
+    const selectedOpenAIPreset = parsedSettings?.oai_settings?.global_preset_settings_openai
+        || parsedSettings?.oai_settings?.preset_settings_openai
+        || parsedSettings?.preset_settings_openai;
     const selectedTextGenPreset = parsedSettings?.textgenerationwebui_settings?.preset;
 
     const { fileContents: novelai_settings, fileNames: novelai_setting_names }
@@ -156,7 +387,13 @@ export async function buildSettingsResponse(request, { includePresetContents = t
 
     const world_names = await getWorldInfoRepo().listNames(handle);
 
-    const themes = await namedDocsFromRepo(handle, 'themes');
+    const selectedThemeName = parsedSettings?.power_user?.theme;
+    const selectedThemeSource = parsedSettings?.power_user?.theme_source;
+    const { themes, theme_directory } = await loadThemesForSettings(handle, {
+        includeContents: includeThemeContents,
+        selectedThemeName,
+        selectedThemeSource,
+    });
     const movingUIPresets = await namedDocsFromRepo(handle, 'movingUI');
     const quickReplyPresets = includeQuickReplyPresets
         ? await namedDocsFromRepo(handle, 'quickReplies')
@@ -205,6 +442,7 @@ export async function buildSettingsResponse(request, { includePresetContents = t
             : retainSelectedPresetContents(textgenerationwebui_presets, textgenerationwebui_preset_names, selectedTextGenPreset),
         textgenerationwebui_preset_names,
         themes,
+        theme_directory,
         movingUIPresets,
         quickReplyPresets,
         instruct,
@@ -214,6 +452,7 @@ export async function buildSettingsResponse(request, { includePresetContents = t
         enable_extensions: ENABLE_EXTENSIONS,
         enable_extensions_auto_update: ENABLE_EXTENSIONS_AUTO_UPDATE,
         enable_accounts: ENABLE_ACCOUNTS,
+        request_compression: getRequestCompressionConfig(),
     };
 }
 
@@ -238,15 +477,16 @@ async function backupSettings() {
  * @param {string} handle User handle
  * @param {object} userDirectories Per-user directory map (from request.user.directories or getUserDirectories)
  * @param {boolean} preventDuplicates Skip when content matches the latest backup
+ * @param {ReturnType<typeof getSettingsRepo>} repo Repository owning this backup
  * @returns {Promise<void>}
  */
-async function backupUserSettings(handle, userDirectories, preventDuplicates) {
+async function backupUserSettings(handle, userDirectories, preventDuplicates, repo = getSettingsRepo()) {
     if (!fs.existsSync(userDirectories.root)) {
         return;
     }
     fs.mkdirSync(userDirectories.backups, { recursive: true });
 
-    const settingsDoc = await getSettingsRepo().get(handle);
+    const settingsDoc = await repo.get(handle);
     if (settingsDoc == null) return;
     const serialized = JSON.stringify(settingsDoc, null, 4);
 
@@ -310,22 +550,9 @@ async function isSettingsLeafPath(handle, segments) {
 router.get('/fields', async function (request, response) {
     try {
         const account = request.user.profile.handle;
-        const document = await loadOrInitializeSettings(request);
-        const { containers, values } = buildSettingsFieldStructure(document);
-        const fields = [...values.keys()]
-            .sort((a, b) => a.localeCompare(b))
-            .map((path) => ({
-                path,
-                etag: createPrivateRepresentation({
-                    account,
-                    resource: `settings:field:${path}`,
-                    text: JSON.stringify(values.get(path)),
-                }).etag,
-            }));
-        return sendJsonResource(request, response, {
-            resource: 'settings:fields',
-            value: { containers, fields },
-        });
+        const { document, cacheEntry } = await loadOrInitializeSettingsReadEntry(request);
+        const representation = buildSettingsDirectoryRepresentation({ account, document, cacheEntry });
+        return sendPrivateRepresentation(request, response, representation);
     } catch (error) {
         if (error instanceof SyntaxError) {
             return sendResourceReadError(response, {
@@ -377,10 +604,11 @@ router.get('/field', async function (request, response) {
                 status: 404,
             });
         }
-        const representation = createPrivateRepresentation({
+        const representation = resolveJsonResourceRepresentation({
             account: handle,
             resource: `settings:field:${pointer}`,
-            text: JSON.stringify(field.value),
+            value: field.value,
+            cacheEntry: field.cacheEntry ?? null,
         });
         return sendPrivateRepresentation(request, response, representation);
     } catch (error) {
@@ -429,6 +657,10 @@ router.post('/patch', async function (request, response) {
         triggerAutoSave(handle, request.user.directories);
         return response.send({ result: 'ok', applied: operations.length });
     } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof ConflictError) return response.status(409).send({ code: error.code, details: error.details, error: error.message });
         if (error instanceof PatchTestFailedError || error instanceof PatchMissingParentError) {
             return response.status(409).send({
                 error: 'Settings patch test conflict.',
@@ -455,8 +687,15 @@ router.post('/save', async function (request, response) {
         triggerAutoSave(handle, request.user.directories);
         response.send({ result: 'ok' });
     } catch (err) {
+        if (err instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: err.message });
+        }
+        if (err instanceof ConflictError) return response.status(409).send({ code: err.code, details: err.details, error: err.message });
         console.error(err);
-        response.send(err);
+        response.status(500).send({
+            error: 'Failed to save settings.',
+            details: String(err?.message || err),
+        });
     }
 });
 
@@ -474,6 +713,7 @@ router.post('/bootstrap', async (request, response) => {
         return response.send(await buildSettingsResponse(request, {
             includePresetContents: false,
             includeQuickReplyPresets: false,
+            includeThemeContents: false,
         }));
     } catch (e) {
         return response.sendStatus(500);
@@ -565,9 +805,16 @@ router.post('/restore-snapshot', getFileNameValidationFunction('name'), async (r
             return response.status(400).send({ error: 'Snapshot file is corrupt.' });
         }
         await getSettingsRepo().save(request.user.profile.handle, parsed);
+        invalidateLegacyThemeMigration(request.user.profile.handle);
 
         response.sendStatus(204);
     } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof ConflictError) {
+            return response.status(409).send({ code: error.code, details: error.details, error: error.message });
+        }
         console.error(error);
         response.sendStatus(500);
     }

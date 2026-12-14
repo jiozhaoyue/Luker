@@ -33,8 +33,12 @@ import {
     addStoreCommitListener,
     removeStoreCommitListener,
     findAffectedAssistantSeqFromMessageIndex,
+    getSettings,
+    invalidateLatestRecallSnapshot,
+    setMemorySetting,
 } from './main.js';
-import { getMemoryGraphReadApi } from './read-api.js';
+import { notifyMemorySettingsChanged } from './settings-events.js';
+import { getMemoryGraphReadApi, toInjectionStateView } from './read-api.js';
 import { getMemoryGraphWriteApi } from './write-api.js';
 import {
     getSchemaScopeInfo,
@@ -44,6 +48,122 @@ import {
     persistCharacterAdvancedOverride,
     removeCharacterAdvancedOverride,
 } from './character-overrides.js';
+
+// 未开启记忆图时拦截外部会话写入，防止被编排器等扩展在关闭状态下越权落盘
+function assertMemoryGraphWriteEnabled(context, method) {
+    const mgSettings = context?.extensionSettings?.memory_graph ?? getSettings?.();
+    if (!mgSettings?.enabled) {
+        const err = new Error(`memory-graph ${method}: memory-graph is disabled. Enable Memory Graph in settings before writing.`);
+        err.code = 'MEMORY_DISABLED';
+        err.hint = 'Memory-graph is disabled. Enable Memory Graph before writing.';
+        throw err;
+    }
+}
+
+export async function persistMemorySettings(context = null) {
+    const c = context || Luker.getContext?.();
+    if (typeof c?.saveSettings === 'function') {
+        const outcome = await c.saveSettings();
+        if (outcome && typeof outcome === 'object' && outcome.ok === false && outcome.status !== 'deferred') {
+            throw new Error(String(outcome.error || outcome.message || outcome.status || 'Failed to save settings'));
+        }
+        return outcome;
+    }
+    c?.saveSettingsDebounced?.();
+    return undefined;
+}
+
+/** Whether Memory Graph background auto-tasks are currently managed by Orchestrator. */
+export function isManagedByOrchestration() {
+    return Boolean(getSettings()?.managedByOrchestration);
+}
+
+/**
+ * Hands off or releases Memory Graph's standalone auto-task switches to/from
+ * Orchestrator, snapshotting prior states so release restores them losslessly.
+ *
+ * @param {boolean} managed
+ * @param {{ silent?: boolean, ensureEnabled?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, managed: boolean }>}
+ */
+export async function setManagedByOrchestration(managed, { silent: _silent = false, ensureEnabled = false } = {}) {
+    const settings = getSettings();
+    if (!settings || typeof settings !== 'object') {
+        return { ok: false, managed: false };
+    }
+
+    const nextManaged = Boolean(managed);
+    const hadManagedKey = Object.hasOwn(settings, 'managedByOrchestration');
+    const prevManaged = settings.managedByOrchestration;
+    const hadSnapshotKey = Object.hasOwn(settings, 'preOrchestrationSnapshot');
+    const prevSnapshot = settings.preOrchestrationSnapshot && typeof settings.preOrchestrationSnapshot === 'object'
+        ? structuredClone(settings.preOrchestrationSnapshot)
+        : settings.preOrchestrationSnapshot;
+    const prevSwitches = {
+        enabled: Boolean(settings.enabled),
+        autoExtractionEnabled: settings.autoExtractionEnabled !== false,
+        autoCompressionEnabled: settings.autoCompressionEnabled !== false,
+        recallEnabled: settings.recallEnabled !== false,
+    };
+
+    try {
+        if (nextManaged) {
+            if (!settings.managedByOrchestration) {
+                settings.preOrchestrationSnapshot = { ...prevSwitches };
+            }
+            settings.managedByOrchestration = true;
+            if (ensureEnabled && !settings.enabled) {
+                setMemorySetting('enabled', true);
+            }
+            setMemorySetting('autoExtractionEnabled', false);
+            setMemorySetting('autoCompressionEnabled', false);
+            setMemorySetting('recallEnabled', false);
+        } else {
+            const snapshot = settings.preOrchestrationSnapshot;
+            settings.managedByOrchestration = false;
+            settings.preOrchestrationSnapshot = null;
+            if (snapshot && typeof snapshot === 'object') {
+                if (typeof snapshot.enabled === 'boolean') {
+                    setMemorySetting('enabled', snapshot.enabled);
+                }
+                if (typeof snapshot.autoExtractionEnabled === 'boolean') {
+                    setMemorySetting('autoExtractionEnabled', snapshot.autoExtractionEnabled);
+                }
+                if (typeof snapshot.autoCompressionEnabled === 'boolean') {
+                    setMemorySetting('autoCompressionEnabled', snapshot.autoCompressionEnabled);
+                }
+                if (typeof snapshot.recallEnabled === 'boolean') {
+                    setMemorySetting('recallEnabled', snapshot.recallEnabled);
+                }
+            }
+        }
+
+        invalidateLatestRecallSnapshot();
+        notifyMemorySettingsChanged();
+        await persistMemorySettings();
+        return { ok: true, managed: nextManaged };
+    } catch (err) {
+        if (hadManagedKey) {
+            settings.managedByOrchestration = prevManaged;
+        } else {
+            delete settings.managedByOrchestration;
+        }
+        if (hadSnapshotKey) {
+            settings.preOrchestrationSnapshot = prevSnapshot;
+        } else {
+            delete settings.preOrchestrationSnapshot;
+        }
+        for (const [key, value] of Object.entries(prevSwitches)) {
+            const current = key === 'enabled' ? Boolean(settings[key]) : settings[key] !== false;
+            if (current !== value) {
+                setMemorySetting(key, value);
+            }
+        }
+        invalidateLatestRecallSnapshot();
+        notifyMemorySettingsChanged();
+        throw err;
+    }
+}
 
 export async function openSession(context) {
     if (!context || typeof context !== 'object') return null;
@@ -66,6 +186,10 @@ export async function openSession(context) {
             beforeStore = structuredClone(currentStore);
         },
     });
+    const guardedWrite = (method, fn) => async (input) => {
+        assertMemoryGraphWriteEnabled(context, method);
+        return await fn(input);
+    };
     // Curated surface for the agent / third-party consumer. The 16 methods
     // below are the recall + write hot path. Lower-level read accessors
     // (listNodes, getNode, listEdges, getNeighbors, projectEdges, injection
@@ -83,16 +207,14 @@ export async function openSession(context) {
         vectorSearch: (opts) => read.vectorSearch(opts),
         findByName: (opts) => read.findByName(opts),
         compactionCandidates: (opts) => read.compactionCandidates(opts),
-        // Write — each method awaits its `onCommit` flush, so callers that
-        // `await session.X(...)` are guaranteed the change is persisted by
-        // the time the promise resolves.
-        createNode: (op) => write.createNode(op),
-        editNode: (op) => write.editNode(op),
-        deleteNode: (op) => write.deleteNode(op),
-        upsertLinks: (op) => write.upsertLinks(op),
-        deleteLinks: (op) => write.deleteLinks(op),
-        compactNodes: (op) => write.compactNodes(op),
-        applyExtractionBatch: (input) => write.applyExtractionBatch(input),
+        // Write — 每次写入前均校验记忆图总开关已启用，并等待 onCommit 持久化落地
+        createNode: guardedWrite('createNode', (op) => write.createNode(op)),
+        editNode: guardedWrite('editNode', (op) => write.editNode(op)),
+        deleteNode: guardedWrite('deleteNode', (op) => write.deleteNode(op)),
+        upsertLinks: guardedWrite('upsertLinks', (op) => write.upsertLinks(op)),
+        deleteLinks: guardedWrite('deleteLinks', (op) => write.deleteLinks(op)),
+        compactNodes: guardedWrite('compactNodes', (op) => write.compactNodes(op)),
+        applyExtractionBatch: guardedWrite('applyExtractionBatch', (input) => write.applyExtractionBatch(input)),
     });
 }
 
@@ -117,6 +239,23 @@ async function withReadApi(context) {
 
 registerExtensionApi('memory-graph', {
     openSession,
+
+    // ── Simple-edition integration ──────────────────────────────────────
+    /** Whether Memory Graph is switched on. */
+    isEnabled: () => Boolean(getSettings()?.enabled),
+    isManagedByOrchestration,
+    setManagedByOrchestration,
+    /** Which automatic tasks currently run on their own: `{ enabled, autoExtraction, autoCompression, recall }`. */
+    getAutoTaskState: () => {
+        const s = getSettings() || {};
+        return {
+            enabled: Boolean(s.enabled),
+            autoExtraction: s.autoExtractionEnabled !== false,
+            autoCompression: s.autoCompressionEnabled !== false,
+            recall: s.recallEnabled !== false,
+        };
+    },
+
     // Per-character override accessors (character-overrides.js).
     getSchemaScopeInfo,
     getAdvancedScopeInfo,
@@ -158,7 +297,7 @@ registerExtensionApi('memory-graph', {
     /**
      * Find the non-archived `event` node whose floor/seq range covers `seq`.
      * When multiple ranges overlap on `seq`, prefers the node with the highest
-     * seqTo (most recent). Returns `NodeView | null`.
+     * seq_to (most recent). Returns `NodeView | null`.
      */
     findEventBySeq: async (context, seq) => {
         const target = Number(seq);
@@ -220,7 +359,7 @@ registerExtensionApi('memory-graph', {
      */
     getCurrentInjection: (context) => {
         if (!context || typeof context !== 'object') return null;
-        return getCurrentlyInjectedNodeIds(context);
+        return toInjectionStateView(getCurrentlyInjectedNodeIds(context));
     },
 
     /**
@@ -272,7 +411,9 @@ registerExtensionApi('memory-graph', {
      * Subscribe to main-flow injection-decision changes. The callback receives
      * a frozen `InjectionState` snapshot. Returns an idempotent unsubscribe.
      */
-    onInjectionChanged: (cb) => addInjectionChangedListener(cb),
+    onInjectionChanged: (cb) => addInjectionChangedListener((snapshot) => {
+        cb(toInjectionStateView(snapshot));
+    }),
 });
 
 function pickEventCoveringSeq(events, target) {
@@ -281,15 +422,15 @@ function pickEventCoveringSeq(events, target) {
     for (const n of events) {
         if (!n || n.type !== 'event' || n.archived) continue;
         let covers = false;
-        if (n.floorRange
-            && typeof n.floorRange.start === 'number' && typeof n.floorRange.end === 'number') {
-            covers = target >= n.floorRange.start && target <= n.floorRange.end;
-        } else if (Number.isFinite(Number(n.seqTo))) {
-            covers = target === Number(n.seqTo);
+        if (n.floor_range
+            && typeof n.floor_range.start === 'number' && typeof n.floor_range.end === 'number') {
+            covers = target >= n.floor_range.start && target <= n.floor_range.end;
+        } else if (Number.isFinite(Number(n.seq_to))) {
+            covers = target === Number(n.seq_to);
         }
         if (!covers) continue;
-        const nodeSeqTo = Number.isFinite(Number(n.seqTo)) ? Number(n.seqTo)
-            : (n.floorRange ? Number(n.floorRange.end) : -Infinity);
+        const nodeSeqTo = Number.isFinite(Number(n.seq_to)) ? Number(n.seq_to)
+            : (n.floor_range ? Number(n.floor_range.end) : -Infinity);
         if (nodeSeqTo > bestSeqTo) {
             best = n;
             bestSeqTo = nodeSeqTo;

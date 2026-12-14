@@ -26,8 +26,11 @@ globalThis.toastr = { error: () => {}, info: () => {}, success: () => {}, warnin
 
 // Minimal SillyTavern shim. main.js reads `getContext()` at module top to
 // hydrate constants, settings handles, and the extension-API registrar.
+const __defaultStateErrors = globalThis.Luker?.getContext?.()?.stateErrors;
+
 globalThis.Luker = {
     getContext: () => ({
+        stateErrors: __defaultStateErrors,
         constants: {
             promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
             promptTypes: { NONE: 0, IN_PROMPT: 0, IN_CHAT: 1, BEFORE_PROMPT: 2 },
@@ -62,9 +65,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/agent-res
     buildAgentPromptPresetRoutingPromptData: () => ({}),
     getPresetApiPresetName: () => '',
     getPresetPromptPresetName: () => '',
-    refreshOpenAIPresetSelectors: () => {},
     renderConnectionProfileOptions: () => '',
-    renderOpenAIPresetOptions: () => '',
     resolveAgentToolFlags: (override) => override || null,
     resolveOrchestrationRuntimeWorldInfo: () => null,
     sanitizeConnectionProfileName: (v) => String(v || ''),
@@ -162,15 +163,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/output-fo
     toReadableYamlText: (v) => String(v ?? ''),
 }));
 jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/pure-preset-body.js', () => ({
-    // Only the large BODY blob is stubbed (this suite doesn't exercise its
-    // contents). Keep every other export mirrored here — main.js and its
-    // link graph reference DIRECTOR_PURE_PRESET_NAME by identifier and ESM
-    // link errors out with "does not provide an export named ..." if a
-    // future constant is added to pure-preset-body.js and forgotten here.
-    // Mock can't `await import(...)` the same specifier — that would loop
-    // through the same mock and OOM.
     DIRECTOR_PURE_PRESET_BODY: {},
-    DIRECTOR_PURE_PRESET_NAME: 'orchestrator:director-pure',
 }));
 // snapshot-cache: getCurrentAvatar is the load-bearing one for this test.
 // Routing it through the closure `currentAvatar` lets each test simulate a
@@ -195,6 +188,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/agenda-pr
     cloneAgendaWorkingProfileFromEditor: (v) => v,
     ensureAgendaEditorIntegrity: (v) => v,
     sanitizeAgendaWorkingProfile: (v) => v,
+    setAgendaEditorFinalAgent: () => {},
 }));
 jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/agenda-runtime.js', () => ({
     runAgendaOrchestration: async () => ({}),
@@ -224,7 +218,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/loop-tool
     executeLoopTool: async () => null,
     beginSimulation: () => {},
     endSimulation: () => {},
-    getBuiltinToolRegistry: () => ({}),
+    isBuiltinToolName: () => false,
 }));
 jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/register-custom-tool.js', () => ({
     registerOrchestrationTool: () => {},
@@ -266,16 +260,12 @@ jest.unstable_mockModule('../../public/scripts/skills/skill-chips.js', () => ({
     mountSkillChips: () => {},
 }));
 jest.unstable_mockModule('../../public/scripts/skills/embed-lifecycle.js', () => ({
-    registerSkillEmbedLifecycle: () => {},
 }));
 jest.unstable_mockModule('../../public/scripts/skills/embed-export-hook.js', () => ({
-    maybeAttachSkillsToPresetExport: () => {},
     maybeAttachSkillsToOrchPresetExport: () => {},
 }));
-jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/profile-projection.js', () => ({
-    sanitizeProfileForAiPrompt: (v) => v,
-}));
 jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/editor-state.js', () => ({
+    copyAgendaAgentsIntoSpecEditor: () => {},
     createNewStage: () => ({}),
     ensureDirectorEditorIntegrity: (v) => v,
     ensureEditorIntegrity: (v) => v,
@@ -286,12 +276,11 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/editor-st
     loadCharacterDirectorEditorState: () => ({}),
     loadCharacterEditorState: () => ({}),
     loadCharacterLoopEditorState: () => ({}),
-    loadGlobalAgendaEditorState: () => ({}),
-    loadGlobalDirectorEditorState: () => ({}),
-    loadGlobalEditorState: () => ({}),
-    loadGlobalLoopEditorState: () => ({}),
     pickDefaultPreset: () => '',
+    refreshUiStateFromHost: () => {},
+    reloadPresetDraft: () => {},
     setDisplayedScopeForMode: () => {},
+    setEditorNodePreset: () => {},
     syncCharacterEditorWithActiveAvatar: () => {},
     uiState: {},
 }));
@@ -319,20 +308,19 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/editor-pe
     persistCharacterDirectorEditor: async () => {},
     persistCharacterEditor: async () => {},
     persistCharacterLoopEditor: async () => {},
-    persistCustomToolsPatch: async () => {},
+    persistCustomToolsKeepingDrafts: async () => {},
     persistGlobalAgendaEditorFrom: async () => {},
     persistGlobalDirectorEditorFrom: async () => {},
     persistGlobalEditorFrom: async () => {},
     persistGlobalLoopEditorFrom: async () => {},
+    persistGlobalPresetWrite: async () => {},
     persistOrchestratorCharacterExtension: async () => {},
-    persistRuntimeLimitsPatch: async () => {},
+    persistRuntimeLimitsKeepingDrafts: async () => {},
+    setCharacterActivePresetForSavedMode: async () => ({ ok: false, mode: '', reason: 'no_saved_mode' }),
     setCharacterAgendaOverrideEnabled: async () => {},
     setCharacterDirectorOverrideEnabled: async () => {},
     setCharacterLoopOverrideEnabled: async () => {},
     setCharacterSpecOverrideEnabled: async () => {},
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/iter-studio/studio.js', () => ({
-    openOrchestratorIterationStudio: async () => null,
 }));
 jest.unstable_mockModule('../../public/scripts/iteration-library/simulation-review/index.js', () => ({
     openSimulationReview: async () => null,

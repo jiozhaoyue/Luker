@@ -16,8 +16,8 @@
 // anything else (the main generation) gets the plain reply. Determinism comes
 // from the scripted sequence, not from the live search results.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import {
     bootstrapCustomBackend,
@@ -27,33 +27,63 @@ import {
 import {
     awaitMainUI,
     selectCharacterByName,
-    openExtensionsDrawer,
-    closeExtensionsDrawer,
+    sendMessageViaUI,
 } from '../_lib/page.js';
+import {
+    closeWorkbench,
+    openExtensionSettingsCard,
+    setExtensionSettingField,
+} from '../_lib/ui-workbench.js';
 
 const AGENT_SEARCH = 'luker_search_agent_search';
 const AGENT_UPSERT = 'luker_search_agent_upsert_lorebook_entry';
-const PANEL = '#luker-search-tools-run-panel';
+const AGENT_GET = 'luker_search_agent_get_lorebook_entries';
+const PANEL = '.rpdock.rp-dock';
 const SHARED_LOREBOOK = '__SEARCH_TOOLS__';
 const MAIN_REPLY = '*Seraphina folds the chart and sets the lantern on the sill.* "The tide will tell us more than the glass will tonight. Stay a while."';
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({});
-    server = await startServer({ batchKey: 'extensions', scenarioId: 'search-tools-agent' });
+    server = await startServer({ scope, batchKey: 'extensions', scenarioId: 'search-tools-agent', extraConfig: { storage: { mode: 'fs' } } });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
 
 test.describe('search-tools program-driven agent', () => {
     test.describe.configure({ mode: 'serial' });
+
+    test('reads all requested managed entries beyond the former limit', async ({ page }) => {
+        await awaitMainUI(page, server.baseURL);
+        await selectCharacterByName(page, 'Seraphina');
+        await enablePreRequestAgent(page);
+        const ids = Array.from({ length: 12 }, (_, index) => `watch_${index}`);
+        let round = 0;
+        mock.clearScriptedCompletion();
+        mock.scriptCompletion(({ toolNames }) => {
+            if (!toolNames?.includes(AGENT_SEARCH)) return { text: MAIN_REPLY };
+            if (round++ === 0) return { toolCalls: ids.map(id => ({ name: AGENT_UPSERT, arguments: { entry_id: id, title: id, keywords: [id], content: `The harbor watch records ${id}.`, always_inject: false } })) };
+            if (round === 2) return { tool: AGENT_GET, arguments: { entry_ids: [...ids, 'missing_watch'] } };
+            return { text: 'The harbor records are complete.' };
+        });
+        await sendMessageViaUI(page, 'Read all the harbor watch records before we sail.');
+        await expect(page.locator(PANEL).locator('.rp-status')).toHaveAttribute('data-status', 'committed', { timeout: 90_000 });
+        const request = mock.requests.find(record => record.body?.messages?.some(message => message.role === 'tool' && String(message.content).includes('missing_entry_ids')));
+        expect(request).toBeTruthy();
+        const result = request.body.messages.filter(message => message.role === 'tool').map(message => {
+            try { return JSON.parse(message.content); } catch { return null; }
+        }).find(value => Array.isArray(value?.missing_entry_ids));
+        expect(result.entries.map(entry => entry.entry_id)).toEqual(ids);
+        expect(result.missing_entry_ids).toEqual(['missing_watch']);
+    });
 
     test('runs the agent, auto-opens the run panel, writes the shared lorebook, and stops on a no-tool-call round', async ({ page }) => {
         await awaitMainUI(page, server.baseURL);
@@ -85,28 +115,48 @@ test.describe('search-tools program-driven agent', () => {
             return { text: 'Existing managed entries already cover this turn; no further search is needed.' };
         });
 
-        await sendChat(page, '*She taps the chart once.* "Check the logbook before the next watch."');
+        await sendMessageViaUI(page, '*She taps the chart once.* "Check the logbook before the next watch."');
 
-        // The run panel auto-opens on the non-quiet RUN_STARTED emitted when the
-        // pre-request agent begins.
+        // The shared Run Dock auto-opens on the non-quiet RUN_STARTED emitted
+        // when the pre-request agent begins.
         const panel = page.locator(PANEL);
         await expect(panel).toHaveAttribute('data-state', 'open', { timeout: 30_000 });
+        // The run panel is the only running indicator.
+        await expect(page.locator('#toast-container .toast-info')).toHaveCount(0);
 
-        // At least one round carries a tool_call section.
-        await expect.poll(
-            async () => panel.locator('.section[data-kind="tool_call"]').count(),
-            { timeout: 30_000 },
-        ).toBeGreaterThan(0);
+        // Enlarge the dock so all rounds and their details are available.
+        const enlargeBtn = panel.getByRole('button', { name: /^(Enlarge|放大)$/ });
+        await expect(enlargeBtn).toBeVisible();
+        await enlargeBtn.click();
 
         // The run settles into the committed terminal state — the agent stopped
         // on the scripted no-tool-call round.
-        await expect(panel.locator('.status-dot')).toHaveAttribute('data-status', 'committed', { timeout: 60_000 });
+        await expect(panel.locator('.rp-status')).toHaveAttribute('data-status', 'committed', { timeout: 60_000 });
 
-        // The final round is the scripted plain-text response: a text section and
-        // no tool_call section.
-        const lastRound = panel.locator('.round').last();
-        await expect(lastRound.locator('.section[data-kind="text"]')).toHaveCount(1);
-        await expect(lastRound.locator('.section[data-kind="tool_call"]')).toHaveCount(0);
+        const firstHead = panel.locator('.rp-dock-agent-head').first();
+        await expect(firstHead).toBeVisible();
+        if ((await firstHead.getAttribute('aria-expanded')) !== 'true') {
+            await firstHead.click();
+        }
+        await expect(firstHead).toHaveAttribute('aria-expanded', 'true');
+
+        // At least one step carries a tool_call kind.
+        await expect.poll(
+            async () => panel.locator('.rp-step[data-kind="tool_call"]').count(),
+            { timeout: 30_000 },
+        ).toBeGreaterThan(0);
+
+        // The final round exposes the actual no-tool reply, not an absent block.
+        const lastBlock = panel.locator('.rp-dock-agent').last();
+        await expect(lastBlock).toBeVisible();
+        const lastHead = lastBlock.locator('.rp-dock-agent-head');
+        if ((await lastHead.getAttribute('aria-expanded')) !== 'true') {
+            await lastHead.click();
+        }
+        await expect(lastHead).toHaveAttribute('aria-expanded', 'true');
+        await expect(lastBlock.locator('.rp-step[data-kind="tool_call"]')).toHaveCount(0);
+        await expect(lastBlock.locator('.rp-step[data-kind="text"] .rp-textblock'))
+            .toHaveText('Existing managed entries already cover this turn; no further search is needed.');
 
         // The shared lorebook gained a managed entry, read back through the
         // app's own world-info API.
@@ -136,15 +186,16 @@ test.describe('search-tools program-driven agent', () => {
         });
 
         try {
-            await sendChat(page, '*She unrolls a fresh chart.* "Hold the light steady — I want the reef line exact."');
+            await sendMessageViaUI(page, '*She unrolls a fresh chart.* "Hold the light steady — I want the reef line exact."');
 
             const panel = page.locator(PANEL);
             await expect(panel).toHaveAttribute('data-state', 'open', { timeout: 30_000 });
-            const stopButton = panel.locator('[data-action="stop"]');
+            await expect(page.locator('#toast-container .toast-info')).toHaveCount(0);
+            const stopButton = panel.locator('button.rp-dock-stop').first();
             await stopButton.waitFor({ state: 'visible', timeout: 30_000 });
             await stopButton.click();
 
-            await expect(panel.locator('.status-dot')).toHaveAttribute('data-status', 'aborted', { timeout: 30_000 });
+            await expect(panel.locator('.rp-status')).toHaveAttribute('data-status', 'aborted', { timeout: 30_000 });
         } finally {
             mock.setLatencyMs(0);
         }
@@ -152,31 +203,17 @@ test.describe('search-tools program-driven agent', () => {
 });
 
 async function enablePreRequestAgent(page) {
-    await openExtensionsDrawer(page);
-    await page.locator('#search_tools_settings').waitFor({ state: 'attached', timeout: 10_000 });
-    await page.locator('#search_tools_settings .inline-drawer-toggle').first().click();
-    await page.locator('#search_tools_settings .inline-drawer-content').first().waitFor({ state: 'visible' });
+    const searchCard = await openExtensionSettingsCard(page, 'search-tools');
+    const preReqSw = await setExtensionSettingField(searchCard, 'preRequestEnabled', true);
+    await expect(preReqSw).toHaveAttribute('aria-checked', 'true');
 
     // Point the agent at the current backend / current preset. A dev data
     // clone can carry a persisted agent-level connection profile + prompt
     // preset that routes the agent LLM away from the e2e mock; the "(Current
     // ...)" options clear both through the same selects a user drives.
-    await page.locator('#search_tools_agent_api_preset_name').selectOption('');
-    await page.locator('#search_tools_agent_preset_name').selectOption('');
-
-    const checkbox = page.locator('#search_tools_pre_request_enabled');
-    await checkbox.check();
-    await expect(checkbox).toBeChecked();
-    await closeExtensionsDrawer(page);
-}
-
-async function sendChat(page, text) {
-    await page.evaluate((prompt) => {
-        const ta = document.getElementById('send_textarea');
-        ta.value = prompt;
-        ta.dispatchEvent(new Event('input', { bubbles: true }));
-        document.getElementById('send_but').click();
-    }, text);
+    await setExtensionSettingField(searchCard, 'agentApiPresetName', '', { groupId: 'agent' });
+    await setExtensionSettingField(searchCard, 'agentPresetName', '', { groupId: 'agent' });
+    await closeWorkbench(page);
 }
 
 async function readSharedManagedEntries(page) {

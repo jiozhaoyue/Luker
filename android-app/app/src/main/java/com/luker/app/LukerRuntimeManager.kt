@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.net.Uri
 import android.util.Log
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.Exception
@@ -19,8 +20,12 @@ object LukerRuntimeManager {
     private const val MAX_PORT_PROBE_ATTEMPTS = 50
     private val started = AtomicBoolean(false)
     private val librariesLoaded = AtomicBoolean(false)
-    private const val RUNTIME_LAYOUT_VERSION = "4"
+    private const val RUNTIME_LAYOUT_VERSION = "5"
     private const val RUNTIME_MARKER = ".runtime-version"
+    private const val RUNTIME_TREE_VERSION_ASSET_PATH = "runtime-tree-version.txt"
+    private const val LEGACY_RUNTIME_TREE_VERSION_ASSET_PATH = ".runtime-tree-version"
+    private const val RUNTIME_BUNDLE_TAR_ASSET_PATH = "runtime-bundle.tar"
+    private const val RUNTIME_BUNDLE_SIZE_ASSET_PATH = "runtime-bundle-size.txt"
     private const val RUNTIME_DIR_NAME = "luker-runtime"
     private const val PERSISTENT_DATA_DIR_NAME = "luker-data"
     private const val CONFIG_FILE_NAME = "config.yaml"
@@ -44,6 +49,13 @@ object LukerRuntimeManager {
     private const val PING_FAILURE_LOG_INTERVAL_MS = 30_000L
     private val RUNTIME_PERSIST_RELATIVE_PATHS = listOf(
         "whitelist.txt",
+    )
+    private val RUNTIME_ROOT_LOCAL_FILE_NAMES = setOf(
+        ".runtime-version",
+        "whitelist.txt",
+        "bootstrap.log",
+        "_server-plugins",
+        "data",
     )
 
     @Volatile
@@ -72,7 +84,7 @@ object LukerRuntimeManager {
     private var lastPingFailureLogMs: Long = 0L
 
     data class StartResult(val ok: Boolean, val error: String? = null)
-    private data class RuntimePaths(
+    internal data class RuntimePaths(
         val runtimeRoot: File,
         val dataRoot: File,
         val serverPluginsRoot: File,
@@ -84,7 +96,20 @@ object LukerRuntimeManager {
     @JvmStatic
     external fun isNodeProcessRunning(): Boolean
 
+    fun isNodeRunningSafe(): Boolean {
+        if (BuildConfig.IS_LITE || !librariesLoaded.get()) {
+            return false
+        }
+        return runCatching { isNodeProcessRunning() }.getOrDefault(false)
+    }
+
     private fun ensureLibrariesLoaded(context: Context): StartResult {
+        if (BuildConfig.IS_LITE) {
+            return StartResult(
+                ok = false,
+                error = context.getString(R.string.lite_local_runtime_unavailable),
+            )
+        }
         if (librariesLoaded.get()) {
             return StartResult(ok = true)
         }
@@ -108,13 +133,20 @@ object LukerRuntimeManager {
         }
     }
 
-    fun startIfNeeded(context: Context): StartResult {
+    @JvmOverloads
+    fun startIfNeeded(context: Context, onProgress: ((Long, Long) -> Unit)? = null): StartResult {
+        if (BuildConfig.IS_LITE) {
+            return StartResult(
+                ok = false,
+                error = context.getString(R.string.lite_local_runtime_unavailable),
+            )
+        }
         val libLoadResult = ensureLibrariesLoaded(context)
         if (!libLoadResult.ok) {
             return libLoadResult
         }
 
-        if (started.get() && !isNodeProcessRunning()) {
+        if (started.get() && !isNodeRunningSafe()) {
             Log.w(TAG, "Node process was marked started but is not running. Resetting start state.")
             started.set(false)
         }
@@ -129,15 +161,14 @@ object LukerRuntimeManager {
             }
 
             return try {
-                val paths = prepareRuntime(context)
+                val paths = prepareRuntime(context, context.assets, onProgress)
                 runtimeDir = paths.runtimeRoot
                 dataRootDir = paths.dataRoot
                 val selectedPort = selectServerPort(context, DEFAULT_SERVER_PORT, MAX_PORT_PROBE_ATTEMPTS)
                 serverPort = selectedPort
 
                 val script = File(paths.runtimeRoot, "bootstrap.js")
-                val args = ServerPluginRuntime.nodeArguments(
-                    script,
+                val serverArgs = mutableListOf(
                     "--port",
                     selectedPort.toString(),
                     "--dataRoot",
@@ -148,6 +179,17 @@ object LukerRuntimeManager {
                     paths.globalExtensionsRoot.absolutePath,
                     "--configPath",
                     File(paths.dataRoot, CONFIG_FILE_NAME).absolutePath,
+                    "--backupsPath",
+                    File(paths.dataRoot, "backups").absolutePath,
+                )
+                val systemProxy = LukerSystemProxy.resolve(context)
+                if (systemProxy != null) {
+                    serverArgs.addAll(LukerSystemProxy.toNodeCliArguments(systemProxy))
+                    Log.i(TAG, "Forwarding Android system HTTP proxy to runtime: ${systemProxy.url}")
+                }
+                val args = ServerPluginRuntime.nodeArguments(
+                    script,
+                    *serverArgs.toTypedArray(),
                 )
                 val exitCode = startNodeWithArguments(args)
                 if (exitCode != 0) {
@@ -195,7 +237,14 @@ object LukerRuntimeManager {
         }
     }
 
-    private fun prepareRuntime(context: Context): RuntimePaths {
+    private fun prepareRuntime(context: Context): RuntimePaths =
+        prepareRuntime(context, context.assets, null)
+
+    internal fun prepareRuntime(
+        context: Context,
+        assetManager: AssetManager,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): RuntimePaths {
         val runtimeRoot = File(context.filesDir, RUNTIME_DIR_NAME)
         // Detach before migration or recursive runtime cleanup can follow the alias.
         ServerPluginRuntime.detach(runtimeRoot)
@@ -220,24 +269,37 @@ object LukerRuntimeManager {
             globalExtensionsRoot.mkdirs()
         }
 
-        val markerValue = buildRuntimeMarker(context)
-        val needsRefresh = !runtimeRoot.exists() || !markerFile.exists() || markerFile.readText() != markerValue
+        val markerValue = buildRuntimeMarker(context, assetManager)
+        val currentMarker = if (markerFile.exists()) runCatching { markerFile.readText() }.getOrNull() else null
+        val needsRefresh = !runtimeRoot.exists() || currentMarker != markerValue
+        LukerDebugTrail.append(
+            "native",
+            "runtime prepare start refresh=$needsRefresh marker=$markerValue",
+        )
 
         if (needsRefresh) {
             if (runtimeRoot.exists()) {
                 persistRuntimeArtifacts(runtimeRoot, persistRoot)
-                runtimeRoot.deleteRecursively()
             }
-            runtimeRoot.mkdirs()
-            copyAssetDirectory(context.assets, NODE_PROJECT_ASSET_PATH, runtimeRoot)
-            copyAssetFile(context.assets, NODE_SCRIPT_PATH, File(runtimeRoot, "bootstrap.js"))
-            copyPrebuiltBundlesIfPresent(context, runtimeRoot)
+            if (hasBundledTarArchive(assetManager)) {
+                extractBundledTarArchive(assetManager, runtimeRoot, onProgress)
+            } else {
+                if (runtimeRoot.exists()) {
+                    runtimeRoot.deleteRecursively()
+                }
+                runtimeRoot.mkdirs()
+                copyAssetDirectory(assetManager, NODE_PROJECT_ASSET_PATH, runtimeRoot)
+                copyAssetFile(assetManager, NODE_SCRIPT_PATH, File(runtimeRoot, "bootstrap.js"))
+                copyPrebuiltBundlesIfPresent(assetManager, runtimeRoot)
+            }
             restoreRuntimeArtifacts(persistRoot, runtimeRoot)
             markerFile.writeText(markerValue)
+            LukerDebugTrail.append("native", "runtime refresh done")
             Log.i(TAG, "Runtime assets prepared at ${runtimeRoot.absolutePath}")
         }
 
         ServerPluginRuntime.prepare(runtimeRoot, serverPluginsRoot)
+        LukerDebugTrail.append("native", "runtime prepare done")
 
         return RuntimePaths(
             runtimeRoot = runtimeRoot,
@@ -447,12 +509,79 @@ object LukerRuntimeManager {
         }
     }
 
-    private fun buildRuntimeMarker(context: Context): String {
+    private fun buildRuntimeMarker(context: Context, assetManager: AssetManager = context.assets): String {
+        val treeVersion = readBundledRuntimeTreeVersion(assetManager)
+        if (!treeVersion.isNullOrEmpty()) {
+            return "layout=$RUNTIME_LAYOUT_VERSION;tree=$treeVersion"
+        }
         val lastUpdateTime = runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
         }.getOrElse { 0L }
         return "layout=$RUNTIME_LAYOUT_VERSION;apkUpdatedAt=$lastUpdateTime"
+    }
+
+    private fun readBundledRuntimeTreeVersion(assetManager: AssetManager): String? {
+        for (candidate in listOf(RUNTIME_TREE_VERSION_ASSET_PATH, LEGACY_RUNTIME_TREE_VERSION_ASSET_PATH)) {
+            val value = runCatching {
+                assetManager.open(candidate).bufferedReader(Charsets.UTF_8).use {
+                    it.readText().trim().takeIf { v -> v.isNotEmpty() }
+                }
+            }.getOrNull()
+            if (value != null) {
+                return value
+            }
+        }
+        return null
+    }
+
+    private fun hasBundledTarArchive(assetManager: AssetManager): Boolean {
+        return runCatching {
+            assetManager.open(RUNTIME_BUNDLE_TAR_ASSET_PATH).use { true }
+        }.getOrDefault(false)
+    }
+
+    private fun readBundledTarTotalBytes(assetManager: AssetManager): Long {
+        val rawText = try {
+            assetManager.open(RUNTIME_BUNDLE_SIZE_ASSET_PATH).bufferedReader(Charsets.UTF_8).use {
+                it.readText().trim()
+            }
+        } catch (err: Exception) {
+            Log.e(TAG, "Failed to read $RUNTIME_BUNDLE_SIZE_ASSET_PATH", err)
+            LukerDebugTrail.append("native", "runtime bundle size read failed: ${err.message ?: err.javaClass.simpleName}")
+            return 0L
+        }
+        val recorded = rawText.toLongOrNull()
+        if (recorded != null && recorded > 0L) {
+            return recorded
+        }
+        Log.e(TAG, "Invalid $RUNTIME_BUNDLE_SIZE_ASSET_PATH value: '$rawText'")
+        LukerDebugTrail.append("native", "runtime bundle size invalid: '$rawText'")
+        return 0L
+    }
+
+    private fun extractBundledTarArchive(
+        assetManager: AssetManager,
+        runtimeRoot: File,
+        onProgress: ((Long, Long) -> Unit)?,
+    ) {
+        val totalBytes = readBundledTarTotalBytes(assetManager)
+        LukerDebugTrail.append("native", "runtime tar extract start bytes=$totalBytes")
+        assetManager.open(RUNTIME_BUNDLE_TAR_ASSET_PATH, AssetManager.ACCESS_STREAMING).use { rawStream ->
+            BufferedInputStream(rawStream, 64 * 1024).use { buffered ->
+                val stats = TarArchiveExtractor.extract(
+                    input = buffered,
+                    destinationRoot = runtimeRoot,
+                    totalBytes = totalBytes,
+                    preserveRootEntries = RUNTIME_ROOT_LOCAL_FILE_NAMES,
+                    onProgress = onProgress,
+                )
+                LukerDebugTrail.append(
+                    "native",
+                    "runtime tar extract done copied=${stats.copiedFiles} skipped=${stats.skippedFiles} pruned=${stats.prunedEntries}",
+                )
+            }
+        }
     }
 
     private fun copyAssetDirectory(assetManager: AssetManager, assetPath: String, targetDir: File) {
@@ -488,8 +617,8 @@ object LukerRuntimeManager {
      * server resolves them via the `LUKER_PREBUILT_BUNDLES_DIR` env var so the
      * in-process Webpack compile is skipped entirely on Android.
      */
-    private fun copyPrebuiltBundlesIfPresent(context: Context, runtimeRoot: File) {
-        val entries = runCatching { context.assets.list(PREBUILT_BUNDLES_ASSET_PATH) }.getOrNull()
+    private fun copyPrebuiltBundlesIfPresent(assetManager: AssetManager, runtimeRoot: File) {
+        val entries = runCatching { assetManager.list(PREBUILT_BUNDLES_ASSET_PATH) }.getOrNull()
         if (entries.isNullOrEmpty()) {
             Log.i(TAG, "No prebuilt frontend bundles bundled; server will fall back to in-process Webpack compile.")
             return
@@ -508,7 +637,7 @@ object LukerRuntimeManager {
         for (entry in entries) {
             val assetPath = "$PREBUILT_BUNDLES_ASSET_PATH/$entry"
             try {
-                copyAssetFile(context.assets, assetPath, File(target, entry))
+                copyAssetFile(assetManager, assetPath, File(target, entry))
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to release prebuilt bundle $entry", t)
             }
@@ -517,6 +646,9 @@ object LukerRuntimeManager {
     }
 
     fun isServerReady(): Boolean {
+        if (BuildConfig.IS_LITE) {
+            return false
+        }
         return try {
             val url = URL("$SERVER_URL/api/ping")
             val connection = (url.openConnection() as HttpURLConnection).apply {
@@ -533,14 +665,14 @@ object LukerRuntimeManager {
             code in 200..499
         } catch (e: Exception) {
             pingFailures += 1
-            if (started.get() && !isNodeProcessRunning()) {
+            if (started.get() && !isNodeRunningSafe()) {
                 Log.w(TAG, "Node process is not running while server is unreachable. Resetting start state.")
                 started.set(false)
             }
             val now = System.currentTimeMillis()
             if (now - lastPingFailureLogMs >= PING_FAILURE_LOG_INTERVAL_MS) {
                 val detail = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "Server not ready after $pingFailures probes: $detail, nodeRunning=${isNodeProcessRunning()}")
+                Log.w(TAG, "Server not ready after $pingFailures probes: $detail, nodeRunning=${isNodeRunningSafe()}")
                 lastPingFailureLogMs = now
             }
             false
@@ -548,6 +680,15 @@ object LukerRuntimeManager {
     }
 
     fun collectDiagnostics(context: Context, maxTailChars: Int = 6000): String {
+        if (BuildConfig.IS_LITE) {
+            val selection = LukerEndpointConfig.load(context)
+            val endpoint = selection.resolveBaseUrlOrNull() ?: "<unconfigured>"
+            return buildString {
+                append("flavor=lite\n")
+                append("endpoint=").append(endpoint).append('\n')
+                append("localRuntime=disabled\n")
+            }
+        }
         val dir = runtimeDir ?: File(context.filesDir, RUNTIME_DIR_NAME)
         val dataRoot = dataRootDir ?: getPreferredDataRoot(context)
         val serverPluginsRoot = File(dataRoot, SERVER_PLUGINS_DIR_NAME)
@@ -557,13 +698,7 @@ object LukerRuntimeManager {
         val logFile = File(dir, BOOTSTRAP_LOG_FILE)
         val sb = StringBuilder()
         sb.append("started=").append(started.get())
-            .append(", nodeRunning=").append(
-                try {
-                    isNodeProcessRunning()
-                } catch (_: Throwable) {
-                    false
-                }
-            )
+            .append(", nodeRunning=").append(isNodeRunningSafe())
             .append(", runtimeDir=").append(dir.absolutePath)
             .append(", dataRoot=").append(dataRoot.absolutePath)
             .append(", serverPluginsRoot=").append(serverPluginsRoot.absolutePath)
@@ -579,8 +714,14 @@ object LukerRuntimeManager {
             .append('\n')
         if (marker.exists()) {
             runCatching {
-                sb.append("marker=").append(marker.readText()).append('\n')
+                sb.append("runtimeMarker=").append(marker.readText().trim()).append('\n')
             }
+        } else {
+            sb.append("runtimeMarker=<missing>\n")
+        }
+        sb.append("expectedMarker=").append(buildRuntimeMarker(context)).append('\n')
+        runCatching {
+            sb.append("freeDiskBytes=").append(dir.usableSpace).append('\n')
         }
         val nodeArtifacts = listNodeDiagnosticArtifacts(context)
         if (nodeArtifacts.isNotEmpty()) {
@@ -602,24 +743,36 @@ object LukerRuntimeManager {
     }
 
     /**
-     * Returns Node-side diagnostic artifacts that landed in the runtime root:
-     * `report.*.json` written by `--report-on-fatalerror` (V8 OOM, fatal
-     * errors, uncaught exceptions) and `*.heapsnapshot` written by
-     * `--heapsnapshot-near-heap-limit`. Newest mtime first, so callers can
-     * surface the most recent crash first without rescanning.
+     * Returns Node-side diagnostic artifacts written to either the runtime root
+     * or `<dataRoot>/diagnostic-reports`: `report.*.json` written by
+     * `process.report` / `--report-on-fatalerror` (V8 OOM, fatal errors,
+     * uncaught exceptions) and `*.heapsnapshot` written by
+     * `--heapsnapshot-near-heap-limit`. Newest mtime first, deduplicated by
+     * canonical path.
      */
     fun listNodeDiagnosticArtifacts(context: Context): List<File> {
-        val dir = runtimeDir ?: File(context.filesDir, RUNTIME_DIR_NAME)
-        if (!dir.isDirectory) {
-            return emptyList()
+        val dirs = listOf(
+            runtimeDir ?: File(context.filesDir, RUNTIME_DIR_NAME),
+            File(dataRootFor(context), "diagnostic-reports"),
+        )
+        val seen = LinkedHashSet<String>()
+        val results = ArrayList<File>()
+        for (dir in dirs) {
+            if (!dir.isDirectory) continue
+            runCatching {
+                dir.listFiles { f ->
+                    if (!f.isFile) return@listFiles false
+                    val n = f.name
+                    (n.startsWith("report.") && n.endsWith(".json")) || n.endsWith(".heapsnapshot")
+                }?.forEach { file ->
+                    val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                    if (seen.add(key)) {
+                        results.add(file)
+                    }
+                }
+            }
         }
-        return runCatching {
-            dir.listFiles { f ->
-                if (!f.isFile) return@listFiles false
-                val n = f.name
-                (n.startsWith("report.") && n.endsWith(".json")) || n.endsWith(".heapsnapshot")
-            }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        }.getOrElse { emptyList() }
+        return results.sortedByDescending { it.lastModified() }
     }
 
     fun bootstrapLogFile(context: Context): File {

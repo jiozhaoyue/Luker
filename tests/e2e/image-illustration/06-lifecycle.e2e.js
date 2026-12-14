@@ -1,11 +1,14 @@
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
-    awaitMainUI, openExtensionsDrawer, openInlineDrawer, closeAnyOpenTopSettingsDrawer,
+    awaitMainUI,
     selectCharacterByName, sendMessageAndAwaitReply, swipeRightOnLatest, deleteMessageViaUI,
 } from '../_lib/page.js';
+import {
+    closeWorkbench, openExtensionSettingsCard, setExtensionSettingField, setExtensionSettingMaster,
+} from '../_lib/ui-workbench.js';
 import { startSdWebUiMock } from '../_lib/sdMock.js';
 
 const MAIN_REPLY = '*Ash sets the brass spyglass on the chart and studies the reef.*';
@@ -13,7 +16,8 @@ const IMAGE_PROMPT = '1girl, brass spyglass, dusk';
 
 let server, mock, sdMock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     sdMock = await startSdWebUiMock();
     mock = await startMockLLM();
     mock.scriptCompletion(({ toolNames }) => {
@@ -29,14 +33,13 @@ test.beforeAll(async () => {
         }
         return { text: MAIN_REPLY };
     });
-    server = await startServer({ batchKey: 'image-illustration', scenarioId: '06-lifecycle' });
+    server = await startServer({ scope, batchKey: 'image-illustration', scenarioId: '06-lifecycle' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL, api: 'custom' });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
     await mock?.stop();
     await sdMock?.stop();
 });
@@ -70,23 +73,16 @@ async function boot(page) {
     await configureSd(page);
 }
 
-async function openIllustrationDrawer(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'sd_illustration_container');
-}
-
 async function setToggles(page, { enabled, auto }) {
-    await openIllustrationDrawer(page);
-    const enabledBox = page.locator('#sd_illustration_enabled');
-    const autoBox = page.locator('#sd_illustration_auto_generate');
+    const sdCard = await openExtensionSettingsCard(page, 'stable-diffusion');
     if (enabled !== undefined) {
-        await enabledBox.setChecked(enabled);
+        await setExtensionSettingMaster(sdCard, enabled);
     }
     if (auto !== undefined) {
-        await autoBox.setChecked(auto);
+        await setExtensionSettingField(sdCard, 'autoGenerate', auto);
     }
     await page.waitForTimeout(800);
-    await closeAnyOpenTopSettingsDrawer(page);
+    await closeWorkbench(page);
 }
 
 async function waitForIllustration(page, messageIndex = -1) {
@@ -105,9 +101,6 @@ function isIllustrationTaskRequest(request) {
 test.describe.serial('illustration lifecycle', () => {
     test('feature switch hides entries while existing illustrations stay interactive', async ({ page }) => {
         await boot(page);
-        await openIllustrationDrawer(page);
-        await page.locator('#sd_illustration_update_image_config').click();
-        await closeAnyOpenTopSettingsDrawer(page);
         await setToggles(page, { enabled: true, auto: true });
 
         await sendMessageAndAwaitReply(page, 'Show me the chart.');
@@ -219,20 +212,26 @@ test.describe.serial('illustration lifecycle', () => {
 
         const taskRequests = chatRequests.filter(isIllustrationTaskRequest);
         expect(taskRequests.length).toBeGreaterThan(0);
-        for (const request of taskRequests) {
-            expect(JSON.stringify(request.body.messages)).not.toContain('data-illustration-id');
-        }
+        const latestTaskUserContent = String(
+            taskRequests.at(-1)?.body?.messages?.find(m => m.role === 'user' && String(m.content || '').includes('=== CURRENT MESSAGE ===\n'))?.content || '',
+        );
+        const marker = '=== CURRENT MESSAGE ===\n';
+        const markerIndex = latestTaskUserContent.lastIndexOf(marker);
+        expect(markerIndex).toBeGreaterThan(-1);
+        const contextPart = latestTaskUserContent.slice(0, markerIndex);
+        const currentPart = latestTaskUserContent.slice(markerIndex + marker.length);
+        expect(contextPart).toContain(`alt="${IMAGE_PROMPT}"`);
+        expect(currentPart).not.toContain('data-illustration-id');
 
-        const cleanedPrompt = await page.evaluate(async () => {
+        const cleanedPrompt = await page.evaluate(() => {
             const ctx = window.Luker.getContext();
-            const eventData = {
-                prompt: 'before <img src="/user/images/a.png" data-illustration-id="ill_1"> after',
-                dryRun: false,
-            };
-            await ctx.eventSource.emit(ctx.eventTypes.GENERATE_AFTER_COMBINE_PROMPTS, eventData);
-            return eventData.prompt;
+            return ctx.regex.applyRegex(
+                'before <img src="/user/images/a.png" data-illustration-id="ill_1"> after',
+                ctx.regex.placement.AI_OUTPUT,
+                { isPrompt: true, depth: 0 },
+            );
         });
-        expect(cleanedPrompt).toBe('before  after');
+        expect(cleanedPrompt).toBe('before after');
     });
 
     test('an old chat with illustrations renders and stays clickable after a restart', async ({ page }) => {

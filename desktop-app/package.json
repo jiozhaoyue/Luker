@@ -30,15 +30,20 @@
     "files": [
       "main.js",
       "appimage-update.js",
+      "context-menu.js",
       "data-location.js",
+      "first-run.html",
+      "first-run-preload.js",
       "http-auth.js",
       "http-auth.html",
       "http-auth-preload.js",
       "install-flavour.js",
+      "startup-config.js",
       "window-behaviour.js",
       "preload.js",
       "loading.html",
       "tray-icon.png",
+      "tray-icon-dark.png",
       "package.json"
     ],
     "extraResources": [
@@ -89,6 +94,13 @@
         }
       ],
       "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "deleteAppDataOnUninstall": false
     },
     "linux": {
       "target": [

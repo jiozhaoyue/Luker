@@ -1,17 +1,22 @@
 /**
  * Client-only entries of the diagnostics menu.
  *
- * Both entries appear only where a capture can actually run, so a browser or
- * an app build without a capture path never shows a dead control. Two backends
- * exist: the Android bridge, whose methods return as soon as the request is
- * accepted and report back through `window.LukerDebugCapture`, and the
- * server-side endpoints that the HarmonyOS build drives over same-origin HTTP.
+ * Renderer heap and performance trace entries appear only where a native capture
+ * bridge (`window.LukerAndroid` or `window.LukerHarmony`) exposes the matching
+ * capture methods and reports back through `window.LukerDebugCapture`. Backend
+ * Node heap capture appears whenever the server reports `nodeHeapAvailable`.
  */
 import { registerDebugMenuAction, setDebugMenuToggleState } from './debug-export.js';
 import { translate } from './i18n.js';
-import { downloadArtifact, readCaptureStatus, requestHeapSnapshot, requestTraceStart, requestTraceStop } from './renderer-capture-client.js';
+import {
+    downloadArtifact,
+    readCaptureStatus,
+    requestNodeHeapSnapshot,
+} from './renderer-capture-client.js';
+import { isSelfProfilerSupported } from './self-profiler.js';
 
 const HEAP_ACTION = 'capture-heap';
+const NODE_HEAP_ACTION = 'capture-node-heap';
 const RECORDING_ACTION = 'toggle-perf-recording';
 
 const START_LABEL = 'Start Performance Recording';
@@ -19,12 +24,31 @@ const STOP_LABEL = 'Stop Performance Recording';
 const RECORDING_INDICATOR = 'Recording performance';
 
 let heapCaptureInFlight = false;
+let nodeHeapCaptureInFlight = false;
+
+function hasTraceMethods(candidate) {
+    return typeof candidate.startPerformanceTrace === 'function'
+        && typeof candidate.stopPerformanceTrace === 'function'
+        && typeof candidate.isPerformanceTraceRecording === 'function';
+}
+
+function hasCaptureMethods(candidate) {
+    if (!candidate || typeof candidate !== 'object') {
+        return false;
+    }
+    return typeof candidate.captureHeapSnapshot === 'function' || hasTraceMethods(candidate);
+}
 
 function getBridge() {
     if (typeof window === 'undefined') {
         return null;
     }
-    return window.LukerAndroid ?? null;
+    for (const candidate of [window.LukerAndroid, window.LukerHarmony]) {
+        if (hasCaptureMethods(candidate)) {
+            return candidate;
+        }
+    }
+    return null;
 }
 
 function getItem(action) {
@@ -129,55 +153,32 @@ function togglePerformanceTrace() {
     }
 }
 
-function captureHeapSnapshotOnServer() {
-    if (heapCaptureInFlight) {
+function captureNodeHeapSnapshotOnServer() {
+    if (nodeHeapCaptureInFlight) {
         toastr.warning(translate('A capture is already running.'), translate('Diagnostics'));
         return;
     }
 
-    heapCaptureInFlight = true;
-    requestHeapSnapshot()
+    nodeHeapCaptureInFlight = true;
+    requestNodeHeapSnapshot()
         .then((result) => {
             downloadArtifact(result.name);
             toastr.success(translate('The capture is ready.'), translate('Diagnostics'));
         })
         .catch((error) => {
-            console.error('[debug-menu-capture] heap capture failed', error);
+            console.error('[debug-menu-capture] backend heap capture failed', error);
             toastr.error(error.message, translate('Diagnostics'));
         })
         .finally(() => {
-            heapCaptureInFlight = false;
-        });
-}
-
-function togglePerformanceTraceOnServer() {
-    // The server owns the session, so read the current state instead of
-    // trusting the label the page last rendered.
-    readCaptureStatus()
-        .then((status) => {
-            const recording = !!status.recording;
-            const request = recording ? requestTraceStop() : requestTraceStart();
-            return request.then((result) => ({ recording, result }));
-        })
-        .then(({ recording, result }) => {
-            renderRecordingState(!recording);
-            if (recording) {
-                downloadArtifact(result.name);
-            }
-            toastr.success(
-                recording ? translate('Performance recording stopped.') : translate('Performance recording started.'),
-                translate('Diagnostics'),
-            );
-        })
-        .catch((error) => {
-            console.error('[debug-menu-capture] trace toggle failed', error);
-            toastr.error(error.message, translate('Diagnostics'));
+            nodeHeapCaptureInFlight = false;
         });
 }
 
 function onCaptureReady(kind) {
     if (kind === 'heap') {
         heapCaptureInFlight = false;
+    } else if (kind === 'trace') {
+        renderRecordingState(isRecording());
     }
     toastr.success(translate('The capture is ready.'), translate('Diagnostics'));
 }
@@ -185,8 +186,14 @@ function onCaptureReady(kind) {
 function onCaptureFailed(kind, message) {
     if (kind === 'heap') {
         heapCaptureInFlight = false;
+    } else if (kind === 'trace') {
+        renderRecordingState(isRecording());
     }
     toastr.error(message || translate('The capture failed.'), translate('Diagnostics'));
+}
+
+function onCaptureStateChanged() {
+    renderRecordingState(isRecording());
 }
 
 function initBridgeCapture(bridge) {
@@ -195,9 +202,7 @@ function initBridgeCapture(bridge) {
         registerDebugMenuAction(HEAP_ACTION, captureHeapSnapshot);
     }
 
-    if (typeof bridge.startPerformanceTrace === 'function'
-        && typeof bridge.stopPerformanceTrace === 'function'
-        && typeof bridge.isPerformanceTraceRecording === 'function') {
+    if (hasTraceMethods(bridge)) {
         setItemVisible(RECORDING_ACTION, true);
         registerDebugMenuAction(RECORDING_ACTION, togglePerformanceTrace);
         try {
@@ -209,26 +214,24 @@ function initBridgeCapture(bridge) {
         }
     }
 
-    window.LukerDebugCapture = { onCaptureReady, onCaptureFailed };
+    window.LukerDebugCapture = { onCaptureReady, onCaptureFailed, onCaptureStateChanged };
 }
 
-function initServerCapture() {
-    readCaptureStatus()
+function initBackendHeapCapture() {
+    const statusPromise = readCaptureStatus();
+    if (!statusPromise || typeof statusPromise.then !== 'function') {
+        return;
+    }
+    statusPromise
         .then((status) => {
-            if (!status.available) {
-                console.debug('[debug-menu-capture] renderer capture unavailable', status.reason);
+            if (!status?.nodeHeapAvailable) {
                 return;
             }
-
-            document.documentElement.classList.add('luker-native-client');
-            setItemVisible(HEAP_ACTION, true);
-            registerDebugMenuAction(HEAP_ACTION, captureHeapSnapshotOnServer);
-            setItemVisible(RECORDING_ACTION, true);
-            registerDebugMenuAction(RECORDING_ACTION, togglePerformanceTraceOnServer);
-            renderRecordingState(!!status.recording);
+            setItemVisible(NODE_HEAP_ACTION, true);
+            registerDebugMenuAction(NODE_HEAP_ACTION, captureNodeHeapSnapshotOnServer);
         })
         .catch((error) => {
-            console.error('[debug-menu-capture] renderer capture probe failed', error);
+            console.error('[debug-menu-capture] backend capture probe failed', error);
         });
 }
 
@@ -236,13 +239,13 @@ function initServerCapture() {
  * Reveal and wire whichever capture entries this build supports.
  */
 export function initDebugMenuCapture() {
-    const bridge = getBridge();
+    document.documentElement.classList.toggle('luker-no-self-profiler', !isSelfProfilerSupported());
 
+    const bridge = getBridge();
+    document.documentElement.classList.toggle('luker-native-client', Boolean(bridge));
     if (bridge) {
-        document.documentElement.classList.add('luker-native-client');
         initBridgeCapture(bridge);
-        return;
     }
 
-    initServerCapture();
+    initBackendHeapCapture();
 }

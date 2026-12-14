@@ -28,21 +28,19 @@ import {
     sanitizeDirectorProfile,
 } from './defaults.js';
 import { sanitizeAgendaWorkingProfile } from './agenda-profile.js';
+import { resolveStoredIdToken, sanitizePresetMap } from './editable-spec.js';
 import { sanitizeLoopProfile } from './persistence.js';
 import { sanitizeSpec } from './spec-schema.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from '../../state-errors.js';
-import { formatValidationTargetHint } from '../../state-errors/format.js';
+import { createAgendaPlannerDraft } from './editable-spec.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from '../../lib/state-errors.js';
+import { formatValidationTargetHint } from '../../lib/state-errors-format.js';
+import { ORCH_PRESET_MODES, makeModeMap } from './preset-modes.js';
 
 const MODULE_NAME = 'orchestrator';
 const DEFAULT_PRESET_ID = 'default';
 const DEFAULT_PRESET_NAME = 'Default';
 
-const ALL_MODES = Object.freeze([
-    ORCH_EXECUTION_MODE_SPEC,
-    ORCH_EXECUTION_MODE_AGENDA,
-    ORCH_EXECUTION_MODE_LOOP,
-    ORCH_EXECUTION_MODE_DIRECTOR,
-]);
+const ALL_MODES = ORCH_PRESET_MODES;
 
 function makePresetId() {
     return `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -78,7 +76,7 @@ export function setMigrationPersistHook(fn) {
  * preset id, so factory authors order entries by "what should be active by
  * default on a fresh install".
  */
-function seedFactoryEntries(c, mode) {
+function seedFactoryEntries(c, mode, context = null) {
     const factory = createFactoryPresetForMode(mode);
     const rawEntries = Array.isArray(factory)
         ? factory
@@ -89,10 +87,56 @@ function seedFactoryEntries(c, mode) {
         delete payload.id;
         c.libraries[mode][id] = sanitizePresetEntry(mode, payload);
     }
-    c.activeIds[mode] = rawEntries[0]?.id || DEFAULT_PRESET_ID;
+    let activeId = rawEntries[0]?.id || DEFAULT_PRESET_ID;
+    // 若调用方（如奶人版预制方案包）已在首次播种前显式指定了有效的出厂预设 ID，优先保留该指定，避免被覆盖
+    const presetExistingActiveId = String(c.activeIds[mode] || '').trim();
+    if (presetExistingActiveId && c.libraries[mode][presetExistingActiveId]) {
+        activeId = presetExistingActiveId;
+    } else if (mode === ORCH_EXECUTION_MODE_DIRECTOR && rawEntries.length > 1) {
+        // 导演模式首次初始化且传入宿主上下文时，按记忆图开启状态智能选择默认方案：
+        // 已开启记忆图 → default-full（记忆图 + 搜索）；未开启记忆图 → default（无记忆图，无搜索）
+        const extSettings = context?.extensionSettings;
+        if (extSettings && typeof extSettings === 'object') {
+            const memoryOn = Boolean(context?.getExtensionApi?.('memory-graph')?.isEnabled?.());
+            const preferredId = memoryOn ? 'default-full' : DEFAULT_PRESET_ID;
+            if (c.libraries[mode][preferredId]) {
+                activeId = preferredId;
+            }
+        }
+    }
+    c.activeIds[mode] = activeId;
 }
 
-function sanitizePresetEntry(mode, entry) {
+/**
+ * 若指定模式的全局预设库中缺少某个出厂预设 ID（如老账号迁移仅保留 default，或被用户删掉 default-full），
+ * 仅补种该缺失槽位，绝不覆写用户已有的其他预设或当前活跃选择。
+ * @returns {boolean} 目标槽位最终是否存在
+ */
+export function ensureFactoryPreset(settings, mode, presetId = DEFAULT_PRESET_ID) {
+    if (!settings || typeof settings !== 'object') return false;
+    const normalizedMode = String(mode || '').trim().toLowerCase();
+    if (!ALL_MODES.includes(normalizedMode)) return false;
+    const id = String(presetId || DEFAULT_PRESET_ID).trim() || DEFAULT_PRESET_ID;
+    if (!settings.presetLibraries || typeof settings.presetLibraries !== 'object') {
+        settings.presetLibraries = makeModeMap(() => ({}));
+    }
+    if (!settings.presetLibraries[normalizedMode] || typeof settings.presetLibraries[normalizedMode] !== 'object') {
+        settings.presetLibraries[normalizedMode] = {};
+    }
+    if (settings.presetLibraries[normalizedMode][id]) return true;
+    const factory = createFactoryPresetForMode(normalizedMode);
+    const rawEntries = Array.isArray(factory)
+        ? factory
+        : [{ id: DEFAULT_PRESET_ID, ...factory }];
+    const match = rawEntries.find(e => (e?.id || DEFAULT_PRESET_ID) === id);
+    if (!match) return false;
+    const payload = { ...match };
+    delete payload.id;
+    settings.presetLibraries[normalizedMode][id] = sanitizePresetEntry(normalizedMode, payload);
+    return true;
+}
+
+export function sanitizePresetEntry(mode, entry) {
     const raw = entry && typeof entry === 'object' ? entry : {};
     const name = String(raw.name || DEFAULT_PRESET_NAME).trim() || DEFAULT_PRESET_NAME;
     if (mode === ORCH_EXECUTION_MODE_LOOP) {
@@ -106,18 +150,81 @@ function sanitizePresetEntry(mode, entry) {
     }
     // spec
     const spec = sanitizeSpec(raw.spec || {});
-    const presets = raw.presets && typeof raw.presets === 'object' ? raw.presets : {};
+    const presets = sanitizePresetMap(raw.presets);
+    repairLegacySlugPresetRefs(spec, presets);
     return { name, spec, presets };
+}
+
+// Exact copy of the v2.8.0 preset-key slug transform:
+// `git show v2.8.0:public/scripts/extensions/orchestrator/editable-spec.js`,
+// `sanitizeIdentifierToken` (lines 62-68). v2.8.0 applied it to preset map
+// keys but kept node `preset` refs raw, so stored profiles can hold a raw
+// ref whose content sits under the slugged key.
+export function legacySlugPresetKey(value) {
+    return String(value || '')
+        .trim()
+        .replace(/\s+/g, '_')
+        .replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+/**
+ * Re-point spec node `preset` refs that v2.8.0 left dangling. A ref is
+ * re-pointed to its legacy slug only when the ref resolves to no key, the slug
+ * differs from the ref and is a key, no other missing ref slugs to the same
+ * key, and no node references the slug key directly — the last two reject
+ * slug keys that v2.8.0 produced by merging several raw keys. Keys are never
+ * renamed. String-form nodes count as refs; a ref used by a string-form
+ * node is left as is, since its id and preset are the same string.
+ */
+function repairLegacySlugPresetRefs(spec, presets) {
+    const stages = Array.isArray(spec?.stages) ? spec.stages : [];
+    if (!presets || typeof presets !== 'object' || stages.length === 0) return;
+    const presetIds = Object.keys(presets);
+    const hasKey = key => Object.prototype.hasOwnProperty.call(presets, key);
+    const refs = new Set();
+    const stringNodeRefs = new Set();
+    for (const stage of stages) {
+        for (const node of Array.isArray(stage?.nodes) ? stage.nodes : []) {
+            const ref = typeof node === 'string' ? node : String(node?.preset || '');
+            if (!ref) continue;
+            refs.add(ref);
+            if (typeof node === 'string') stringNodeRefs.add(ref);
+        }
+    }
+    const missingRefsBySlug = new Map();
+    for (const ref of refs) {
+        if (resolveStoredIdToken(presetIds, ref).status !== 'missing') continue;
+        const slug = legacySlugPresetKey(ref);
+        if (!slug || slug === ref || !hasKey(slug)) continue;
+        if (!missingRefsBySlug.has(slug)) missingRefsBySlug.set(slug, new Set());
+        missingRefsBySlug.get(slug).add(ref);
+    }
+    const repoint = new Map();
+    for (const [slug, missingRefs] of missingRefsBySlug) {
+        if (missingRefs.size !== 1 || refs.has(slug)) continue;
+        const ref = [...missingRefs][0];
+        if (stringNodeRefs.has(ref)) continue;
+        repoint.set(ref, slug);
+    }
+    if (repoint.size === 0) return;
+    for (const stage of stages) {
+        for (const node of Array.isArray(stage?.nodes) ? stage.nodes : []) {
+            if (!node || typeof node !== 'object') continue;
+            const slug = repoint.get(String(node.preset || ''));
+            if (slug) node.preset = slug;
+        }
+    }
 }
 
 function getScopeContainer(settings, scope, { context, avatar } = {}) {
     if (scope === 'global') {
         if (!settings.presetLibraries || typeof settings.presetLibraries !== 'object') {
-            settings.presetLibraries = { spec: {}, agenda: {}, loop: {}, director: {} };
+            settings.presetLibraries = makeModeMap(() => ({}));
         }
         if (!settings.activePresetIds || typeof settings.activePresetIds !== 'object') {
-            settings.activePresetIds = { spec: '', agenda: '', loop: '', director: '' };
+            settings.activePresetIds = makeModeMap(() => '');
         }
+        if (initializeAgendaPrompts(settings.presetLibraries, settings.chatOverrides)) migrationPersistHook(context, '', ORCH_EXECUTION_MODE_AGENDA);
         return { libraries: settings.presetLibraries, activeIds: settings.activePresetIds };
     }
     if (scope === 'character') {
@@ -127,14 +234,34 @@ function getScopeContainer(settings, scope, { context, avatar } = {}) {
         const ext = character.data?.extensions?.[MODULE_NAME];
         if (!ext || typeof ext !== 'object') return null;
         if (!ext.presetLibraries || typeof ext.presetLibraries !== 'object') {
-            ext.presetLibraries = { spec: {}, agenda: {}, loop: {}, director: {} };
+            ext.presetLibraries = makeModeMap(() => ({}));
         }
         if (!ext.activePresetIds || typeof ext.activePresetIds !== 'object') {
-            ext.activePresetIds = { spec: '', agenda: '', loop: '', director: '' };
+            ext.activePresetIds = makeModeMap(() => '');
         }
+        if (initializeAgendaPrompts(ext.presetLibraries)) migrationPersistHook(context, avatar, ORCH_EXECUTION_MODE_AGENDA);
         return { libraries: ext.presetLibraries, activeIds: ext.activePresetIds };
     }
     return null;
+}
+
+function initializeAgendaPrompts(libraries, chatOverrides = {}) {
+    let changed = false;
+    const entries = [
+        ...Object.values(libraries.agenda || {}),
+        ...Object.values(chatOverrides).map(override => override?.agenda).filter(Boolean),
+    ];
+    for (const entry of entries) {
+        if (!entry || typeof entry !== 'object' || entry.planner?.promptDefaultsInitialized === true) continue;
+        entry.planner = createAgendaPlannerDraft(entry.planner || {
+            systemPrompt: entry.plannerSystemPrompt,
+            userPromptTemplate: entry.plannerPrompt,
+            apiPresetName: entry.plannerApiPresetName,
+            promptPresetName: entry.plannerPromptPresetName,
+        });
+        changed = true;
+    }
+    return changed;
 }
 
 export function listPresets(settings, mode, { scope = 'global', context, avatar } = {}) {
@@ -199,7 +326,7 @@ export function setActivePresetId(settings, mode, scope, presetId, { context, av
  * trigger a debounced save), false otherwise. Pure-ish: only mutates
  * the supplied character's extension blob in place.
  */
-export function migrateLegacyCardOverrideForMode(context, avatar, mode) {
+function migrateLegacyCardOverrideForMode(context, avatar, mode) {
     if (!context || !avatar) return false;
     const character = (context.characters || []).find(c => String(c?.avatar || '') === String(avatar));
     if (!character) return false;
@@ -230,10 +357,10 @@ export function migrateLegacyCardOverrideForMode(context, avatar, mode) {
     }
     if (!legacyPayload) return false;
     if (!ext.presetLibraries || typeof ext.presetLibraries !== 'object') {
-        ext.presetLibraries = { spec: {}, agenda: {}, loop: {}, director: {} };
+        ext.presetLibraries = makeModeMap(() => ({}));
     }
     if (!ext.activePresetIds || typeof ext.activePresetIds !== 'object') {
-        ext.activePresetIds = { spec: '', agenda: '', loop: '', director: '' };
+        ext.activePresetIds = makeModeMap(() => '');
     }
     if (!ext.presetLibraries[mode] || typeof ext.presetLibraries[mode] !== 'object') {
         ext.presetLibraries[mode] = {};
@@ -322,7 +449,7 @@ function ensureDefaultSeeded(settings, mode, scope, { context, avatar } = {}) {
         if (scope === 'character') {
             return null;
         }
-        seedFactoryEntries(c, mode);
+        seedFactoryEntries(c, mode, context);
     }
     // Single-scope model: an empty active slot is the explicit "run the
     // global active preset" choice — never auto-heal it to the first
@@ -360,14 +487,14 @@ export function deletePreset(settings, mode, scope, presetId, { context, avatar 
             // Character scope deletes its last preset → leave the library
             // empty rather than re-seeding a factory default. Seeding here
             // would synthesize a phantom override (the card would read
-            // `hasCharacter*Override === true` again on the next render)
+            // `getRuntimePresetScope(...) === 'character'` again on the next render)
             // and silently undo the user's intent to clear that mode.
             c.activeIds[mode] = '';
         } else {
             // Global scope must always have at least one preset to render
             // an editable workspace → re-seed Default and make it active.
             // For director, this seeds BOTH Full and Minimal (see B4).
-            seedFactoryEntries(c, mode);
+            seedFactoryEntries(c, mode, context);
         }
     } else if (wasActive) {
         c.activeIds[mode] = Object.keys(c.libraries[mode])[0];
@@ -496,8 +623,8 @@ export function allModes() {
  */
 export function migrateGlobalLegacyToLibraries(settings) {
     if (!settings || typeof settings !== 'object') return;
-    if (!settings.presetLibraries) settings.presetLibraries = { spec: {}, agenda: {}, loop: {}, director: {} };
-    if (!settings.activePresetIds) settings.activePresetIds = { spec: '', agenda: '', loop: '', director: '' };
+    if (!settings.presetLibraries) settings.presetLibraries = makeModeMap(() => ({}));
+    if (!settings.activePresetIds) settings.activePresetIds = makeModeMap(() => '');
     for (const mode of ALL_MODES) {
         if (!settings.presetLibraries[mode]) settings.presetLibraries[mode] = {};
         if (settings.presetLibraries[mode][DEFAULT_PRESET_ID]) {

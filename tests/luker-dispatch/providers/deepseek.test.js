@@ -223,4 +223,81 @@ describe('dispatchDeepSeek', () => {
         expect(body.thinking).toBeUndefined();
         expect(body.reasoning_effort).toBeUndefined();
     });
+
+    test('drops logprobs and tool_choice in thinking/deepseek-reasoner mode and omits deprecated penalties', async () => {
+        const reasoner = fakeCtx({
+            body: {
+                model: 'deepseek-reasoner',
+                logprobs: 5,
+                presence_penalty: 0,
+                frequency_penalty: 0,
+                tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+                tool_choice: { type: 'function', function: { name: 'lookup' } },
+            },
+        });
+        await dispatchDeepSeek(reasoner);
+        const reasonerBody = JSON.parse(reasoner.fetch.mock.calls[0][1].body);
+        expect('logprobs' in reasonerBody).toBe(false);
+        expect('top_logprobs' in reasonerBody).toBe(false);
+        expect('tool_choice' in reasonerBody).toBe(false);
+        expect('presence_penalty' in reasonerBody).toBe(false);
+        expect('frequency_penalty' in reasonerBody).toBe(false);
+
+        const chatThinking = fakeCtx({
+            body: {
+                model: 'deepseek-chat',
+                reasoning_effort: 'high',
+                logprobs: 5,
+            },
+        });
+        await dispatchDeepSeek(chatThinking);
+        const chatThinkingBody = JSON.parse(chatThinking.fetch.mock.calls[0][1].body);
+        expect('logprobs' in chatThinkingBody).toBe(false);
+        expect('top_logprobs' in chatThinkingBody).toBe(false);
+
+        const chatNonThinking = fakeCtx({
+            body: {
+                model: 'deepseek-chat',
+                reasoning_effort: 'off',
+                logprobs: 5,
+            },
+        });
+        await dispatchDeepSeek(chatNonThinking);
+        const chatBody = JSON.parse(chatNonThinking.fetch.mock.calls[0][1].body);
+        expect(chatBody.logprobs).toBe(true);
+        expect(chatBody.top_logprobs).toBe(5);
+    });
+
+    test('strips foreign replay fields before post-processing consecutive assistant messages', async () => {
+        const ctx = fakeCtx({
+            body: {
+                messages: [
+                    { role: 'user', content: 'start' },
+                    {
+                        role: 'assistant',
+                        content: 'first part',
+                        native_content_blocks: [{ type: 'text', text: 'first part' }],
+                        reasoning_blocks: [{ type: 'thinking', thinking: 't1', signature: 's1' }],
+                    },
+                    {
+                        role: 'assistant',
+                        content: 'second part',
+                        native_parts: [{ text: 'second part' }],
+                        responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'second part' }] }],
+                    },
+                ],
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        const wireBody = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(wireBody.messages).toHaveLength(2);
+        expect(wireBody.messages[0]).toEqual({ role: 'user', content: 'start' });
+        expect(wireBody.messages[1]).toEqual({
+            role: 'assistant',
+            content: 'first part\n\nsecond part',
+            prefix: true,
+            reasoning_content: ' ',
+        });
+    });
 });

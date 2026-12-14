@@ -2,7 +2,7 @@
  * Unit tests for the sync write gate: a per-user-root reader/writer lock,
  * the waiting middleware and the dirty listener.
  */
-import { describe, test, expect, beforeEach, jest } from '@jest/globals';
+import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -22,12 +22,12 @@ import {
     syncWriteGateMiddleware,
     GATED_ROUTES,
     matchGatedRoute,
-    _resetGateForTests,
 } from '../../src/sync/in-progress-gate.js';
 import { SYNC_CATEGORIES } from '../../src/sync/categories.js';
 
-const ROOT = '/tmp/luker-gate-alice';
-const OTHER_ROOT = '/tmp/luker-gate-bob';
+let rootSeq = 0;
+let ROOT = '/tmp/luker-gate-alice-0';
+let OTHER_ROOT = '/tmp/luker-gate-bob-0';
 const IDLE = { readers: 0, writerHeld: false, waitingReaders: 0, waitingWriters: 0 };
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -45,7 +45,14 @@ function track(promise) {
 }
 
 beforeEach(() => {
-    _resetGateForTests();
+    setDirtyListener(null);
+    rootSeq += 1;
+    ROOT = `/tmp/luker-gate-alice-${rootSeq}`;
+    OTHER_ROOT = `/tmp/luker-gate-bob-${rootSeq}`;
+});
+
+afterEach(() => {
+    setDirtyListener(null);
 });
 
 describe('opt-in dirty notification trace', () => {
@@ -322,12 +329,13 @@ describe('isGatedPath', () => {
 
     test('matches expanded write paths under the same routers', () => {
         const gated = [
-            '/api/chats/append', '/api/chats/patch', '/api/chats/rename', '/api/chats/delete',
+            '/api/chats/append', '/api/chats/patch', '/api/chats/rename', '/api/chats/rename-character', '/api/chats/delete',
             '/api/chats/meta', '/api/chats/meta/patch', '/api/chats/group/save', '/api/chats/group/append',
             '/api/settings/patch', '/api/settings/make-snapshot', '/api/presets/save', '/api/presets/delete',
             '/api/themes/save', '/api/themes/delete', '/api/quick-replies/save', '/api/moving-ui/save',
             '/api/worldinfo/edit', '/api/worldinfo/import', '/api/characters/edit', '/api/characters/create',
             '/api/characters/delete', '/api/users/me/settings/save',
+            '/api/state/set', '/api/state/patch', '/api/state/delete',
         ];
         for (const p of gated) expect(isGatedPath(p)).toBe(true);
     });
@@ -338,6 +346,7 @@ describe('isGatedPath', () => {
             '/api/chats/state/get', '/api/chats/state/get-batch', '/api/settings/get', '/api/settings/bootstrap',
             '/api/settings/get-snapshots', '/api/presets/state/get', '/api/presets/state/get-batch',
             '/api/worldinfo/get', '/api/worldinfo/list', '/api/characters/all', '/api/characters/get', '/api/characters/chats',
+            '/api/state/get', '/api/state/get-batch',
         ];
         for (const p of allowed) expect(isGatedPath(p)).toBe(false);
     });

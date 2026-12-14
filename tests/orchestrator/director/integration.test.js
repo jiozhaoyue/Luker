@@ -95,7 +95,7 @@ describe('director integration — scripted main agent', () => {
         handle.setText('placeholder');
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 3, tools: {} } },
+            profile: { mode: 'director',  mainAgent: {}, subAgents: [], maxRounds: 3, tools: {}  },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -147,7 +147,7 @@ describe('director integration — scripted main agent', () => {
         handle.setText('placeholder');
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 3, tools: {} } },
+            profile: { mode: 'director',  mainAgent: {}, subAgents: [], maxRounds: 3, tools: {}  },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -191,7 +191,7 @@ describe('director integration — scripted main agent', () => {
 
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 5, tools: {} } },
+            profile: { mode: 'director', mainAgent: {}, subAgents: [], maxRounds: 5, tools: { message: { write_message: true, apply_message_patches: true } } },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -239,14 +239,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'critic', description: 'd', systemPrompt: 's' }],
-                    maxRounds: 10,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'critic', description: 'd', systemPrompt: 's' }],
+                maxRounds: 10,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: { message: { write_message: true, apply_message_patches: true } },
             },
             eventData: ev,
             deps: {
@@ -322,14 +320,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'critic', description: 'crit', systemPrompt: 'be a critic' }],
-                    maxRounds: 5,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'critic', description: 'crit', systemPrompt: 'be a critic' }],
+                maxRounds: 5,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -416,17 +412,15 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [
-                        { id: 'critic', description: 'd', systemPrompt: 's' },
-                        { id: 'planner', description: 'd', systemPrompt: 's' },
-                    ],
-                    maxRounds: 5,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [
+                    { id: 'critic', description: 'd', systemPrompt: 's' },
+                    { id: 'planner', description: 'd', systemPrompt: 's' },
+                ],
+                maxRounds: 5,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -487,7 +481,7 @@ describe('director integration — scripted main agent', () => {
 
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 5, tools: {} } },
+            profile: { mode: 'director', mainAgent: {}, subAgents: [], maxRounds: 5, tools: { message: { write_message: true } } },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -543,7 +537,7 @@ describe('director integration — scripted main agent', () => {
 
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 10, tools: {} } },
+            profile: { mode: 'director', mainAgent: {}, subAgents: [], maxRounds: 10, tools: { message: { write_message: true } } },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -593,7 +587,7 @@ describe('director integration — scripted main agent', () => {
 
         await expect(runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 10, tools: {} } },
+            profile: { mode: 'director',  mainAgent: {}, subAgents: [], maxRounds: 10, tools: {}  },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -636,7 +630,7 @@ describe('director integration — scripted main agent', () => {
 
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 4, tools: {} } },
+            profile: { mode: 'director', mainAgent: {}, subAgents: [], maxRounds: 4, tools: { message: { write_message: true } } },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -705,15 +699,13 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'critic', description: 'a critic', systemPrompt: 'be a critic' }],
-                    maxRounds: 5,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    // Enable the chat tool so the sub-agent can use it.
-                    tools: { chat: { read_range: true } },
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'critic', description: 'a critic', systemPrompt: 'be a critic' }],
+                maxRounds: 5,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                // Enable the chat tool so the sub-agent can use it.
+                tools: { chat: { read_range: true } },
             },
             eventData: ev,
             deps: {
@@ -778,7 +770,7 @@ describe('director integration — scripted main agent', () => {
 
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 5, tools: {} } },
+            profile: { mode: 'director', mainAgent: {}, subAgents: [], maxRounds: 5, tools: { message: { write_message: true, apply_message_patches: true } } },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -832,14 +824,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'critic', description: 'c', systemPrompt: 'c' }],
-                    maxRounds: 5,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'critic', description: 'c', systemPrompt: 'c' }],
+                maxRounds: 5,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -881,14 +871,15 @@ describe('director integration — scripted main agent', () => {
                     reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
                     return;
                 }
-                opts.abortSignal?.addEventListener('abort', () => {
-                    reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-                }, { once: true });
                 // Don't resolve naturally — wait for abort. Fallback at
                 // 200ms in case the test logic misses cancel, so the test
                 // doesn't hang forever; the assertion will still catch
                 // the missing cancel.
-                setTimeout(resolve, 200);
+                const fallbackTimer = setTimeout(resolve, 200);
+                opts.abortSignal?.addEventListener('abort', () => {
+                    clearTimeout(fallbackTimer);
+                    reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+                }, { once: true });
             });
             return { assistantText: 'never reached', toolCalls: [], reasoning: null, finishReason: 'stop' };
         });
@@ -911,14 +902,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'slow', description: '', systemPrompt: 's' }],
-                    maxRounds: 6,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'slow', description: '', systemPrompt: 's' }],
+                maxRounds: 6,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -987,17 +976,15 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [
-                        { id: 'curator', description: 'cur', systemPrompt: 'You are a curator.' },
-                        { id: 'brainstormer', description: 'b', systemPrompt: 'You are a brainstormer.' },
-                    ],
-                    maxRounds: 8,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [
+                    { id: 'curator', description: 'cur', systemPrompt: 'You are a curator.' },
+                    { id: 'brainstormer', description: 'b', systemPrompt: 'You are a brainstormer.' },
+                ],
+                maxRounds: 8,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -1063,14 +1050,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 'brainstormer', description: '', systemPrompt: 'You are a brainstormer.' }],
-                    maxRounds: 4,
-                    maxConcurrentSubagents: 3,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 'brainstormer', description: '', systemPrompt: 'You are a brainstormer.' }],
+                maxRounds: 4,
+                maxConcurrentSubagents: 3,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -1141,14 +1126,12 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [{ id: 's1', description: '', systemPrompt: 'sub one' }],
-                    maxRounds: 5,
-                    maxConcurrentSubagents: 1,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [{ id: 's1', description: '', systemPrompt: 'sub one' }],
+                maxRounds: 5,
+                maxConcurrentSubagents: 1,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -1210,17 +1193,15 @@ describe('director integration — scripted main agent', () => {
             handle,
             profile: {
                 mode: 'director',
-                director: {
-                    mainAgent: {},
-                    subAgents: [
-                        { id: 'A', description: '', systemPrompt: 'sub A' },
-                        { id: 'B', description: '', systemPrompt: 'sub B' },
-                    ],
-                    maxRounds: 4,
-                    maxConcurrentSubagents: 2,
-                    maxTotalSubagentRuns: 5,
-                    tools: {},
-                },
+                mainAgent: {},
+                subAgents: [
+                    { id: 'A', description: '', systemPrompt: 'sub A' },
+                    { id: 'B', description: '', systemPrompt: 'sub B' },
+                ],
+                maxRounds: 4,
+                maxConcurrentSubagents: 2,
+                maxTotalSubagentRuns: 5,
+                tools: {},
             },
             eventData: ev,
             deps: {
@@ -1288,7 +1269,7 @@ describe('director integration — scripted main agent', () => {
         handle.setText('placeholder');
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 3, tools: { note: { open: true } } } },
+            profile: { mode: 'director',  mainAgent: {}, subAgents: [], maxRounds: 3, tools: { note: { open: true } }  },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -1348,7 +1329,20 @@ describe('director integration — scripted main agent', () => {
         handle.setText('placeholder');
         await runMainAgentLoop({
             handle,
-            profile: { mode: 'director', director: { mainAgent: {}, subAgents: [], maxRounds: 3, tools: { custom: { memory_keyword_search: true } } } },
+            profile: {
+                mode: 'director',
+                mainAgent: {},
+                subAgents: [],
+                maxRounds: 3,
+                tools: { custom: { memory_keyword_search: true } },
+                customTools: [{
+                    name: 'memory_keyword_search',
+                    description: 'search memory',
+                    mode: 'read',
+                    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+                    body: 'return { ok: true };',
+                }],
+            },
             eventData: ev,
             deps: {
                 generateTaskStreamForMainAgent: fakeStream,
@@ -1432,6 +1426,61 @@ describe('director integration — scripted main agent', () => {
         const parsedResult = JSON.parse(toolResultSection.body);
         expect(parsedResult.ok).toBe(true);
         expect(parsedResult.result).toEqual({ ok: true, lines: ['line0'] });
+    });
+
+    test('main agent rejects schema-invalid tool call with INVALID_ARGS feedback and self-corrects on next round', async () => {
+        const { chat, handle } = makeHandle();
+        const ev = {
+            type: 'normal',
+            placeholderMessageId: 0,
+            finalPrompt: '',
+            generateData: {},
+            takeoverHandle: handle,
+            abortSignal: new AbortController().signal,
+        };
+
+        const rounds = [
+            [{ id: 'w_bad', name: 'write_message', args: { text: null, mode: 'append' } }],
+            [
+                { id: 'w_ok', name: 'write_message', args: { text: 'Recovered draft.', mode: 'append' } },
+                { id: 'f_ok', name: 'finalize', args: {} },
+            ],
+        ];
+        let i = 0;
+        const fakeStream = jest.fn(async () => ({
+            assistantText: '',
+            toolCalls: rounds[i++] || [],
+            reasoning: null,
+            finishReason: 'tool_calls',
+            usage: null,
+            raw: null,
+        }));
+
+        await runMainAgentLoop({
+            handle,
+            profile: {
+                mode: 'director',
+                mainAgent: {},
+                subAgents: [],
+                maxRounds: 4,
+                tools: { message: { write_message: true } },
+            },
+            eventData: ev,
+            deps: {
+                generateTaskStreamForMainAgent: fakeStream,
+                generateTask: jest.fn(),
+                chat,
+            },
+        });
+
+        expect(chat[0].mes).toBe('Recovered draft.');
+        const round2Messages = fakeStream.mock.calls[1][0].taskMessages;
+        const errMsg = round2Messages.find(m => m.role === 'tool' && m.tool_call_id === 'w_bad');
+        expect(errMsg).toBeDefined();
+        const parsed = JSON.parse(errMsg.content);
+        expect(parsed.ok).toBe(false);
+        expect(parsed.code).toBe('INVALID_ARGS');
+        expect(parsed.error).toContain('expected type \'string\', got \'null\'');
     });
 });
 

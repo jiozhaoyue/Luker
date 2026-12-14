@@ -3,6 +3,7 @@ import fs from 'node:fs';
 
 import vectra from 'vectra';
 import express from 'express';
+import fetch from 'node-fetch';
 import sanitize from 'sanitize-filename';
 
 import { getNomicAIBatchVector, getNomicAIVector } from '../vectors/nomicai-vectors.js';
@@ -28,6 +29,12 @@ import {
     getInspectionAbortSignal,
 } from '../request-inspector.js';
 import { runGatedWrite } from '../sync/in-progress-gate.js';
+import { redactError } from '../util/redact.js';
+import {
+    ProbeError,
+    createTransientProbeProxyFetch,
+    isAbortError,
+} from './backends/model-list-probe-utils.js';
 
 // Vector sources that never hit an upstream HTTP endpoint from the server:
 //   - transformers  → local xenova/transformers pipeline (in-process inference)
@@ -418,7 +425,7 @@ async function regenerateCorruptedIndexErrorHandler(req, res, error) {
         }
     }
 
-    console.error(error);
+    console.error(redactError(error));
     return res.sendStatus(500);
 }
 
@@ -612,25 +619,83 @@ router.post('/rerank', async (req, res) => {
         if (isLocalInferenceUnavailable(error)) {
             return sendLocalInferenceUnavailable(res, error);
         }
-        console.error('Rerank failed:', error);
-        failEmbeddingInspection(req, error?.message || String(error), 500);
-        return res.status(500).json({ error: error.message });
+        const safeError = redactError(error);
+        console.error('Rerank failed:', safeError);
+        failEmbeddingInspection(req, safeError?.message || String(safeError), 500);
+        return res.status(500).json({ error: safeError?.message || 'Rerank failed' });
     }
 });
 
 router.post('/models', async (req, res) => {
+    const controller = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) {
+            controller.abort();
+        }
+    };
+    res.on('close', onClose);
+    let proxyCleanup = () => {};
+
     try {
-        const source = String(req.body.source || '').trim();
+        const isDraftProbe = req.body?.draft_probe === true;
+        const source = String(req.body?.source || '').trim();
         if (!source) {
+            if (isDraftProbe) {
+                return res.status(400).json({ error: true, code: 'invalid_request', message: 'Source is required.' });
+            }
             return res.sendStatus(400);
         }
 
-        const mode = req.body.mode === 'rerank' ? 'rerank' : 'embed';
-        const models = await listModels({ source, mode, request: req });
+        const mode = req.body?.mode === 'rerank' ? 'rerank' : 'embed';
+        let fetchImpl;
+        if (isDraftProbe && req.body?.network_proxy !== undefined && req.body?.network_proxy !== null && String(req.body.network_proxy).trim() !== '') {
+            const proxyBound = createTransientProbeProxyFetch(fetch, req.body.network_proxy);
+            fetchImpl = proxyBound.fetchImpl;
+            proxyCleanup = proxyBound.cleanup;
+        }
+
+        const models = await listModels({
+            source,
+            mode,
+            request: req,
+            signal: controller.signal,
+            ...(fetchImpl ? { fetchImpl } : {}),
+        });
+        if (controller.signal.aborted || res.writableEnded || res.destroyed) {
+            return;
+        }
         return res.json(models);
     } catch (error) {
-        console.error('Vector model list failed:', error);
-        return res.status(500).json({ error: error.message });
+        if (controller.signal.aborted || res.writableEnded || res.destroyed || isAbortError(error)) {
+            if (!res.writableEnded && !res.destroyed) {
+                res.status(499).end();
+            }
+            return;
+        }
+        if (error instanceof ProbeError) {
+            if (error.status >= 500) {
+                console.error('Vector draft model probe failed:', redactError(error));
+            }
+            return res.status(error.status).json({
+                error: true,
+                code: error.code,
+                ...(error.upstreamStatus !== undefined ? { status: error.upstreamStatus } : {}),
+                message: error.message,
+            });
+        }
+        const safeError = redactError(error);
+        console.error('Vector model list failed:', safeError);
+        if (req.body?.draft_probe === true) {
+            return res.status(502).json({
+                error: true,
+                code: 'connection_failed',
+                message: safeError?.message || 'Vector model list failed',
+            });
+        }
+        return res.status(500).json({ error: safeError?.message || 'Vector model list failed' });
+    } finally {
+        res.off('close', onClose);
+        proxyCleanup();
     }
 });
 
@@ -660,8 +725,9 @@ router.post('/test', async (req, res) => {
         if (isLocalInferenceUnavailable(error)) {
             return sendLocalInferenceUnavailable(res, error);
         }
-        console.error('Vector connection test failed:', error);
-        return res.status(500).json({ error: error.message });
+        const safeError = redactError(error);
+        console.error('Vector connection test failed:', safeError);
+        return res.status(500).json({ error: safeError?.message || 'Vector connection test failed' });
     }
 });
 

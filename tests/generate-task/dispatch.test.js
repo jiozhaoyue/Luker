@@ -46,11 +46,12 @@ describe('dispatchToSender — openai', () => {
 });
 
 describe('dispatchToSender — koboldhorde', () => {
-    test('calls generateHorde with text payload', async () => {
+    test('calls generateHorde with text payload and forwards transientSessionId / onPreparedRequest', async () => {
         let captured = null;
+        const onPreparedRequest = () => {};
         const senders = {
-            generateHorde: async (prompt, params, signal) => {
-                captured = { prompt, params, signal };
+            generateHorde: async (prompt, params, signal, reportProgress, options) => {
+                captured = { prompt, params, signal, reportProgress, options };
                 return { results: [{ text: 'horde reply' }] };
             },
             getKoboldGenerationData: () => ({ stub: true }),
@@ -65,9 +66,16 @@ describe('dispatchToSender — koboldhorde', () => {
         const out = await dispatchToSender({
             requestApi: 'koboldhorde',
             payload: 'folded text prompt',
+            transientSessionId: '550e8400-e29b-41d4-a716-446655440000',
+            onPreparedRequest,
             abortSignal: undefined,
         }, { senders });
         expect(captured.prompt).toBe('folded text prompt');
+        expect(captured.reportProgress).toBe(false);
+        expect(captured.options).toEqual({
+            transientSessionId: '550e8400-e29b-41d4-a716-446655440000',
+            onPreparedRequest,
+        });
         expect(out.results[0].text).toBe('horde reply');
     });
 });
@@ -209,6 +217,31 @@ describe('normalizeResponse — openai', () => {
             .toThrow(expect.objectContaining({ name: 'GenerateTaskError', code: 'json_schema_violation' }));
     });
 
+    test('json mode strips leading <think> reasoning blocks before JSON.parse without altering JSON string values', () => {
+        const chatRaw = {
+            choices: [{
+                message: {
+                    content: '<think>step 1\nstep 2</think>\n{"answer":42,"note":"<think>keep</think>"}',
+                },
+            }],
+        };
+        const r1 = normalizeResponse({ requestApi: 'openai', mode: 'json', raw: chatRaw });
+        expect(r1.jsonData).toEqual({ answer: 42, note: '<think>keep</think>' });
+
+        const r2 = normalizeResponse({
+            requestApi: 'openai',
+            mode: 'json',
+            raw: '  <THINK>plan</THINK> <think>verify</think> {"ok":true}',
+        });
+        expect(r2.jsonData).toEqual({ ok: true });
+
+        expect(() => normalizeResponse({
+            requestApi: 'openai',
+            mode: 'json',
+            raw: '<think>unclosed {"ok":true}',
+        })).toThrow(expect.objectContaining({ name: 'GenerateTaskError', code: 'json_schema_violation' }));
+    });
+
     test('json mode extracts usage and finishReason from chat-completion shape', () => {
         const raw = {
             choices: [{
@@ -276,7 +309,7 @@ describe('dispatchToSenderStreaming — openai', () => {
                 // mirror openai.js streaming sender: returns a generator factory
                 async function* gen() {
                     yield { text: 'Hello', toolCalls: [], state: { reasoning: '', signature: '', images: [], toolSignatures: {} } };
-                    yield { text: 'Hello world', toolCalls: [], state: { reasoning: '', signature: '', images: [], toolSignatures: {} } };
+                    yield { text: 'Hello world', toolCalls: [], state: { reasoning: '', signature: '', images: [], toolSignatures: {}, finishReason: 'stop' } };
                 }
                 return gen;
             },
@@ -298,6 +331,26 @@ describe('dispatchToSenderStreaming — openai', () => {
         expect(raw.choices[0].message.tool_calls).toEqual([]);
         expect(raw.choices[0].finish_reason).toBe('stop');
         expect(raw.usage).toBeNull();
+    });
+
+    test('preserves null finish_reason when stream ends without a finishReason', async () => {
+        const senders = {
+            sendOpenAIRequest: async () => {
+                async function* gen() {
+                    yield { text: 'partial', toolCalls: [], state: { reasoning: '', signature: '', images: [], toolSignatures: {} } };
+                }
+                return gen;
+            },
+        };
+        const out = dispatchToSenderStreaming({
+            requestApi: 'openai',
+            payload: [{ role: 'user', content: 'hi' }],
+        }, { senders });
+        const drained = [];
+        for await (const c of out.stream) drained.push(c);
+        expect(drained).toHaveLength(1);
+        const raw = await out.rawTerminal;
+        expect(raw.choices[0].finish_reason).toBeNull();
     });
 
     test('yields reasoning deltas separately from text', async () => {

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
     keyToEnv,
@@ -23,6 +24,8 @@ import {
     trimV1,
     trimTrailingSlash,
     mutateJsonString,
+    isGitMetadataSegment,
+    hasGitMetadataSegment,
     isPathUnderParent,
     isFileURL,
     getRequestURL,
@@ -37,8 +40,41 @@ import {
     Cache,
     MemoryLimitedMap,
     getLanAddressCandidates,
+    isManagedLanAddress,
+    isLoopbackBaseUrl,
+    buildLanUrlCandidateDetails,
     buildLanBaseUrlCandidates,
+    createDrainingThrottle,
 } from '../src/util';
+
+describe('isGitMetadataSegment & hasGitMetadataSegment', () => {
+    test.each([
+        '.git',
+        '.GIT',
+        '.Git',
+        '.git.',
+        '.git ',
+        '.git. . ',
+    ])('identifies %p as a git metadata segment', (segment) => {
+        expect(isGitMetadataSegment(segment)).toBe(true);
+        expect(hasGitMetadataSegment(segment)).toBe(true);
+        expect(hasGitMetadataSegment(`extensions/demo/${segment}/config`)).toBe(true);
+        expect(hasGitMetadataSegment(`extensions\\demo\\${segment}\\HEAD`)).toBe(true);
+    });
+
+    test.each([
+        '.gitignore',
+        '.github',
+        'my.git',
+        'repo.git',
+        'git',
+        'index.js',
+        '',
+    ])('allows non-.git segment %p', (segment) => {
+        expect(isGitMetadataSegment(segment)).toBe(false);
+        expect(hasGitMetadataSegment(`extensions/demo/${segment}`)).toBe(false);
+    });
+});
 
 describe('keyToEnv', () => {
     test('should convert dotted key to env var format', () => {
@@ -263,8 +299,28 @@ describe('clientRelativePath', () => {
         expect(clientRelativePath('/data/user', '/data/user/images/pic.png')).toBe('/images/pic.png');
     });
 
-    test('should throw if path does not start with root', () => {
-        expect(() => clientRelativePath('/data/user', '/other/path')).toThrow();
+    test('should normalize relative root against resolved absolute inputPath', () => {
+        const relativeRoot = path.join('data', 'default-user');
+        const resolvedInput = path.resolve(relativeRoot, 'user', 'images', 'pic.png');
+        expect(clientRelativePath(relativeRoot, resolvedInput)).toBe('/user/images/pic.png');
+    });
+
+    test('should normalize absolute root against relative inputPath', () => {
+        const relativeRoot = path.join('data', 'default-user');
+        const resolvedRoot = path.resolve(relativeRoot);
+        const relativeInput = path.join(relativeRoot, 'user', 'images', 'pic.png');
+        expect(clientRelativePath(resolvedRoot, relativeInput)).toBe('/user/images/pic.png');
+    });
+
+    test('should handle trailing separator on root and equal root path', () => {
+        expect(clientRelativePath('/data/user/', '/data/user/images/pic.png')).toBe('/images/pic.png');
+        expect(clientRelativePath('/data/user', '/data/user')).toBe('');
+    });
+
+    test('should throw if path is outside root or only shares a directory name prefix', () => {
+        expect(() => clientRelativePath('/data/user', '/other/path')).toThrow('Input path does not start with the root directory');
+        expect(() => clientRelativePath('/data/user', '/data/user2/images/pic.png')).toThrow('Input path does not start with the root directory');
+        expect(() => clientRelativePath('/data/user', '/data/user/../other/pic.png')).toThrow('Input path does not start with the root directory');
     });
 });
 
@@ -826,19 +882,49 @@ describe('getLanAddressCandidates', () => {
             eth0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }],
             en0: [{ address: '169.254.10.5', family: 'IPv4', internal: false }],
         };
-        expect(getLanAddressCandidates(interfaces)).toEqual([{ address: '192.168.1.20', iface: 'eth0' }]);
+        expect(getLanAddressCandidates(interfaces)).toEqual([{ address: '192.168.1.20', iface: 'eth0', tier: 'lan' }]);
     });
 
-    test('accepts numeric family and sorts private ranges ahead of public ones', () => {
+    test('ranks physical LAN/hotspot interfaces ahead of generic private, public, and cellular/virtual interfaces', () => {
         const interfaces = {
-            rmnet0: [{ address: '10.5.6.7', family: 4, internal: false }],
-            wlan0: [{ address: '192.168.43.1', family: 4, internal: false }],
+            rmnet_data0: [{ address: '10.5.6.7', family: 4, internal: false, cidr: '10.5.6.7/30' }],
+            ccmni0: [{ address: '10.9.8.7', family: 4, internal: false }],
+            docker0: [{ address: '172.17.0.1', family: 4, internal: false }],
+            'Clash Meta': [{ address: '198.18.0.1', family: 4, internal: false }],
+            utun4: [{ address: '100.64.0.12', family: 4, internal: false }],
+            'vEthernet (WSL)': [{ address: '172.24.0.1', family: 4, internal: false }],
+            rndis0: [{ address: '192.168.42.129', family: 4, internal: false }],
             pub0: [{ address: '203.0.113.9', family: 4, internal: false }],
+            eth0: [{ address: '10.0.0.5', family: 4, internal: false }],
+            wlan0: [{ address: '192.168.43.1', family: 4, internal: false, cidr: '192.168.43.1/24' }],
         };
-        expect(getLanAddressCandidates(interfaces).map(candidate => candidate.address)).toEqual([
-            '10.5.6.7',
-            '192.168.43.1',
-            '203.0.113.9',
+        const ranked = getLanAddressCandidates(interfaces);
+        expect(ranked.map(c => [c.address, c.tier])).toEqual([
+            ['192.168.43.1', 'lan'],
+            ['10.0.0.5', 'lan'],
+            ['192.168.42.129', 'private'],
+            ['203.0.113.9', 'other'],
+            ['198.18.0.1', 'deprioritized'],
+            ['10.9.8.7', 'deprioritized'],
+            ['172.17.0.1', 'deprioritized'],
+            ['10.5.6.7', 'deprioritized'],
+            ['100.64.0.12', 'deprioritized'],
+            ['172.24.0.1', 'deprioritized'],
+        ]);
+        expect(ranked[0].cidr).toBe('192.168.43.1/24');
+        expect(ranked[1].cidr).toBeUndefined();
+    });
+
+    test('preserves cidr from info.cidr or derives it from info.netmask when available', () => {
+        const interfaces = {
+            wlan0: [{ address: '192.168.43.1', family: 'IPv4', internal: false, cidr: '192.168.43.1/24' }],
+            eth0: [{ address: '10.0.0.5', family: 'IPv4', internal: false, netmask: '255.255.0.0' }],
+            en1: [{ address: '172.16.0.2', family: 'IPv4', internal: false, netmask: '255.0.255.0' }],
+        };
+        expect(getLanAddressCandidates(interfaces)).toEqual([
+            { address: '172.16.0.2', iface: 'en1', tier: 'lan' },
+            { address: '192.168.43.1', iface: 'wlan0', tier: 'lan', cidr: '192.168.43.1/24' },
+            { address: '10.0.0.5', iface: 'eth0', tier: 'lan', cidr: '10.0.0.5/16' },
         ]);
     });
 
@@ -862,10 +948,10 @@ describe('buildLanBaseUrlCandidates', () => {
         expect(buildLanBaseUrlCandidates('http://127.0.0.1:8000', { listen: false }, interfaces)).toEqual([]);
     });
 
-    test('substitutes each interface address onto the request origin', () => {
+    test('substitutes each interface address onto the request origin with non-10/8 before 10/8', () => {
         expect(buildLanBaseUrlCandidates('http://127.0.0.1:8000', { listen: true }, interfaces)).toEqual([
-            'http://10.0.0.5:8000',
             'http://192.168.43.1:8000',
+            'http://10.0.0.5:8000',
         ]);
     });
 
@@ -887,5 +973,99 @@ describe('buildLanBaseUrlCandidates', () => {
 
     test('returns nothing for an unparsable primary URL', () => {
         expect(buildLanBaseUrlCandidates('not a url', { listen: true }, interfaces)).toEqual([]);
+    });
+});
+
+describe('buildLanUrlCandidateDetails & isManagedLanAddress', () => {
+    test('buildLanUrlCandidateDetails in managed mode excludes public, cellular WAN, and 198.18/15, and marks only Tier 0/1 autoSelect', () => {
+        const interfaces = {
+            wlan0: [{ address: '192.168.43.1', family: 'IPv4', internal: false }],
+            pub0: [{ address: '203.0.113.9', family: 'IPv4', internal: false }],
+            rmnet0: [{ address: '10.5.6.7', family: 'IPv4', internal: false }],
+            'Clash': [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+            tailscale0: [{ address: '100.64.1.2', family: 'IPv4', internal: false }],
+            wg0: [{ address: '10.8.0.2', family: 'IPv4', internal: false }],
+        };
+        expect(buildLanUrlCandidateDetails('http://127.0.0.1:8000', { listen: false }, interfaces, { managed: true })).toEqual([
+            { url: 'http://192.168.43.1:8000', address: '192.168.43.1', iface: 'wlan0', tier: 'lan', autoSelect: true },
+            { url: 'http://100.64.1.2:8000', address: '100.64.1.2', iface: 'tailscale0', tier: 'deprioritized', autoSelect: false },
+            { url: 'http://10.8.0.2:8000', address: '10.8.0.2', iface: 'wg0', tier: 'deprioritized', autoSelect: false },
+        ]);
+        expect(isManagedLanAddress('192.168.43.1', interfaces)).toBe(true);
+        expect(isManagedLanAddress('100.64.1.2', interfaces)).toBe(true);
+        expect(isManagedLanAddress('10.8.0.2', interfaces)).toBe(true);
+        expect(isManagedLanAddress('203.0.113.9', interfaces)).toBe(false);
+        expect(isManagedLanAddress('10.5.6.7', interfaces)).toBe(false);
+        expect(isManagedLanAddress('198.18.0.1', interfaces)).toBe(false);
+        expect(isManagedLanAddress('127.0.0.1', interfaces)).toBe(false);
+    });
+
+    test('host with only Tier 3 overlay and cellular interfaces has zero autoSelect managed candidates', () => {
+        const interfaces = {
+            rmnet0: [{ address: '10.5.6.7', family: 'IPv4', internal: false }],
+            tailscale0: [{ address: '100.64.1.2', family: 'IPv4', internal: false }],
+        };
+        const details = buildLanUrlCandidateDetails('http://127.0.0.1:8000', { listen: false }, interfaces, { managed: true });
+        expect(details).toEqual([
+            { url: 'http://100.64.1.2:8000', address: '100.64.1.2', iface: 'tailscale0', tier: 'deprioritized', autoSelect: false },
+        ]);
+        expect(details.some(d => d.autoSelect)).toBe(false);
+    });
+
+    test('marks other tier autoSelect when listen is true and returns pinned entry with matching interface', () => {
+        const interfaces = {
+            wlan0: [{ address: '192.168.43.1', family: 'IPv4', internal: false }],
+            pub0: [{ address: '203.0.113.9', family: 'IPv4', internal: false }],
+            wg0: [{ address: '10.8.0.2', family: 'IPv4', internal: false }],
+        };
+        expect(buildLanUrlCandidateDetails('http://127.0.0.1:8000', { listen: true }, interfaces)).toEqual([
+            { url: 'http://192.168.43.1:8000', address: '192.168.43.1', iface: 'wlan0', tier: 'lan', autoSelect: true },
+            { url: 'http://203.0.113.9:8000', address: '203.0.113.9', iface: 'pub0', tier: 'other', autoSelect: true },
+            { url: 'http://10.8.0.2:8000', address: '10.8.0.2', iface: 'wg0', tier: 'deprioritized', autoSelect: false },
+        ]);
+        expect(buildLanUrlCandidateDetails(
+            'http://127.0.0.1:8000',
+            { listen: true, listenAddressIPv4: '192.168.43.1' },
+            interfaces,
+        )).toEqual([
+            { url: 'http://192.168.43.1:8000', address: '192.168.43.1', iface: 'wlan0', tier: 'lan', autoSelect: true },
+        ]);
+    });
+});
+
+describe('isLoopbackBaseUrl', () => {
+    test('identifies loopback origins and rejects LAN/empty URLs', () => {
+        expect(isLoopbackBaseUrl('http://127.0.0.1:8000')).toBe(true);
+        expect(isLoopbackBaseUrl('http://127.0.1.1:8000')).toBe(true);
+        expect(isLoopbackBaseUrl('http://localhost:8000')).toBe(true);
+        expect(isLoopbackBaseUrl('http://[::1]:8000')).toBe(true);
+        expect(isLoopbackBaseUrl('http://192.168.1.5:8000')).toBe(false);
+        expect(isLoopbackBaseUrl('')).toBe(false);
+        expect(isLoopbackBaseUrl(null)).toBe(false);
+    });
+});
+
+describe('createDrainingThrottle', () => {
+    test('clears pending args before invoking callback so re-entrant run and throws behave cleanly', () => {
+        const seen = [];
+        const throttle = createDrainingThrottle((value) => {
+            seen.push(value);
+            if (value === 'first') {
+                throttle.run('reentrant');
+            } else if (value === 'boom') {
+                throw new Error('callback failed');
+            }
+        }, 60_000);
+
+        throttle.run('first');
+        // Leading call ran synchronously and re-entrantly queued 'reentrant';
+        // flush must drain 'reentrant' rather than dropping it.
+        throttle.flush();
+        expect(seen).toEqual(['first', 'reentrant']);
+
+        // A throwing callback must not leave stale pending args that replay on flush.
+        expect(() => throttle.run('boom')).toThrow('callback failed');
+        throttle.flush();
+        expect(seen).toEqual(['first', 'reentrant', 'boom']);
     });
 });

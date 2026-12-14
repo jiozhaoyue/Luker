@@ -172,6 +172,9 @@ class AccountWindow extends DataPages {
         if (this.top.view === 'snapshots') {
             return `<button class="dw-btn primary sm${this.snaps.busy ? ' busy' : ''}" data-act="snap-make">${this.snaps.busy ? ic('sync', 'dw-spin') : ic('camera')}${t`Make a Snapshot`}</button>`;
         }
+        if (this.top.view === 'backup' && !this.otherUser && isAdmin()) {
+            return `<button class="dw-btn sm" data-act="backup-settings">${ic('gear')}${t`Backup Settings`}</button>`;
+        }
         return this.isAccountView ? '' : super.headExtra();
     }
 
@@ -443,6 +446,7 @@ class AccountWindow extends DataPages {
             await requestMakeSnapshot();
             this.toast(t`Snapshot created`);
             s.list = null;
+            s.error = null;
         } catch (err) {
             this.toast(err.message || String(err), true);
         } finally {
@@ -629,6 +633,12 @@ class AccountWindow extends DataPages {
                 this.storageKind = el.dataset.kind;
                 return this.rerender();
             case 'data-dir-change': return this.changeDataDirectory();
+            case 'backup-settings':
+                if (!isAdmin() || this.otherUser) return;
+                this.admin.seg = 'server';
+                this.stack.users = [{ view: 'users' }, { view: 'adminBackups' }];
+                this.tab = 'users';
+                return this.render();
             case 'reset-code': return this.sendResetCode(this.top);
             case 'reset-settings-go': return this.resetSettingsGo();
             case 'reset-all-go': return this.resetAllGo();
@@ -669,7 +679,7 @@ export function openAccountWindow({ tab = 'profile', view, handle, onDone, users
         return openWindow.closed;
     }
     const source = createLukerProvider({ handle });
-    source.start();
+    const started = source.start();
     let mounted;
     const done = onDone ?? (() => (mounted.ui.otherUser ? mounted.close() : location.reload()));
     mounted = mountLukerWindow({
@@ -679,6 +689,11 @@ export function openAccountWindow({ tab = 'profile', view, handle, onDone, users
             source.stop();
             openWindow = null;
         },
+    });
+    // Pending issues load after the window shows; mark the snapshot read so a
+    // reopened window is not mistaken for an empty one.
+    started.then(() => {
+        if (mounted.win.isConnected) mounted.ui.root.dataset.syncLoaded = '1';
     });
     openWindow = { ...mounted, handle };
     return mounted.closed;

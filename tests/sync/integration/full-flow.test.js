@@ -9,7 +9,6 @@ import { blobOidOf, readCommitFiles } from '../../../src/sync/pipeline/git-tree.
 import { CONFLICTS_PATH, readEntries } from '../../../src/sync/pipeline/conflict-records.js';
 import { ensureShadowRepo } from '../../../src/sync/shadow.js';
 import { atomicFs } from '../../../src/sync/pipeline/atomic-fs.js';
-import { _resetGateForTests } from '../../../src/sync/in-progress-gate.js';
 
 const HEADER = JSON.stringify({ user_name: 'U', character_name: 'Seraphina', chat_metadata: {} });
 const CHAT = 'chats/Seraphina/c1.jsonl';
@@ -18,7 +17,6 @@ describe('two LAN devices on the shared pipeline', () => {
     let A;
     let B;
     beforeEach(async () => {
-        _resetGateForTests();
         A = await startLanDevice();
         B = await startLanDevice();
     });
@@ -152,7 +150,7 @@ describe('two LAN devices on the shared pipeline', () => {
         expect((await B.call('POST', '/pair/accept', { body })).status).toBe(200);
         const C = await startLanDevice();
         try {
-            expect(await C.call('POST', '/pair/accept', { body })).toMatchObject({ status: 401, body: { stage: 'offer', code: 'PEER_AUTH_FAILED' } });
+            expect(await C.call('POST', '/pair/accept', { body })).toMatchObject({ status: 401, body: { stage: 'offer', code: 'PAIR_CODE_EXPIRED' } });
             expect((await readRegistry({ userRoot: C.userRoot })).backends).toEqual({});
         } finally {
             await C.close();

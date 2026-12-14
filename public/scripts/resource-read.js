@@ -6,10 +6,13 @@
  * persisted here: the browser HTTP cache owns storage and revalidation.
  */
 
+import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
+
 const inFlight = new Map();
 const generations = new Map();
-const FIELD_READ_CONCURRENCY = 64;
+const FIELD_READ_CONCURRENCY = BULK_RESOURCE_READ_CONCURRENCY;
 let bootstrapPromise = null;
+let cachedResourceAccount = null;
 
 function resourceError(code, resource, detail, extra = {}) {
     const error = new Error(detail || code);
@@ -28,7 +31,7 @@ function abortError() {
 
 function entryFor(url) {
     const existing = inFlight.get(url);
-    if (existing) {
+    if (existing && !existing.controller.signal.aborted) {
         return existing;
     }
     const controller = new AbortController();
@@ -139,6 +142,10 @@ export async function readResourceJson(url, { signal } = {}) {
  * field's validator against the directory before returning any values.
  */
 export async function assembleResourceFields({ directoryUrl, fieldUrl, signal }) {
+    if (signal?.aborted) {
+        throw abortError();
+    }
+
     const directory = await readResourceJson(directoryUrl, { signal });
     const fields = Array.isArray(directory.value?.fields) ? directory.value.fields : null;
     if (!fields) {
@@ -146,14 +153,14 @@ export async function assembleResourceFields({ directoryUrl, fieldUrl, signal })
     }
 
     const values = new Map();
-    const readField = async (field) => {
+    await mapWithConcurrency(fields, FIELD_READ_CONCURRENCY, async (field, _index, assemblySignal) => {
         if (typeof field?.path !== 'string' || typeof field?.etag !== 'string') {
             throw resourceError('invalid_resource', directoryUrl, 'Field directory entry is invalid.');
         }
         const url = fieldUrl(field.path);
         let fieldResult;
         try {
-            fieldResult = await readResourceText(url, { signal });
+            fieldResult = await readResourceText(url, { signal: assemblySignal });
         } catch (error) {
             if (error?.status === 404) {
                 throw resourceError('read_conflict', url, 'Field disappeared after the directory was read.', {
@@ -176,22 +183,7 @@ export async function assembleResourceFields({ directoryUrl, fieldUrl, signal })
         } catch {
             throw resourceError('invalid_resource', url, 'Field body is not valid JSON.');
         }
-    };
-
-    let nextField = 0;
-    let failed = false;
-    const readNextFields = async () => {
-        while (!failed && nextField < fields.length) {
-            try {
-                if (signal?.aborted) throw abortError();
-                await readField(fields[nextField++]);
-            } catch (error) {
-                failed = true;
-                throw error;
-            }
-        }
-    };
-    await Promise.all(Array.from({ length: Math.min(FIELD_READ_CONCURRENCY, fields.length) }, readNextFields));
+    }, { signal, abortOnError: true });
 
     return { directory: directory.value, values };
 }
@@ -212,6 +204,7 @@ export async function loadResourceBootstrap({ signal, url = '/api/bootstrap/meta
             if (!value || typeof value.account !== 'string' || !value.account) {
                 throw resourceError('invalid_resource', url, 'Bootstrap metadata has no account.');
             }
+            cachedResourceAccount = value.account;
             return value;
         }).catch((error) => {
             bootstrapPromise = null;
@@ -240,8 +233,8 @@ export async function loadResourceBootstrap({ signal, url = '/api/bootstrap/meta
     });
 }
 
-export async function resourceQuery(extra = {}) {
-    const { account } = await loadResourceBootstrap();
+export async function resourceQuery(extra = {}, { signal } = {}) {
+    const { account } = await loadResourceBootstrap({ signal });
     const params = new URLSearchParams({ account, ...extra });
     return params.toString();
 }
@@ -274,6 +267,10 @@ export function invalidateResourceReadsByPrefix(prefix = '') {
     }
 }
 
+export function getCachedResourceAccount() {
+    return cachedResourceAccount;
+}
+
 export function resetResourceReads() {
     for (const entry of inFlight.values()) {
         entry.controller.abort();
@@ -281,4 +278,5 @@ export function resetResourceReads() {
     inFlight.clear();
     generations.clear();
     bootstrapPromise = null;
+    cachedResourceAccount = null;
 }

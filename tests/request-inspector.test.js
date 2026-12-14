@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import express from 'express';
+import http from 'node:http';
 import supertest from 'supertest';
 import {
     router as inspectorRouter,
@@ -19,6 +20,14 @@ import {
     getInspectionAbortSignal,
     getAbortKind,
 } from '../src/request-inspector.js';
+import {
+    TRANSIENT_SESSION_HEADER,
+    closeTransientSession,
+    createTransientSession,
+} from '../src/transient-sessions.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { currentScopeForResources } from './harness/storage-scope.js';
 
 // Each test gets a unique handle so the module-level ring buffer stays
 // isolated between cases; findEntry() keys on handle + __inspectorId.
@@ -171,7 +180,10 @@ describe('request-inspector: 200-but-error detection', () => {
             startInspection(req);
             completeInspectionFromStream(
                 req,
-                [JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })],
+                [
+                    JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+                    '[DONE]',
+                ],
                 'ok',
             );
 
@@ -198,22 +210,38 @@ describe('request-inspector: 200-but-error detection', () => {
             expect(e.error).toBe('upstream timeout');
         });
 
-        test('non-JSON frames and [DONE] sentinel do not trip false positives', () => {
-            const req = newRequest();
-            startInspection(req);
+        test('[DONE] sentinel completes cleanly while malformed non-JSON frames fail inspection with parseError', () => {
+            const okReq = newRequest();
+            startInspection(okReq);
             completeInspectionFromStream(
-                req,
+                okReq,
                 [
                     JSON.stringify({ choices: [{ delta: { content: 'a' } }] }),
                     '[DONE]',
-                    'garbage-not-json',
                 ],
                 'a',
             );
+            const okEntry = getEntry(okReq);
+            expect(okEntry.status).toBe('success');
+            expect(okEntry.error).toBe('');
+            expect(okEntry.responseText).toBe('a');
 
-            const e = getEntry(req);
-            expect(e.status).toBe('success');
-            expect(e.error).toBe('');
+            const badReq = newRequest();
+            startInspection(badReq);
+            completeInspectionFromStream(
+                badReq,
+                [
+                    JSON.stringify({ choices: [{ delta: { content: 'a' } }] }),
+                    'garbage-not-json',
+                    '[DONE]',
+                ],
+                'a',
+            );
+            const badEntry = getEntry(badReq);
+            expect(badEntry.status).toBe('error');
+            expect(badEntry.parseError).toMatchObject({ protocol: 'openai-chat', stage: 'json' });
+            expect(badEntry.rawDiagnostic?.events).toContain('garbage-not-json');
+            expect(badEntry.responseText).toBe('');
         });
     });
 });
@@ -387,7 +415,7 @@ describe('request-inspector: openai_responses support', () => {
         expect(entry.usage.cache_write).toBe(45);
         expect(entry.responseText).toBe('Hello world!');
         expect(entry.responseParts).toEqual([
-            { type: 'reasoning', kind: 'text', text: 'Hmm...' },
+            { type: 'reasoning', kind: 'thinking', text: 'Hmm...' },
             { type: 'text', text: 'Hello world!' },
         ]);
         expect(entry.finishReason).toBe('stop');
@@ -467,7 +495,7 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('content_filter');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('content_filter');
     });
 
     test('streaming incomplete with content_filter reason maps to content_filter', () => {
@@ -483,7 +511,7 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('content_filter');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('content_filter');
     });
 
     test('streaming incomplete without content_filter reason still maps to length', () => {
@@ -499,7 +527,7 @@ describe('request-inspector: openai_responses support', () => {
 
         const entry = getEntry(req);
         expect(entry.finishReason).toBe('length');
-        expect(entry.nativeFinishReason).toBe('incomplete');
+        expect(entry.nativeFinishReason).toBe('max_output_tokens');
     });
 });
 
@@ -549,7 +577,7 @@ describe('request-inspector: reasoning_details accumulation and dedup', () => {
         const events = [
             'data: {"choices":[{"delta":{"reasoning":"Let","reasoning_details":[{"type":"reasoning.text","text":"Let","format":"anthropic-claude-v1","index":0}]}}]}',
             'data: {"choices":[{"delta":{"reasoning":" me","reasoning_details":[{"type":"reasoning.text","text":" me","format":"anthropic-claude-v1","index":0}]}}]}',
-            'data: {"choices":[{"delta":{"reasoning":" think.","reasoning_details":[{"type":"reasoning.text","text":" think.","signature":"sig-abc","format":"anthropic-claude-v1","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning":" think.","reasoning_details":[{"type":"reasoning.text","text":" think.","signature":"sig-abc","format":"anthropic-claude-v1","index":0}]},"finish_reason":"stop"}]}',
         ];
 
         completeInspectionFromStream(req, events);
@@ -576,7 +604,7 @@ describe('request-inspector: reasoning_details accumulation and dedup', () => {
 
         const events = [
             'data: {"choices":[{"delta":{"reasoning":"abc","reasoning_details":[{"type":"reasoning.text","text":"ab","format":"anthropic-claude-v1","index":0}]}}]}',
-            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"X","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"X","index":0}]},"finish_reason":"stop"}]}',
         ];
 
         completeInspectionFromStream(req, events);
@@ -602,7 +630,7 @@ describe('request-inspector: reasoning_details accumulation and dedup', () => {
         startInspection(req);
 
         const events = [
-            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","format":"anthropic-claude-v1","index":0},{"type":"reasoning.text","text":"b","index":0},{"type":"reasoning.encrypted","id":"rs_1","data":"blob-1","format":"openai-responses-v1","index":0},{"type":"reasoning.encrypted","id":"rs_2","data":"blob-2","index":0},{"type":"reasoning.text","text":"c","index":0},{"type":"reasoning.summary","summary":"s1","format":"openai-responses-v1","index":0},{"type":"reasoning.summary","summary":"s2","index":0}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","format":"anthropic-claude-v1","index":0},{"type":"reasoning.text","text":"b","index":0},{"type":"reasoning.encrypted","id":"rs_1","data":"blob-1","format":"openai-responses-v1","index":0},{"type":"reasoning.encrypted","id":"rs_2","data":"blob-2","index":0},{"type":"reasoning.text","text":"c","index":0},{"type":"reasoning.summary","summary":"s1","format":"openai-responses-v1","index":0},{"type":"reasoning.summary","summary":"s2","index":0}]},"finish_reason":"stop"}]}',
         ];
 
         completeInspectionFromStream(req, events);
@@ -627,7 +655,7 @@ describe('request-inspector: reasoning_details accumulation and dedup', () => {
         const req = newRequest('custom');
         startInspection(req);
 
-        completeInspectionFromStream(req, ['data: {"choices":[{"delta":{"reasoning":"plain thought"}}]}']);
+        completeInspectionFromStream(req, ['data: {"choices":[{"delta":{"reasoning":"plain thought"},"finish_reason":"stop"}]}']);
 
         const entry = getEntry(req);
         expect(entry.responseParts).toEqual([
@@ -754,6 +782,29 @@ describe('request-inspector: abort', () => {
         expect(getEntry(req).status).toBe('aborted');
     });
 
+    test('capacity eviction aborts and releases a running request controller', () => {
+        const req = newRequest('openai');
+        startEmbeddingInspection(req, {
+            source: 'openai', model: 'embedding-model', routeKind: 'query',
+            inputCount: 1, inputCharTotal: 2, inputTexts: [{ index: 0, text: 'hi' }],
+        });
+        const entry = getEntry(req);
+        const signal = getInspectionAbortSignal(req);
+        for (let index = 0; index < 200; index++) {
+            const next = newRequest();
+            next.user = req.user;
+            startInspection(next);
+            completeInspection(next, { choices: [{ message: { content: 'retained' } }] });
+        }
+
+        expect(getEntry(req)).toBeNull();
+        expect(getBufferForHandle(req.user.profile.handle)).toHaveLength(200);
+        expect(signal.aborted).toBe(true);
+        expect(getAbortKind(entry)).toBe('');
+        completeEmbeddingInspection(req, { resultCount: 1, vectorDim: 3 });
+        expect(getEntry(req)).toBeNull();
+    });
+
     test('completeEmbeddingInspection cannot overwrite an aborted entry', () => {
         const req = newRequest('openai');
         startEmbeddingInspection(req, {
@@ -840,6 +891,362 @@ describe('request-inspector: abort route', () => {
 
         expect(res.status).toBe(409);
         expect(res.body).toEqual({ aborted: false, error: 'not_running' });
+    });
+});
+
+describe('request-inspector: transient session isolation', () => {
+    test('skips chat, image, and embedding inspection for owned transient sessions without clearing ordinary entries', async () => {
+        const tempRoot = (await currentScopeForResources().directory('luker-ri-transient')).path;
+        const directories = { userImages: path.join(tempRoot, 'images') };
+        await fs.mkdir(directories.userImages, { recursive: true });
+        const handle = `ri-transient-${Date.now()}`;
+        let session;
+        try {
+            session = await createTransientSession({ userHandle: handle, directories, owner: {} });
+            const ordinary = {
+                user: { profile: { handle } },
+                headers: {},
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'test-model',
+                    messages: [{ role: 'user', content: 'ordinary chat message' }],
+                },
+            };
+            startInspection(ordinary);
+            completeInspection(ordinary, {
+                choices: [{ message: { content: 'ordinary reply' }, finish_reason: 'stop' }],
+            });
+            const before = [...getBufferForHandle(handle)];
+            expect(before).toHaveLength(1);
+
+            const scopedHeaders = { [TRANSIENT_SESSION_HEADER.toLowerCase()]: session.id };
+            const transientChat = {
+                user: { profile: { handle } },
+                headers: scopedHeaders,
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'test-model',
+                    messages: [{ role: 'user', content: 'private simulation prompt' }],
+                },
+            };
+            startInspection(transientChat);
+            completeInspection(transientChat, {
+                choices: [{ message: { content: 'private simulation reply' }, finish_reason: 'stop' }],
+            });
+
+            const transientImage = { user: { profile: { handle } }, headers: scopedHeaders, body: {} };
+            startImageInspection(transientImage, { backend: 'comfy', prompt: 'private prompt' });
+
+            const transientEmbed = { user: { profile: { handle } }, headers: scopedHeaders, body: {} };
+            startEmbeddingInspection(transientEmbed, { model: 'embed', routeKind: 'query', inputCount: 1, inputCharTotal: 4, inputTexts: [] });
+
+            expect(getBufferForHandle(handle)).toEqual(before);
+        } finally {
+            if (session) await closeTransientSession(session).catch(() => {});
+        }
+    });
+});
+
+describe('request-inspector: slim /list, server-side search, and /events SSE', () => {
+    function makeApp(handle) {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+            if (handle) {
+                req.user = { profile: { handle }, directories: {} };
+            }
+            next();
+        });
+        app.use('/api/request-inspector', inspectorRouter);
+        return app;
+    }
+
+    test('GET /list omits full body text and searchText while providing lightweight attribution', async () => {
+        const handle = `ri-slim-${Date.now()}-${++counter}`;
+        const longPrefix = 'A'.repeat(20_000);
+        const req = {
+            user: { profile: { handle } },
+            body: {
+                chat_completion_source: 'openai',
+                model: 'claude-sonnet',
+                messages: [
+                    { role: 'system', content: 'You are a memory recall planner for the scene.' },
+                    { role: 'user', content: `${longPrefix} unique-needle-deep-in-prompt` },
+                ],
+            },
+        };
+        startInspection(req);
+        completeInspection(req, {
+            choices: [{ message: { content: `${'B'.repeat(12_000)} final-reply-token` }, finish_reason: 'stop' }],
+        });
+
+        const app = makeApp(handle);
+        const listRes = await supertest(app).get('/api/request-inspector/list');
+        expect(listRes.status).toBe(200);
+        expect(listRes.body).toHaveLength(1);
+        const [summary] = listRes.body;
+        expect(summary.id).toBe(req.__inspectorId);
+        expect(summary).not.toHaveProperty('searchText');
+        expect(summary).not.toHaveProperty('fullMessages');
+        expect(summary).not.toHaveProperty('responseText');
+        expect(summary.attribution).toEqual({
+            kind: 'memory',
+            label: '记忆图 · 召回规划',
+            guessed: true,
+        });
+
+        // Full bodies remain intact on /:id
+        const detailRes = await supertest(app).get(`/api/request-inspector/${encodeURIComponent(summary.id)}`);
+        expect(detailRes.status).toBe(200);
+        expect(detailRes.body.fullMessages).toHaveLength(2);
+        expect(detailRes.body.responseText).toContain('final-reply-token');
+    });
+
+    test('GET /list?q=... searches full untruncated content server-side across chat, image, and embedding entries', async () => {
+        const handle = `ri-search-${Date.now()}-${++counter}`;
+
+        const chatReq = {
+            user: { profile: { handle } },
+            body: {
+                chat_completion_source: 'openai',
+                model: 'gpt-4o',
+                messages: [
+                    {
+                        role: 'user',
+                        content: [
+                            { type: 'text', text: `${'x'.repeat(15_000)} MoonlitCitadelKeyword` },
+                        ],
+                    },
+                ],
+            },
+        };
+        startInspection(chatReq);
+        completeInspection(chatReq, {
+            choices: [{ message: { content: 'SilverLanternResponse' }, finish_reason: 'stop' }],
+        });
+
+        const imageReq = { user: { profile: { handle } }, body: {} };
+        startImageInspection(imageReq, {
+            source: 'sd_webui',
+            model: 'flux-dev',
+            prompt: 'crimson umbrella in rain',
+            negativePrompt: 'blurry watermark',
+        });
+
+        const embedReq = { user: { profile: { handle } }, body: {} };
+        startEmbeddingInspection(embedReq, {
+            source: 'openai',
+            model: 'text-embedding-3-small',
+            operation: 'rerank',
+            routeKind: 'rerank',
+            query: 'ancient observatory',
+            inputCount: 1,
+            inputCharTotal: 24,
+            inputTexts: [{ index: 0, text: 'starlight brass astrolabe' }],
+        });
+        completeEmbeddingInspection(embedReq, {
+            resultCount: 1,
+            hits: [{ hash: 1, score: 0.91, text: 'clockwork planetarium hit' }],
+        });
+
+        const app = makeApp(handle);
+
+        // Deep prompt keyword past 15k chars (case-insensitive)
+        const promptHit = await supertest(app).get('/api/request-inspector/list').query({ q: 'moonlitcitadelkeyword' });
+        expect(promptHit.status).toBe(200);
+        expect(promptHit.body.map(x => x.id)).toEqual([chatReq.__inspectorId]);
+        expect(promptHit.body[0]).not.toHaveProperty('searchText');
+
+        // Response text keyword
+        const replyHit = await supertest(app).get('/api/request-inspector/list').query({ q: 'silverlanternresponse' });
+        expect(replyHit.body.map(x => x.id)).toEqual([chatReq.__inspectorId]);
+
+        // Image negative prompt keyword
+        const imageHit = await supertest(app).get('/api/request-inspector/list').query({ q: 'WATERMARK' });
+        expect(imageHit.body.map(x => x.id)).toEqual([imageReq.__inspectorId]);
+
+        // Embedding hit text keyword
+        const embedHit = await supertest(app).get('/api/request-inspector/list').query({ q: 'planetarium' });
+        expect(embedHit.body.map(x => x.id)).toEqual([embedReq.__inspectorId]);
+
+        // Optional type filter
+        const onlyImage = await supertest(app).get('/api/request-inspector/list').query({ type: 'image' });
+        expect(onlyImage.body.map(x => x.id)).toEqual([imageReq.__inspectorId]);
+
+        // Miss returns empty array
+        const miss = await supertest(app).get('/api/request-inspector/list').query({ q: 'nonexistent-token-xyz' });
+        expect(miss.status).toBe(200);
+        expect(miss.body).toEqual([]);
+    });
+
+    test('GET /events streams per-user upsert and remove SSE events without full body payloads', async () => {
+        const handleA = `ri-sse-a-${Date.now()}-${++counter}`;
+        const handleB = `ri-sse-b-${Date.now()}-${++counter}`;
+        const app = makeApp(handleA);
+        const server = await new Promise((resolve) => {
+            const s = http.createServer(app);
+            s.listen(0, '127.0.0.1', () => resolve(s));
+        });
+
+        const received = [];
+        let sseReq = null;
+        let sseRes = null;
+
+        try {
+            const { port } = server.address();
+            await new Promise((resolve, reject) => {
+                let rawBuf = '';
+                sseReq = http.get({ host: '127.0.0.1', port, path: '/api/request-inspector/events' }, (res) => {
+                    sseRes = res;
+                    if (res.statusCode !== 200) {
+                        reject(new Error(`Expected SSE HTTP 200, got ${res.statusCode}`));
+                        return;
+                    }
+                    if (!String(res.headers['content-type'] || '').includes('text/event-stream')) {
+                        reject(new Error(`Expected text/event-stream, got ${res.headers['content-type']}`));
+                        return;
+                    }
+                    res.setEncoding('utf8');
+                    res.on('data', (chunk) => {
+                        rawBuf += chunk;
+                        const frames = rawBuf.split('\n\n');
+                        rawBuf = frames.pop() || '';
+                        for (const frame of frames) {
+                            const lines = frame.split('\n');
+                            let event = 'message';
+                            let data = '';
+                            for (const line of lines) {
+                                if (line.startsWith('event:')) event = line.slice(6).trim();
+                                else if (line.startsWith('data:')) data += line.slice(5).trim();
+                            }
+                            if (data) {
+                                received.push({ event, data: JSON.parse(data) });
+                            }
+                        }
+                        resolve();
+                    });
+                });
+                sseReq.on('error', reject);
+            });
+
+            // Trigger lifecycle events for handleA and an isolated event for handleB
+            const reqA = {
+                user: { profile: { handle: handleA } },
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'claude-3-7-sonnet',
+                    messages: [{ role: 'user', content: 'live update check' }],
+                },
+            };
+            startInspection(reqA);
+
+            const reqB = {
+                user: { profile: { handle: handleB } },
+                body: {
+                    chat_completion_source: 'openai',
+                    model: 'other-user-model',
+                    messages: [{ role: 'user', content: 'other user' }],
+                },
+            };
+            startInspection(reqB);
+
+            completeInspection(reqA, {
+                choices: [{ message: { content: 'live reply' }, finish_reason: 'stop' }],
+            });
+
+            // Expire reqA via TTL cleanup to verify 'remove' SSE event
+            const entryA = getBufferForHandle(handleA).find(e => e.id === reqA.__inspectorId);
+            cleanupExpiredEntries(entryA.timestamp + 24 * 60 * 60 * 1000);
+
+            // Allow chunks to flush across loopback TCP
+            await new Promise(r => setTimeout(r, 50));
+
+            expect(received.some(ev => ev.data.id === reqB.__inspectorId)).toBe(false);
+            const eventsForA = received.filter(ev => ev.data.id === reqA.__inspectorId);
+            expect(eventsForA.map(ev => `${ev.event}:${ev.data.status || 'gone'}`)).toEqual([
+                'upsert:running',
+                'upsert:success',
+                'remove:gone',
+            ]);
+            expect(eventsForA[0].data).not.toHaveProperty('searchText');
+            expect(eventsForA[1].data.responseChars).toBe('live reply'.length);
+        } finally {
+            sseRes?.destroy();
+            sseReq?.destroy();
+            await new Promise((resolve) => server.close(resolve));
+        }
+    });
+
+    test('startEmbeddingInspection emits live SSE upsert with abortKind request before completion', async () => {
+        const handle = `ri-sse-embed-${Date.now()}-${++counter}`;
+        const app = makeApp(handle);
+        const server = await new Promise((resolve) => {
+            const s = http.createServer(app);
+            s.listen(0, '127.0.0.1', () => resolve(s));
+        });
+
+        const received = [];
+        let sseReq = null;
+        let sseRes = null;
+
+        try {
+            const { port } = server.address();
+            await new Promise((resolve, reject) => {
+                let rawBuf = '';
+                sseReq = http.get({ host: '127.0.0.1', port, path: '/api/request-inspector/events' }, (res) => {
+                    sseRes = res;
+                    if (res.statusCode !== 200) {
+                        reject(new Error(`Expected SSE HTTP 200, got ${res.statusCode}`));
+                        return;
+                    }
+                    res.setEncoding('utf8');
+                    res.on('data', (chunk) => {
+                        rawBuf += chunk;
+                        const frames = rawBuf.split('\n\n');
+                        rawBuf = frames.pop() || '';
+                        for (const frame of frames) {
+                            const lines = frame.split('\n');
+                            let event = 'message';
+                            let data = '';
+                            for (const line of lines) {
+                                if (line.startsWith('event:')) event = line.slice(6).trim();
+                                else if (line.startsWith('data:')) data += line.slice(5).trim();
+                            }
+                            if (data) {
+                                received.push({ event, data: JSON.parse(data) });
+                            }
+                        }
+                        resolve();
+                    });
+                });
+                sseReq.on('error', reject);
+            });
+
+            const embedReq = { user: { profile: { handle } }, body: {} };
+            startEmbeddingInspection(embedReq, {
+                source: 'openai',
+                model: 'text-embedding-3-small',
+                routeKind: 'query',
+                inputCount: 1,
+                inputCharTotal: 5,
+                inputTexts: [{ index: 0, text: 'hello' }],
+            });
+            completeEmbeddingInspection(embedReq, { resultCount: 1, vectorDim: 3 });
+
+            await new Promise(r => setTimeout(r, 50));
+
+            const embedEvents = received.filter(ev => ev.data.id === embedReq.__inspectorId);
+            expect(embedEvents.map(ev => `${ev.event}:${ev.data.status}`)).toEqual([
+                'upsert:running',
+                'upsert:success',
+            ]);
+            expect(embedEvents[0].data.abortKind).toBe('request');
+            expect(embedEvents[1].data.abortKind).toBe('');
+        } finally {
+            sseRes?.destroy();
+            sseReq?.destroy();
+            await new Promise((resolve) => server.close(resolve));
+        }
     });
 });
 

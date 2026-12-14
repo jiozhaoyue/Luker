@@ -18,14 +18,13 @@ import { describe, test, expect } from '@jest/globals';
 
 import {
     TOOL_DEFS,
-    TOOL_DISPLAY,
     CONTROL_TOOL_NAMES,
     buildToolCatalog,
     isMgSchemaControlCall,
     normalizeToolCallToEdit,
     projectNodeTypeForRead,
 } from '../../public/scripts/extensions/memory-graph/config-iteration/tools.js';
-import { resolveSettingsForView } from '../../public/scripts/extensions/memory-graph/config-iteration/fields.js';
+import { CONFIG_FIELDS, resolveSettingsForView } from '../../public/scripts/extensions/memory-graph/config-iteration/fields.js';
 import { validateParsedToolCalls } from '../../public/scripts/extensions/function-call-runtime.js';
 
 const normalizeNodeTypeSchema = (schema) => (Array.isArray(schema) ? schema : []);
@@ -90,22 +89,6 @@ describe('MG schema — buildToolCatalog', () => {
         const names = buildToolCatalog().map(d => d.function?.name);
         expect(names).toContain(CONTROL_TOOL_NAMES.resetToGlobal);
         expect(CONTROL_TOOL_NAMES.resetToGlobal).toBe('luker_mg_schema_reset_live_to_global');
-    });
-
-    test('every catalog entry has a TOOL_DISPLAY label', () => {
-        const catalog = buildToolCatalog();
-        for (const def of catalog) {
-            expect(TOOL_DISPLAY[def.function.name]).toBeTruthy();
-        }
-    });
-
-    test('TOOL_DISPLAY covers all ten entries including the read tools', () => {
-        expect(Object.keys(TOOL_DISPLAY)).toHaveLength(10);
-        expect(TOOL_DISPLAY.mg_config_list_fields).toBeTruthy();
-        expect(TOOL_DISPLAY.mg_config_read_fields).toBeTruthy();
-        expect(TOOL_DISPLAY.mg_config_patch_prompt).toBeTruthy();
-        expect(TOOL_DISPLAY.mg_config_set_fields).toBeTruthy();
-        expect(TOOL_DISPLAY.mg_schema_patch_text).toBeTruthy();
     });
 
     test('reset tools have minimal parameter schemas', () => {
@@ -416,5 +399,20 @@ describe('MG schema — normalizeToolCallToEdit (smoke)', () => {
         };
         await expect(normalizeToolCallToEdit(call, ctx(liveConfig([]))))
             .rejects.toThrow(/unknown_tool/);
+    });
+});
+
+describe('CONFIG_FIELDS — unified 2-2-5 defaults and recentRawTurns removal', () => {
+    test('registers updateEvery with default 2, extractBatchTurns default 2, llmVisibleRecentMessages default 5, and removes recentRawTurns', () => {
+        expect(CONFIG_FIELDS['settings.updateEvery']).toMatchObject({
+            key: 'updateEvery',
+            group: 'extraction',
+            kind: 'int',
+            defaultValue: 2,
+            min: 1,
+        });
+        expect(CONFIG_FIELDS['settings.extractBatchTurns'].defaultValue).toBe(2);
+        expect(CONFIG_FIELDS['settings.llmVisibleRecentMessages'].defaultValue).toBe(5);
+        expect(CONFIG_FIELDS['settings.recentRawTurns']).toBeUndefined();
     });
 });

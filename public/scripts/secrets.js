@@ -382,9 +382,10 @@ function hasFullSecretStateShape(state) {
  * @param {string} [label] (Optional) Label for the key. If not provided, generated automatically.
  * @param {Object} [options] Additional options
  * @param {boolean} [options.allowEmpty] Whether to allow writing empty values. If false and value is empty, the secret will be deleted.
+ * @param {boolean} [options.activate=true] Whether to mark the newly created secret as active.
  * @return {Promise<string?>} The ID of the newly created secret key, or null if no value is provided.
  */
-export async function writeSecret(key, value, label, { allowEmpty } = {}) {
+export async function writeSecret(key, value, label, { allowEmpty, activate = true } = {}) {
     try {
         if (!value && !allowEmpty) {
             console.warn(`No value provided for ${key} in writeSecret, redirecting to deleteSecret`);
@@ -396,10 +397,11 @@ export async function writeSecret(key, value, label, { allowEmpty } = {}) {
             label = getLabel();
         }
 
+        const shouldActivate = activate !== false;
         const response = await fetch('/api/secrets/write', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ key, value, label }),
+            body: JSON.stringify({ key, value, label, activate: shouldActivate }),
         });
 
         if (!response.ok) {
@@ -407,8 +409,10 @@ export async function writeSecret(key, value, label, { allowEmpty } = {}) {
         }
 
         const { id } = await response.json();
-        // Clear the input field
-        $(INPUT_MAP[key]).val('').trigger('input');
+        if (shouldActivate) {
+            // Clear the input field
+            $(INPUT_MAP[key]).val('').trigger('input');
+        }
         await readSecretState();
         await eventSource.emit(event_types.SECRET_WRITTEN, key);
         return id;
@@ -444,7 +448,7 @@ export async function deleteSecret(key, id) {
 
 /**
  * Reads the current state of secrets from the server.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} True if the secret state was successfully refreshed.
  */
 export async function readSecretState() {
     try {
@@ -454,7 +458,7 @@ export async function readSecretState() {
         if (hasFullSecretStateShape(primedState)) {
             applySecretState(primedState);
             await checkOpenRouterAuth();
-            return;
+            return true;
         }
 
         const response = await fetch('/api/secrets/read', {
@@ -462,12 +466,23 @@ export async function readSecretState() {
             headers: getRequestHeaders({ omitContentType: true }),
         });
 
-        if (response.ok) {
-            applySecretState(await response.json());
-            await checkOpenRouterAuth();
+        if (!response.ok) {
+            console.error(`Could not read secrets file: HTTP ${response.status}`);
+            return false;
         }
+
+        const nextState = await response.json();
+        if (!nextState || typeof nextState !== 'object' || Array.isArray(nextState)) {
+            console.error('Could not read secrets file: invalid payload shape');
+            return false;
+        }
+
+        applySecretState(nextState);
+        await checkOpenRouterAuth();
+        return true;
     } catch {
         console.error('Could not read secrets file');
+        return false;
     }
 }
 
@@ -578,7 +593,7 @@ async function authorizeOpenRouter() {
     const codeVerifier = uuidv4() + uuidv4();
     const codeChallenge = generateChallenge(codeVerifier);
     accountStorage.setItem(getVerifierKey('openrouter'), codeVerifier);
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
 
     // Redirect to OpenRouter authorization URL with the code challenge and callback URL
     const redirectUrl = new URL('/callback/openrouter', window.location.origin);

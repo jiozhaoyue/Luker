@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
+import Darwin
 import Foundation
 import OSLog
 import UIKit
 import UserNotifications
+import os
 
 /// Bundles every diagnostic artifact the iOS shell knows how to find into a
 /// single zip, mirroring android-app/.../LukerDiagnosticsExporter.kt.
@@ -34,9 +36,11 @@ final class LukerDiagnosticsExporter {
         let summary = buildSummary(runtime: runtime)
         entries.append(("summary.txt", Data(summary.utf8)))
 
-        let bootstrap = runtime.bootstrapLogFile()
-        if let data = Self.tail(of: bootstrap, maxBytes: Self.bootstrapLogTailBytes) {
-            entries.append(("bootstrap.log", data))
+        if !LukerBuildFlavor.isLite {
+            let bootstrap = runtime.bootstrapLogFile()
+            if let data = Self.tail(of: bootstrap, maxBytes: Self.bootstrapLogTailBytes) {
+                entries.append(("bootstrap.log", data))
+            }
         }
 
         for file in crashFiles(in: root) {
@@ -45,16 +49,32 @@ final class LukerDiagnosticsExporter {
             }
         }
 
+        for file in metricKitFiles(in: root) {
+            if let data = try? Data(contentsOf: file) {
+                entries.append(("\(LukerMetricKitSubscriber.metricsArchiveDirName)/\(file.lastPathComponent)", data))
+            }
+        }
+
         let trail = LukerDebugTrail.shared
         let persistedTrail = trail.readPersisted()
         entries.append(("debug-trail.txt", Data(persistedTrail.utf8)))
-        if let rotated = trail.rotatedFileURL(), let data = try? Data(contentsOf: rotated) {
+        if let data = trail.rotatedFileData() {
             entries.append(("debug-trail.old.log", data))
         }
 
-        for artifact in runtime.listNodeDiagnosticArtifacts() {
-            if let data = try? Data(contentsOf: artifact) {
-                entries.append(("node/\(artifact.lastPathComponent)", data))
+        if let startupState = LukerStartupDiagnostics.shared.readSnapshot(), !startupState.isEmpty {
+            entries.append((LukerStartupDiagnostics.fileName, Data(startupState.utf8)))
+        }
+
+        if !LukerBuildFlavor.isLite {
+            for artifact in runtime.listNodeDiagnosticArtifacts() {
+                if let data = try? Data(contentsOf: artifact) {
+                    entries.append(("node/\(artifact.lastPathComponent)", data))
+                }
+            }
+
+            if let nodeMemory = fetchLocalNodeMemoryData(runtime: runtime) {
+                entries.append(("node/memory.json", nodeMemory))
             }
         }
 
@@ -75,13 +95,15 @@ final class LukerDiagnosticsExporter {
 
         lines.append("Luker iOS diagnostics bundle")
         lines.append("generatedAt=\(Self.readableStamp.string(from: Date()))")
-        lines.append("app=\(version) (\(build))")
+        lines.append("app=\(version) (\(build)) flavor=\(LukerBuildFlavor.name)")
         lines.append("bundle=\(bundle.bundleIdentifier ?? "<unknown>")")
         lines.append("ios=\(ui.systemName) \(ui.systemVersion)")
         lines.append("device=\(ui.deviceModel) (\(ui.vendorIdentifier))")
         lines.append("locale=\(ui.locale), timeZone=\(TimeZone.current.identifier)")
-        lines.append("screen=\(ui.screenWidth)x\(ui.screenHeight) @\(ui.screenScale)x")
+        lines.append("window=\(ui.windowWidth)x\(ui.windowHeight), screen=\(ui.screenWidth)x\(ui.screenHeight) @\(ui.screenScale)x")
+        lines.append("sizeClass=\(ui.horizontalSizeClass)x\(ui.verticalSizeClass), orientation=\(ui.interfaceOrientation)")
         lines.append("physicalMemory=\(process.physicalMemory) bytes, processors=\(process.processorCount)")
+        lines.append("processMemory=\(Self.processMemorySummary())")
         lines.append("thermalState=\(Self.thermalStateName(process.thermalState)), lowPowerMode=\(process.isLowPowerModeEnabled)")
         lines.append("appState=\(ui.applicationState)")
         lines.append("backgroundRefresh=\(ui.backgroundRefresh)")
@@ -89,28 +111,40 @@ final class LukerDiagnosticsExporter {
         lines.append("")
         lines.append("--- endpoint ---")
         let endpoint = LukerEndpointConfig.shared.selection
-        lines.append("mode=\(endpoint.usesLocalRuntime ? "local" : "custom")")
-        lines.append("baseURL=\(endpoint.baseURL.absoluteString)")
-        lines.append("")
-        lines.append("--- safe mode ---")
-        let sentinel = runtime.dataRootURL.appendingPathComponent(".luker-safe-mode.json")
-        if let body = try? String(contentsOf: sentinel, encoding: .utf8) {
-            lines.append("sentinel=\(sentinel.path)")
-            lines.append(body)
+        let mode: String
+        let endpointValue: String
+        if LukerBuildFlavor.isLite {
+            mode = endpoint.hasConfiguredRemoteEndpoint ? "custom" : "unconfigured"
+            endpointValue = endpoint.reportedBaseURLString.isEmpty ? "<unconfigured>" : endpoint.reportedBaseURLString
         } else {
-            lines.append("sentinel=<absent>")
+            mode = endpoint.usesLocalRuntime ? "local" : "custom"
+            endpointValue = endpoint.baseURL.absoluteString
         }
-        lines.append("")
-        lines.append("--- crash files ---")
-        let crashes = crashFiles(in: runtime.diagnosticsRootURL)
-        if crashes.isEmpty {
-            lines.append("<none>")
-        } else {
-            for file in crashes {
-                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                lines.append("  \(file.path) (\(size) bytes)")
+        lines.append("mode=\(mode)")
+        lines.append("endpoint=\(endpointValue)")
+        lines.append("baseURL=\(endpointValue)")
+        if !LukerBuildFlavor.isLite {
+            lines.append("")
+            lines.append("--- safe mode ---")
+            let sentinel = runtime.dataRootURL.appendingPathComponent(".luker-safe-mode.json")
+            if let body = try? String(contentsOf: sentinel, encoding: .utf8) {
+                lines.append("sentinel=\(sentinel.path)")
+                lines.append(body)
+            } else {
+                lines.append("sentinel=<absent>")
             }
         }
+        appendFileListSection(
+            title: "crash files",
+            files: crashFiles(in: runtime.diagnosticsRootURL),
+            to: &lines
+        )
+        appendFileListSection(
+            title: "metrickit files",
+            note: "note: mixed crash+diagnostic MetricKit payloads are archived under crashes/",
+            files: metricKitFiles(in: runtime.diagnosticsRootURL),
+            to: &lines
+        )
         lines.append("")
         lines.append("--- runtime diagnostics ---")
         lines.append(runtime.collectDiagnostics())
@@ -123,9 +157,14 @@ final class LukerDiagnosticsExporter {
         let deviceModel: String
         let vendorIdentifier: String
         let locale: String
+        let windowWidth: Int
+        let windowHeight: Int
         let screenWidth: Int
         let screenHeight: Int
         let screenScale: CGFloat
+        let horizontalSizeClass: String
+        let verticalSizeClass: String
+        let interfaceOrientation: String
         let applicationState: String
         let backgroundRefresh: String
     }
@@ -135,16 +174,37 @@ final class LukerDiagnosticsExporter {
     private func uiSnapshot() -> UISnapshot {
         let build: () -> UISnapshot = {
             let device = UIDevice.current
-            let screen = UIScreen.main
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+                ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+                ?? scenes.first
+            let keyWindow = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first
+            let geometry = activeScene?.effectiveGeometry
+            let windowBounds: CGRect
+            if let keyWindow {
+                windowBounds = keyWindow.bounds
+            } else if #available(iOS 26.0, *), let geometry {
+                windowBounds = geometry.coordinateSpace.bounds
+            } else {
+                windowBounds = activeScene?.screen.bounds ?? .zero
+            }
+            let screenBounds = activeScene?.screen.bounds ?? windowBounds
+            let screenScale = (keyWindow?.traitCollection.displayScale).flatMap { $0 > 0 ? $0 : nil } ?? activeScene?.screen.scale ?? 1.0
+            let traits = keyWindow?.traitCollection ?? activeScene?.traitCollection
             return UISnapshot(
                 systemName: device.systemName,
                 systemVersion: device.systemVersion,
                 deviceModel: device.model,
                 vendorIdentifier: device.identifierForVendor?.uuidString ?? "<no-vendor-id>",
                 locale: Locale.current.identifier,
-                screenWidth: Int(screen.bounds.width),
-                screenHeight: Int(screen.bounds.height),
-                screenScale: screen.scale,
+                windowWidth: Int(windowBounds.width),
+                windowHeight: Int(windowBounds.height),
+                screenWidth: Int(screenBounds.width),
+                screenHeight: Int(screenBounds.height),
+                screenScale: screenScale,
+                horizontalSizeClass: Self.sizeClassName(traits?.horizontalSizeClass ?? .unspecified),
+                verticalSizeClass: Self.sizeClassName(traits?.verticalSizeClass ?? .unspecified),
+                interfaceOrientation: Self.orientationName(geometry?.interfaceOrientation ?? .unknown),
                 applicationState: Self.applicationStateName(UIApplication.shared.applicationState),
                 backgroundRefresh: Self.backgroundRefreshName(UIApplication.shared.backgroundRefreshStatus)
             )
@@ -170,11 +230,35 @@ final class LukerDiagnosticsExporter {
             guard size > 0 else { continue }
             files.append(file)
         }
-        files.append(contentsOf: LukerCrashReporter.shared.archivedReports(in: root).filter { file in
+        files.append(contentsOf: LukerCrashReporter.shared.archivedReports(in: root))
+        return nonEmptyFiles(files)
+    }
+
+    private func metricKitFiles(in root: URL) -> [URL] {
+        nonEmptyFiles(LukerMetricKitSubscriber.shared.archivedMetricKitFiles(in: root))
+    }
+
+    private func nonEmptyFiles(_ files: [URL]) -> [URL] {
+        files.filter { file in
             let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             return size > 0
-        })
-        return files
+        }
+    }
+
+    private func appendFileListSection(title: String, note: String? = nil, files: [URL], to lines: inout [String]) {
+        lines.append("")
+        lines.append("--- \(title) ---")
+        if let note {
+            lines.append(note)
+        }
+        if files.isEmpty {
+            lines.append("<none>")
+            return
+        }
+        for file in files {
+            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            lines.append("  \(file.path) (\(size) bytes)")
+        }
     }
 
     private func buildOSLogText() -> String {
@@ -213,6 +297,44 @@ final class LukerDiagnosticsExporter {
         } catch {
             return nil
         }
+    }
+
+    private func fetchLocalNodeMemoryData(runtime: LukerRuntimeManager) -> Data? {
+        guard runtime.isNodeRunning else { return nil }
+        let url = runtime.localServerURL.appendingPathComponent("api/debug/capture/memory")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let semaphore = DispatchSemaphore(value: 0)
+        var captured: Data?
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.5
+        config.timeoutIntervalForResource = 1.5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: request) { data, response, _ in
+            if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), let data, !data.isEmpty {
+                captured = data
+            }
+            semaphore.signal()
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + 2.0)
+        return captured
+    }
+
+    private static func processMemorySummary() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+        let kr = withUnsafeMutablePointer(to: &info) { ptr -> kern_return_t in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        let availableBytes = os_proc_available_memory()
+        if kr == KERN_SUCCESS {
+            return "physFootprint=\(info.phys_footprint), resident=\(info.resident_size), virtual=\(info.virtual_size), procAvailable=\(availableBytes)"
+        }
+        return "task_info_error=\(kr), procAvailable=\(availableBytes)"
     }
 
     private static let fileStamp: DateFormatter = {
@@ -254,6 +376,26 @@ final class LukerDiagnosticsExporter {
         case .denied: return "denied"
         case .available: return "available"
         @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    private static func sizeClassName(_ sizeClass: UIUserInterfaceSizeClass) -> String {
+        switch sizeClass {
+        case .compact: return "compact"
+        case .regular: return "regular"
+        case .unspecified: return "unspecified"
+        @unknown default: return "unknown(\(sizeClass.rawValue))"
+        }
+    }
+
+    private static func orientationName(_ orientation: UIInterfaceOrientation) -> String {
+        switch orientation {
+        case .portrait: return "portrait"
+        case .portraitUpsideDown: return "portraitUpsideDown"
+        case .landscapeLeft: return "landscapeLeft"
+        case .landscapeRight: return "landscapeRight"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown(\(orientation.rawValue))"
         }
     }
 }

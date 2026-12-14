@@ -2,18 +2,120 @@
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import sanitize from 'sanitize-filename';
 
-import { CHAT_COMPLETION_SOURCES } from '../../constants.js';
-import { appendMessagesToChatFile } from '../chats.js';
+import { appendMessages } from '../../chats/service.js';
+import { resolveAvatarDirectoryName } from '../../chats/transforms.js';
 import { getConfigValue } from '../../util.js';
+import { redactText } from '../../util/redact.js';
 import { stripJsonlExt } from '../../storage/name-validation.js';
+import { dispatchLog as console, withDispatchLogging } from '../../luker-dispatch/logging.js';
+import {
+    ProtocolParseError,
+    createProtocolStreamParser,
+    createSseFramer,
+    isParsedTurnEmpty,
+    parseProtocolResponse,
+    resolveWireProtocol,
+} from '../../../public/scripts/lib/protocol-parser/index.js';
+import { normalizeStreamingToolReplyConfig } from '../../../public/scripts/lib/streaming-tool-reply.js';
+import {
+    getRequestTransientSession,
+    getTransientSessionForUser,
+    TRANSIENT_SESSION_HEADER,
+    TransientSessionError,
+} from '../../transient-sessions.js';
 
 const generationJobs = new Map();
+// In-memory job registry bounds: cap retained job snapshots, per-job event
+// replay queues, and total retained payload bytes so multi-MB image/multimodal
+// responses cannot exhaust Node V8 old-space heap on long-running servers or
+// mobile runtimes.
 const LUKER_GENERATION_JOB_MAX_ITEMS = 128;
 const LUKER_GENERATION_JOB_TTL_MS = 2 * 60 * 60 * 1000;
 const LUKER_GENERATION_JOB_MAX_EVENTS = 8000;
+const DEFAULT_GENERATION_JOB_BYTE_BUDGET_BYTES = 64 * 1024 * 1024;
+let generationJobByteBudgetBytes = DEFAULT_GENERATION_JOB_BYTE_BUDGET_BYTES;
+let totalGenerationJobBytes = 0;
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const LUKER_GENERATION_ACK_GRACE_MS = Math.max(1000, Number(getConfigValue('generationAckGraceMs', 15_000, 'number')) || 15_000);
+
+function estimateGenerationEventBytes(rawData) {
+    if (typeof rawData === 'string') {
+        return rawData.length * 2;
+    }
+    if (rawData && typeof rawData === 'object') {
+        const inner = rawData.data;
+        if (Buffer.isBuffer(inner) || ArrayBuffer.isView(inner)) {
+            return inner.byteLength + 64;
+        }
+        if (typeof inner === 'string') {
+            return inner.length * 2 + 64;
+        }
+        return 128;
+    }
+    return 64;
+}
+
+function adjustJobPayloadBytes(job, delta) {
+    if (!job || !Number.isFinite(delta) || delta === 0) {
+        return;
+    }
+    const prev = Number(job._payloadBytes || 0);
+    const next = Math.max(0, prev + delta);
+    job._payloadBytes = next;
+    totalGenerationJobBytes = Math.max(0, totalGenerationJobBytes + (next - prev));
+}
+
+function releaseJobParserBuffers(job) {
+    if (!job || typeof job !== 'object') {
+        return;
+    }
+    job._sseBuffer = '';
+    job._parsedRawNonStreamPayload = null;
+    job.parsedTurn = null;
+    job._protocolParser = null;
+    job._sseFramer = null;
+    job._utf8Decoder = null;
+}
+
+function releaseJobPayloadBuffers(job) {
+    if (!job || typeof job !== 'object') {
+        return;
+    }
+    const prev = Number(job._payloadBytes || 0);
+    if (prev > 0) {
+        job._payloadBytes = 0;
+        totalGenerationJobBytes = Math.max(0, totalGenerationJobBytes - prev);
+    }
+    if (Array.isArray(job.events)) {
+        job.events.length = 0;
+    }
+    job._toolCallPreview = '';
+    releaseJobParserBuffers(job);
+}
+
+function deleteGenerationJob(id, job) {
+    clearGenerationJobPersistenceTimer(job);
+    releaseJobPayloadBuffers(job);
+    jobSubscribers.delete(id);
+    generationJobs.delete(id);
+}
+
+export function setGenerationJobByteBudgetForTest(budgetBytes) {
+    generationJobByteBudgetBytes = budgetBytes == null
+        ? DEFAULT_GENERATION_JOB_BYTE_BUDGET_BYTES
+        : Math.max(1, Math.floor(Number(budgetBytes) || 1));
+}
+
+export function getGenerationJobByteBudgetStats() {
+    return {
+        totalBytes: totalGenerationJobBytes,
+        budgetBytes: generationJobByteBudgetBytes,
+        jobCount: generationJobs.size,
+    };
+}
 
 function normalizePersistJsonlFileName(fileName) {
     const raw = String(fileName || '').trim();
@@ -25,336 +127,397 @@ function normalizePersistJsonlFileName(fileName) {
 }
 
 function normalizePersistAvatarDirectory(avatarUrl) {
-    const raw = String(avatarUrl || '').replace('.png', '').trim();
+    const raw = resolveAvatarDirectoryName(avatarUrl).trim();
     if (!raw) {
         return '';
     }
-    return sanitize(path.basename(raw));
+    return sanitize(raw);
 }
 
-function extractTextFromOpenAIMessageContent(content) {
-    return extractTextFromStructuredContent(content);
-}
-
-function normalizeGenerationSource(source) {
-    return String(source || '').trim().toLowerCase();
-}
-
-function isStructuredThinkingPart(part) {
-    if (!part || typeof part !== 'object') {
-        return false;
-    }
-
-    return Boolean(part.thought)
-        || part.type === 'thinking'
-        || Array.isArray(part.thinking)
-        || typeof part.thinking === 'string';
-}
-
-function extractTextFromStructuredContent(content, options = {}) {
-    const skipThoughts = options.skipThoughts !== false;
-
-    if (typeof content === 'string') {
-        return content;
-    }
-
-    if (Array.isArray(content)) {
-        return content.map(part => extractTextFromStructuredContent(part, { skipThoughts })).join('');
-    }
-
-    if (!content || typeof content !== 'object') {
-        return '';
-    }
-
-    if (skipThoughts && isStructuredThinkingPart(content)) {
-        return '';
-    }
-
-    if (typeof content.text === 'string') {
-        return content.text;
-    }
-
-    if (typeof content.content === 'string') {
-        return content.content;
-    }
-
-    if (Array.isArray(content.content)) {
-        return extractTextFromStructuredContent(content.content, { skipThoughts });
-    }
-
-    if (content.content && typeof content.content === 'object') {
-        return extractTextFromStructuredContent(content.content, { skipThoughts });
-    }
-
-    if (Array.isArray(content.text)) {
-        return extractTextFromStructuredContent(content.text, { skipThoughts });
-    }
-
-    if (Array.isArray(content.message?.content)) {
-        return extractTextFromStructuredContent(content.message.content, { skipThoughts });
-    }
-
+function extractLegacyTextGenFinalPayload(payload) {
+    if (!payload) return '';
+    if (typeof payload === 'string') return payload;
+    if (typeof payload !== 'object') return '';
+    if (typeof payload.results?.[0]?.text === 'string') return payload.results[0].text;
+    if (typeof payload.choices?.[0]?.text === 'string') return payload.choices[0].text;
+    if (typeof payload.response === 'string') return payload.response;
+    if (typeof payload.token === 'string') return payload.token;
+    if (typeof payload.content === 'string') return payload.content;
+    if (typeof payload.text === 'string') return payload.text;
+    if (typeof payload.output === 'string') return payload.output;
     return '';
 }
 
-function extractTextFromGeminiParts(parts, options = {}) {
-    if (!Array.isArray(parts)) {
-        return '';
-    }
-
-    const joiner = typeof options.joiner === 'string' ? options.joiner : '';
-    const nonThoughtText = parts
-        .filter(part => !part?.thought)
-        .map(part => typeof part?.text === 'string' ? part.text : '')
-        .filter(Boolean);
-
-    return nonThoughtText.join(joiner);
-}
-
-function extractTextFromStreamingPayload(payload, source) {
-    const normalizedSource = normalizeGenerationSource(source);
-    const choice = Array.isArray(payload?.choices) ? payload.choices[0] : null;
-    const defaultContent = choice?.delta?.content ?? choice?.message?.content ?? choice?.text ?? '';
-
-    switch (normalizedSource) {
-        case CHAT_COMPLETION_SOURCES.OPENAI_RESPONSES:
-            if (payload?.type === 'response.output_text.delta' && typeof payload.delta === 'string') {
-                return payload.delta;
+function feedLegacySseFrames(job, frames) {
+    for (const frame of frames) {
+        const raw = typeof frame?.data === 'string' ? frame.data.trim() : '';
+        if (!raw || raw === '[DONE]') continue;
+        try {
+            const parsed = JSON.parse(raw);
+            const extracted = extractLegacyTextGenFinalPayload(parsed);
+            if (extracted) {
+                job.text += extracted;
             }
-            return '';
-        case CHAT_COMPLETION_SOURCES.CLAUDE:
-            return typeof payload?.delta?.text === 'string' ? payload.delta.text : '';
-        case CHAT_COMPLETION_SOURCES.MAKERSUITE:
-        case CHAT_COMPLETION_SOURCES.VERTEXAI:
-            return extractTextFromGeminiParts(payload?.candidates?.[0]?.content?.parts);
-        case CHAT_COMPLETION_SOURCES.COHERE:
-            return payload?.delta?.message?.content?.text ?? payload?.delta?.message?.tool_plan ?? '';
-        case CHAT_COMPLETION_SOURCES.DEEPSEEK:
-        case CHAT_COMPLETION_SOURCES.XAI:
-            return choice?.delta?.content ?? '';
-        case CHAT_COMPLETION_SOURCES.OPENROUTER:
-            return extractTextFromOpenAIMessageContent(defaultContent);
-        case CHAT_COMPLETION_SOURCES.CUSTOM:
-        case CHAT_COMPLETION_SOURCES.POLLINATIONS:
-        case CHAT_COMPLETION_SOURCES.AIMLAPI:
-        case CHAT_COMPLETION_SOURCES.MOONSHOT:
-        case CHAT_COMPLETION_SOURCES.COMETAPI:
-        case CHAT_COMPLETION_SOURCES.ELECTRONHUB:
-        case CHAT_COMPLETION_SOURCES.NANOGPT:
-        case CHAT_COMPLETION_SOURCES.ZAI:
-        case CHAT_COMPLETION_SOURCES.SILICONFLOW:
-        case CHAT_COMPLETION_SOURCES.CHUTES:
-        case CHAT_COMPLETION_SOURCES.AZURE_OPENAI:
-        case CHAT_COMPLETION_SOURCES.AI21:
-            return extractTextFromOpenAIMessageContent(defaultContent);
-        case CHAT_COMPLETION_SOURCES.MISTRALAI: {
-            const content = choice?.delta?.content ?? choice?.message?.content ?? choice?.text ?? '';
-            return extractTextFromOpenAIMessageContent(content);
+        } catch {
+            // Non-JSON SSE event payloads are ignored for legacy text extraction.
         }
-        default:
-            return extractTextFromOpenAIMessageContent(defaultContent);
     }
 }
 
-export function extractTextFromFinalPayload(payload) {
-    if (!payload) {
+function applyParsedTurnToJob(job, turn) {
+    if (!job || !turn) return;
+    job.parsedTurn = turn;
+    if (typeof turn.text === 'string') {
+        job.text = turn.text;
+    }
+}
+
+function isSseFramedText(text) {
+    const normalized = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const trimmed = normalized.trimStart();
+    if (!trimmed) return false;
+    return /^(?:data:|event:|id:|retry:|:)/.test(trimmed);
+}
+
+export function getJobDisplayText(job) {
+    if (!job || typeof job !== 'object') {
         return '';
     }
-
-    if (typeof payload === 'string') {
-        return payload;
-    }
-
-    if (typeof payload !== 'object') {
-        return '';
-    }
-
-    const choice = Array.isArray(payload?.choices) ? payload.choices[0] : null;
-    if (choice) {
-        const choiceContent = choice?.message?.content ?? choice?.delta?.content ?? choice?.text ?? '';
-        const extractedChoiceText = extractTextFromOpenAIMessageContent(choiceContent);
-        if (extractedChoiceText) {
-            return extractedChoiceText;
+    if (job._plainTextMaskActive) {
+        const visible = String(job._plainTextVisibleText || '');
+        if (visible.trim().length > 0) {
+            return visible;
         }
-        if (typeof choice?.message?.tool_plan === 'string') {
-            return choice.message.tool_plan;
+        return typeof job._toolCallPreview === 'string' ? job._toolCallPreview : '';
+    }
+    const committed = String(job.text || '');
+    if (committed.trim().length > 0) {
+        return committed;
+    }
+    const hasCompletedToolCalls = Array.isArray(job.parsedTurn?.toolCalls) && job.parsedTurn.toolCalls.length > 0;
+    if (!hasCompletedToolCalls && typeof job._toolCallPreview === 'string' && job._toolCallPreview.length > 0) {
+        return job._toolCallPreview;
+    }
+    return committed;
+}
+
+function updateJobProtocolToolCallPreview(job) {
+    if (!job || !job._streamingToolReply || !job._protocolParser) {
+        return;
+    }
+    job._toolCallPreview = job._protocolParser.getToolCallPreview?.(
+        job._streamingToolReply.name,
+        job._streamingToolReply.argument,
+    ) || '';
+}
+
+function feedJobStreamFrame(job, protocol, rawData, eventName = '') {
+    if (!rawData || job.parseError) return;
+    if (!job._protocolParser) {
+        job._protocolParser = createProtocolStreamParser(protocol);
+    }
+    try {
+        const delta = job._protocolParser.feedFrame(rawData, eventName);
+        if (delta.textDelta) {
+            job.text = String(job.text || '') + delta.textDelta;
+        }
+        updateJobProtocolToolCallPreview(job);
+    } catch (err) {
+        if (err instanceof ProtocolParseError) {
+            job.parseError = err.toDiagnostic();
+            if (err.stage === 'provider_error') {
+                applyParsedTurnToJob(job, job._protocolParser.getSnapshot());
+            }
+        } else {
+            console.error('[LukerGeneration] Unexpected error while parsing stream frame:', err);
+            job.parseError = new ProtocolParseError({
+                protocol,
+                stage: 'unexpected',
+                location: 'stream',
+                message: `Unexpected error while parsing stream frame: ${err?.message || err}`,
+                cause: err,
+            }).toDiagnostic();
         }
     }
+}
 
-    const result = Array.isArray(payload?.results) ? payload.results[0] : null;
-    if (result) {
-        const resultContent = result?.message?.content ?? result?.content ?? result?.text ?? '';
-        const extractedResultText = extractTextFromOpenAIMessageContent(resultContent);
-        if (extractedResultText) {
-            return extractedResultText;
+/**
+ * Flush any buffered SSE tail frames and finalize the shared protocol stream
+ * parser on a generation job when the upstream stream ends.
+ * @param {object} job
+ */
+export function finalizeJobProtocolStream(job) {
+    if (!job) return;
+    if (job._utf8Decoder) {
+        const tailText = job._utf8Decoder.end();
+        job._utf8Decoder = null;
+        if (tailText) {
+            accumulateChunkTextIntoJob(job, tailText);
         }
-        if (typeof result?.message?.tool_plan === 'string') {
-            return result.message.tool_plan;
+    }
+    const protocol = resolveWireProtocol(job?.requestMeta?.api);
+    if (!protocol) {
+        if (job._sseFramer) {
+            feedLegacySseFrames(job, job._sseFramer.flush());
+        }
+        return;
+    }
+
+    if (job._sseFramer) {
+        const tailFrames = job._sseFramer.flush();
+        for (const frame of tailFrames) {
+            feedJobStreamFrame(job, protocol, frame.data, frame.event);
+        }
+        const invalidDiagnostic = job._sseFramer.getInvalidDiagnostic?.();
+        if (!job._protocolParser && !job.parseError && invalidDiagnostic) {
+            job.parseError = new ProtocolParseError({
+                protocol,
+                stage: 'sse',
+                location: 'stream',
+                message: 'Expected text/event-stream SSE frames, received non-SSE response body.',
+                rawDiagnostic: invalidDiagnostic,
+            }).toDiagnostic();
         }
     }
-
-    const responseContentText = extractTextFromGeminiParts(payload?.responseContent?.parts, { joiner: '\n\n' });
-    if (responseContentText) {
-        return responseContentText;
-    }
-
-    const payloadContentText = extractTextFromOpenAIMessageContent(payload?.content);
-    if (payloadContentText) {
-        return payloadContentText;
-    }
-
-    const payloadMessageContentText = extractTextFromOpenAIMessageContent(payload?.message?.content);
-    if (payloadMessageContentText) {
-        return payloadMessageContentText;
-    }
-
-    if (typeof payload?.message?.tool_plan === 'string') {
-        return payload.message.tool_plan;
-    }
-    if (typeof payload.response === 'string') {
-        return payload.response;
-    }
-    if (typeof payload.token === 'string') {
-        return payload.token;
-    }
-    if (typeof payload.text === 'string') {
-        return payload.text;
-    }
-    if (typeof payload.output === 'string') {
-        return payload.output;
-    }
-    if (Array.isArray(payload?.output)) {
-        const out = [];
-        for (const item of payload.output) {
-            if (item?.type === 'message' && Array.isArray(item.content)) {
-                for (const part of item.content) {
-                    if (part?.type === 'output_text' && typeof part.text === 'string') {
-                        out.push(part.text);
+    if (job._protocolParser && !job.parseError) {
+        try {
+            const turn = job._protocolParser.finish();
+            applyParsedTurnToJob(job, turn);
+            updateJobProtocolToolCallPreview(job);
+        } catch (err) {
+            if (err instanceof ProtocolParseError) {
+                if (err.stage === 'eof') {
+                    const partial = job._protocolParser.getSnapshot();
+                    updateJobProtocolToolCallPreview(job);
+                    if (!isParsedTurnEmpty(partial) || Boolean(job.text)) {
+                        console.warn('[LukerGeneration] Stream closed without terminal marker; preserving received content:', err.message);
+                        applyParsedTurnToJob(job, partial);
+                    } else {
+                        job.parseError = err.toDiagnostic();
                     }
+                } else {
+                    job.parseError = err.toDiagnostic();
+                }
+            } else {
+                console.error('[LukerGeneration] Unexpected error while finalizing stream parser:', err);
+                job.parseError = new ProtocolParseError({
+                    protocol,
+                    stage: 'unexpected',
+                    location: 'eof',
+                    message: `Unexpected error while finalizing stream parser: ${err?.message || err}`,
+                    cause: err,
+                }).toDiagnostic();
+            }
+        }
+    }
+    if (!job._sseFramer && !job.parseError && !job.parsedTurn) {
+        const remaining = String(job._sseBuffer || '').trim();
+        if (remaining) {
+            job._sseBuffer = '';
+            try {
+                const parsed = JSON.parse(remaining);
+                const turn = parseProtocolResponse(protocol, parsed);
+                applyParsedTurnToJob(job, turn);
+                job._parsedRawNonStreamPayload = parsed;
+                job._streamMode = 'json';
+            } catch (err) {
+                if (err instanceof ProtocolParseError) {
+                    job.parseError = err.toDiagnostic();
+                } else {
+                    job.parseError = new ProtocolParseError({
+                        protocol,
+                        stage: 'json',
+                        location: 'body',
+                        message: `Malformed non-streaming JSON response: ${err?.message || err}`,
+                        cause: err,
+                        rawDiagnostic: remaining,
+                    }).toDiagnostic();
                 }
             }
         }
-        if (out.length > 0) return out.join('');
-    }
-
-    return '';
-}
-
-export function extractTextFromStreamingFrameData(rawData, source = '') {
-    if (!rawData || rawData === '[DONE]') {
-        return '';
-    }
-
-    try {
-        const parsed = JSON.parse(rawData);
-        if (parsed?.luker && typeof parsed.luker === 'object') {
-            return '';
-        }
-        return extractTextFromStreamingPayload(parsed, source) || extractTextFromFinalPayload(parsed);
-    } catch {
-        return '';
     }
 }
 
 /**
  * Given a raw chunk emitted from a dispatch (Uint8Array / Buffer / string),
- * attempt to extract text content and append to `job.text`. Supports both:
- *   - SSE frames (`\n\n` delimited, `data: ` prefixed lines), including
- *     multiple frames per chunk and partial frames spanning chunks (buffered
- *     on `job._sseBuffer`).
- *   - A single JSON object payload (non-streaming case, no SSE framing).
- *
- * Silently returns for other shapes (binary image bytes, unrelated bytes).
- * Never throws.
- *
- * The runner calls this on every `chunk` event so `job.text` stays in sync
- * with the streamed content. `appendGenerationEvent` still stores the raw
- * event verbatim in `job.events[]` for WS replay; text extraction is a
- * separate channel and does not alter the events array.
+ * feed the shared protocol parser for the job's declared wire protocol so
+ * `job.text` and `job.parsedTurn` stay in sync with streamed or non-streamed
+ * content. Non-chat backends (kobold/novelai/textgen/image) use the legacy
+ * non-chat text extractor and never touch chat protocol parsers.
  *
  * @param {object} job
  * @param {Uint8Array | Buffer | string} chunkBytes
  */
 export function accumulateChunkTextIntoJob(job, chunkBytes) {
     if (!job || chunkBytes == null) return;
+    if (String(job.endpoint || '').startsWith('sd/')) {
+        return;
+    }
 
     let text;
     if (typeof chunkBytes === 'string') {
         text = chunkBytes;
     } else if (chunkBytes instanceof Uint8Array || Buffer.isBuffer(chunkBytes)) {
-        try {
-            text = Buffer.from(chunkBytes).toString('utf8');
-        } catch {
-            return;
+        if (!job._utf8Decoder) {
+            job._utf8Decoder = new StringDecoder('utf8');
         }
+        const buf = Buffer.isBuffer(chunkBytes)
+            ? chunkBytes
+            : Buffer.from(chunkBytes.buffer, chunkBytes.byteOffset, chunkBytes.byteLength);
+        text = job._utf8Decoder.write(buf);
     } else {
         return;
     }
     if (!text) return;
 
     const source = job?.requestMeta?.api || '';
-    job._sseBuffer = String(job._sseBuffer || '') + text;
-    // Normalize CRLF → LF before framing. Some upstream proxies (nginx-
-    // wrapped Anthropic, Claude passthrough proxies) emit CRLF instead of
-    // LF; without normalization the \n\n frame delimiter never matches and
-    // job.text never accumulates. Legacy forwardStreamingWithGenerationJob
-    // did this on every buffer append; the refactor must mirror it exactly.
-    job._sseBuffer = job._sseBuffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-    // If the buffer looks like SSE (has a frame delimiter, or begins with a
-    // `data:` line), parse SSE frames. Last split element may be a partial
-    // frame — keep it in the buffer for the next call.
-    if (job._sseBuffer.includes('\n\n') || job._sseBuffer.startsWith('data:')) {
-        const frames = job._sseBuffer.split('\n\n');
-        job._sseBuffer = frames.pop() || '';
-        for (const frame of frames) {
-            if (!frame) continue;
-            // .trimEnd() + .slice(5).trimStart() matches legacy parsing
-            // exactly. Full .trim() strips payload-internal trailing
-            // whitespace in Claude thinking/tool_use deltas.
-            const dataLines = frame
-                .split('\n')
-                .map(line => line.replace(/\s+$/, ''))
-                .filter(line => line.startsWith('data:'))
-                .map(line => line.slice(5).replace(/^\s+/, ''));
-            if (dataLines.length === 0) continue;
-            const payload = dataLines.join('\n');
-            if (!payload || payload === '[DONE]') continue;
-            const deltaText = extractTextFromStreamingFrameData(payload, source);
-            if (deltaText) job.text += deltaText;
+    const protocol = resolveWireProtocol(source);
+    if (!protocol) {
+        if (job._streamMode == null) {
+            const probe = String(job._sseBuffer || '') + text;
+            if (job?._isStream === true || (job?._isStream !== false && isSseFramedText(probe))) {
+                job._streamMode = 'sse';
+                job._sseFramer = createSseFramer();
+                const combined = String(job._sseBuffer || '') + text;
+                job._sseBuffer = '';
+                feedLegacySseFrames(job, job._sseFramer.push(combined));
+                return;
+            }
+        }
+        if (job._streamMode === 'sse') {
+            feedLegacySseFrames(job, job._sseFramer.push(text));
+            return;
+        }
+        job._sseBuffer = String(job._sseBuffer || '') + text;
+        const trimmed = job._sseBuffer.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                const extracted = extractLegacyTextGenFinalPayload(parsed);
+                if (extracted) {
+                    job.text += extracted;
+                }
+                job._sseBuffer = '';
+            } catch {
+                // Incomplete JSON chunk — keep buffering until complete.
+            }
         }
         return;
     }
 
-    // No SSE framing yet — try treating the buffer as a complete JSON payload
-    // (non-streaming dispatch). Only attempt if it plausibly starts with JSON;
-    // if extraction succeeds, clear the buffer so a subsequent chunk starts
-    // fresh. Otherwise keep buffering (chunk may be partial JSON).
-    const trimmed = job._sseBuffer.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        const deltaText = extractTextFromStreamingFrameData(trimmed, source);
-        if (deltaText) {
-            job.text += deltaText;
+    if (job._streamMode == null) {
+        const probe = String(job._sseBuffer || '') + text;
+        if (job?._isStream === true || (job?._isStream !== false && isSseFramedText(probe))) {
+            job._streamMode = 'sse';
+            job._sseFramer = createSseFramer();
+            const combined = String(job._sseBuffer || '') + text;
             job._sseBuffer = '';
+            const frames = job._sseFramer.push(combined);
+            for (const frame of frames) {
+                feedJobStreamFrame(job, protocol, frame.data, frame.event);
+            }
+            return;
         }
+        job._sseBuffer = String(job._sseBuffer || '') + text;
+        const trimmed = job._sseBuffer.trim();
+        if (trimmed.startsWith('{')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                const turn = parseProtocolResponse(protocol, parsed);
+                applyParsedTurnToJob(job, turn);
+                job._parsedRawNonStreamPayload = parsed;
+                job._sseBuffer = '';
+                job._streamMode = 'json';
+            } catch (err) {
+                if (err instanceof ProtocolParseError) {
+                    job.parseError = err.toDiagnostic();
+                    job._sseBuffer = '';
+                } else if (!(err instanceof SyntaxError)) {
+                    console.error('[LukerGeneration] Unexpected error while parsing non-stream response:', err);
+                    job.parseError = new ProtocolParseError({
+                        protocol,
+                        stage: 'unexpected',
+                        location: 'body',
+                        message: `Unexpected error while parsing response: ${err?.message || err}`,
+                        cause: err,
+                    }).toDiagnostic();
+                    job._sseBuffer = '';
+                }
+                // SyntaxError from partial JSON chunk keeps buffering.
+            }
+        }
+        return;
+    }
+
+    if (job._streamMode === 'sse') {
+        const frames = job._sseFramer.push(text);
+        for (const frame of frames) {
+            feedJobStreamFrame(job, protocol, frame.data, frame.event);
+        }
+        return;
+    }
+
+    job._sseBuffer = String(job._sseBuffer || '') + text;
+    const trimmed = job._sseBuffer.trim();
+    if (trimmed.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            const turn = parseProtocolResponse(protocol, parsed);
+            applyParsedTurnToJob(job, turn);
+            job._parsedRawNonStreamPayload = parsed;
+            job._sseBuffer = '';
+        } catch (err) {
+            if (err instanceof ProtocolParseError) {
+                job.parseError = err.toDiagnostic();
+                job._sseBuffer = '';
+            } else if (!(err instanceof SyntaxError)) {
+                console.error('[LukerGeneration] Unexpected error while parsing buffered response:', err);
+                job.parseError = new ProtocolParseError({
+                    protocol,
+                    stage: 'unexpected',
+                    location: 'body',
+                    message: `Unexpected error while parsing response: ${err?.message || err}`,
+                    cause: err,
+                }).toDiagnostic();
+                job._sseBuffer = '';
+            }
+        }
+    }
+}
+
+function evictTerminalJobsForByteBudget() {
+    if (totalGenerationJobBytes <= generationJobByteBudgetBytes) {
+        return;
+    }
+    for (const [key, job] of generationJobs.entries()) {
+        if (totalGenerationJobBytes <= generationJobByteBudgetBytes) {
+            break;
+        }
+        if (!TERMINAL_JOB_STATUSES.has(String(job?.status || ''))) {
+            continue;
+        }
+        deleteGenerationJob(key, job);
     }
 }
 
 function pruneGenerationJobs() {
     const now = Date.now();
+    const ordinaryKeys = [];
     for (const [key, job] of generationJobs.entries()) {
+        if (job.transientSessionId) continue;
         const updatedAt = Number(job?.updatedAt || job?.createdAt || 0);
         if (!updatedAt || (now - updatedAt) > LUKER_GENERATION_JOB_TTL_MS) {
-            clearGenerationJobPersistenceTimer(job);
-            generationJobs.delete(key);
+            deleteGenerationJob(key, job);
+        } else {
+            ordinaryKeys.push(key);
         }
     }
 
-    while (generationJobs.size > LUKER_GENERATION_JOB_MAX_ITEMS) {
-        const oldestKey = generationJobs.keys().next().value;
-        clearGenerationJobPersistenceTimer(generationJobs.get(oldestKey));
-        generationJobs.delete(oldestKey);
+    for (const oldestKey of ordinaryKeys.slice(0, Math.max(0, ordinaryKeys.length - LUKER_GENERATION_JOB_MAX_ITEMS))) {
+        deleteGenerationJob(oldestKey, generationJobs.get(oldestKey));
     }
+
+    evictTerminalJobsForByteBudget();
 }
 
 function clearGenerationJobPersistenceTimer(job) {
@@ -396,8 +559,9 @@ export function notifyJobTextProgress(job) {
     if (!job || String(job.status || '') !== 'running') {
         return;
     }
-    const textLen = String(job.text || '').length;
-    if (!textLen || textLen === Number(job._lastNotifiedTextLen || 0)) {
+    const displayText = getJobDisplayText(job);
+    const textLen = displayText.length;
+    if (!textLen || displayText === String(job._lastNotifiedDisplayText || '')) {
         return;
     }
     const now = Date.now();
@@ -409,6 +573,7 @@ export function notifyJobTextProgress(job) {
         }
         job._lastTextNotifyAt = now;
         job._lastNotifiedTextLen = textLen;
+        job._lastNotifiedDisplayText = displayText;
         notifyJobStatus(job);
         return;
     }
@@ -420,14 +585,17 @@ export function notifyJobTextProgress(job) {
         if (String(job.status || '') !== 'running') {
             return;
         }
-        const lenNow = String(job.text || '').length;
-        if (!lenNow || lenNow === Number(job._lastNotifiedTextLen || 0)) {
+        const textNow = getJobDisplayText(job);
+        const lenNow = textNow.length;
+        if (!lenNow || textNow === String(job._lastNotifiedDisplayText || '')) {
             return;
         }
         job._lastTextNotifyAt = Date.now();
         job._lastNotifiedTextLen = lenNow;
+        job._lastNotifiedDisplayText = textNow;
         notifyJobStatus(job);
     }, LUKER_GENERATION_TEXT_PROGRESS_NOTIFY_MS - elapsed);
+    job._textNotifyTimer.unref?.();
 }
 
 function buildGenerationJobRequestMeta(request, persistTarget) {
@@ -438,6 +606,7 @@ function buildGenerationJobRequestMeta(request, persistTarget) {
         directories: {
             chats: String(request.user?.directories?.chats || ''),
             groupChats: String(request.user?.directories?.groupChats || ''),
+            backups: String(request.user?.directories?.backups || ''),
         },
     };
 }
@@ -459,12 +628,16 @@ export function getPersistChatKey(persistTarget) {
     return `char:${avatar}:${stripJsonlExt(fileName)}`;
 }
 
-export function getTaskByRequestId(requestId, expectedOwner) {
+export function getTaskByRequestId(requestId, expectedOwner, transientSessionId) {
     const id = String(requestId || '');
     if (!id) return null;
     const job = generationJobs.get(id);
     if (!job) return null;
     if (String(expectedOwner || '') !== String(job.owner || '')) {
+        throw new Error('forbidden');
+    }
+    const session = getTransientSessionForUser(transientSessionId, expectedOwner);
+    if (job.transientSessionId !== session?.id) {
         throw new Error('forbidden');
     }
     return job;
@@ -483,13 +656,18 @@ export function createGenerationJob(request, options) {
     }
 
     const now = Date.now();
-    const persistTarget = options.persist_target && typeof options.persist_target === 'object'
+    const session = getRequestTransientSession(request);
+    const persistTarget = !session && options.persist_target && typeof options.persist_target === 'object'
         ? options.persist_target
         : null;
     const chatKey = getPersistChatKey(persistTarget);
     const existing = generationJobs.get(jobId);
+    if (existing && (existing.owner !== request.user.profile.handle || existing.transientSessionId !== session?.id)) {
+        throw new TransientSessionError(409, 'TRANSIENT_JOB_SCOPE_CONFLICT', 'The generation job belongs to a different request scope.');
+    }
     const job = existing || {
         id: jobId,
+        attempt: 1,
         handle: request.user.profile.handle,
         owner: request.user.profile.handle,
         createdAt: now,
@@ -510,7 +688,17 @@ export function createGenerationJob(request, options) {
         persistenceTimer: null,
         persistenceInFlight: false,
         requestMeta: null,
+        userRoot: '',
         modelName: '',
+        endpoint: String(options.endpoint || ''),
+        _payloadBytes: 0,
+        _parsedRawNonStreamPayload: null,
+        _streamingToolReply: null,
+        _toolCallPreview: '',
+        _plainTextMaskActive: false,
+        _plainTextVisibleText: '',
+        _lastNotifiedDisplayText: '',
+        ...(session ? { transientSessionId: session.id } : {}),
     };
 
     // A recycled job_id (the client re-POSTs the same job_id when it retries a
@@ -522,12 +710,27 @@ export function createGenerationJob(request, options) {
     // never aborted, so it keeps generating in parallel with the retry.
     if (existing) {
         try { existing.abortController?.abort('superseded by retry'); } catch { /* ignore */ }
+        // Advance attempt so attempt-bound WS subscribers from the superseded
+        // attempt never receive early frames from this retry, while unbound
+        // recovery subscribers (/jobs/events-stream) remain attached.
+        job.attempt = Number(job.attempt || 1) + 1;
+        releaseJobPayloadBuffers(job);
         job.events = [];
         job.lastSeq = 0;
         job.text = '';
+        job.parseError = null;
+        job._streamMode = null;
+        job._lastNotifiedTextLen = 0;
+        job._lastNotifiedDisplayText = '';
+        job._lastTextNotifyAt = 0;
+        job._toolCallPreview = '';
+        job._plainTextMaskActive = false;
+        job._plainTextVisibleText = '';
     }
 
     clearGenerationJobPersistenceTimer(job);
+    job._streamingToolReply = normalizeStreamingToolReplyConfig(options.streaming_tool_reply);
+    job.endpoint = String(options.endpoint || job.endpoint || '');
     job.status = 'running';
     job.updatedAt = now;
     job.error = '';
@@ -539,6 +742,11 @@ export function createGenerationJob(request, options) {
     job.finishedAt = null;
     job.persistenceInFlight = false;
     job.requestMeta = buildGenerationJobRequestMeta(request, persistTarget);
+    job.userRoot = String(request.user?.directories?.root || '');
+    const hasExplicitStream = request.body?.stream !== undefined || request.body?.streaming !== undefined;
+    job._isStream = hasExplicitStream
+        ? Boolean(request.body?.stream || request.body?.streaming)
+        : null;
     job.modelName = String(request.body?.model || '');
     if (!Array.isArray(job.events)) {
         job.events = [];
@@ -547,6 +755,9 @@ export function createGenerationJob(request, options) {
     job.abortController = null;
 
     generationJobs.set(jobId, job);
+    if (existing) {
+        notifyJobStatus(job);
+    }
     pruneGenerationJobs();
     return job;
 }
@@ -571,14 +782,33 @@ export function appendGenerationEvent(job, rawData) {
     job.lastSeq = nextSeq;
     const entry = { seq: nextSeq, data: rawData, ts: Date.now() };
     job.events.push(entry);
-    if (job.events.length > LUKER_GENERATION_JOB_MAX_EVENTS) {
-        job.events.splice(0, job.events.length - LUKER_GENERATION_JOB_MAX_EVENTS);
+    adjustJobPayloadBytes(job, estimateGenerationEventBytes(rawData));
+    if (!job.transientSessionId && job.events.length > LUKER_GENERATION_JOB_MAX_EVENTS) {
+        const evicted = job.events.splice(0, job.events.length - LUKER_GENERATION_JOB_MAX_EVENTS);
+        let evictedBytes = 0;
+        for (const item of evicted) {
+            evictedBytes += estimateGenerationEventBytes(item.data);
+        }
+        adjustJobPayloadBytes(job, -evictedBytes);
+    }
+    if (totalGenerationJobBytes > generationJobByteBudgetBytes) {
+        evictTerminalJobsForByteBudget();
     }
     job.updatedAt = Date.now();
 
-    const deltaText = extractTextFromStreamingFrameData(rawData, job?.requestMeta?.api);
-    if (deltaText) {
-        job.text += deltaText;
+    if (typeof rawData === 'string') {
+        const protocol = resolveWireProtocol(job?.requestMeta?.api);
+        if (protocol) {
+            feedJobStreamFrame(job, protocol, rawData);
+        } else {
+            try {
+                const parsed = JSON.parse(rawData);
+                const extracted = extractLegacyTextGenFinalPayload(parsed);
+                if (extracted) job.text += extracted;
+            } catch {
+                // Raw non-JSON event frames are still recorded in job.events verbatim.
+            }
+        }
     }
 
     notifyJobSubscribers(job, { type: 'event', entry });
@@ -597,11 +827,13 @@ export function subscribeToJob(jobId, callback, options = {}) {
         return () => {};
     }
     const fromSeq = Number(options.fromSeq || 0);
+    const bindAttempt = Boolean(options.bindAttempt);
+    const initialJob = generationJobs.get(id);
+    const boundAttempt = bindAttempt ? Number(initialJob?.attempt || 1) : null;
     // Replay events with seq >= fromSeq
     if (fromSeq > 0) {
-        const job = generationJobs.get(id);
-        if (job && Array.isArray(job.events)) {
-            for (const entry of job.events) {
+        if (initialJob && Array.isArray(initialJob.events)) {
+            for (const entry of initialJob.events) {
                 if (entry.seq >= fromSeq) {
                     try {
                         callback({ type: 'event', entry });
@@ -612,16 +844,24 @@ export function subscribeToJob(jobId, callback, options = {}) {
             }
         }
     }
+    const subscriber = boundAttempt !== null
+        ? (payload, job) => {
+            if (job && Number(job.attempt || 1) !== boundAttempt) {
+                return;
+            }
+            callback(payload);
+        }
+        : callback;
     let set = jobSubscribers.get(id);
     if (!set) {
         set = new Set();
         jobSubscribers.set(id, set);
     }
-    set.add(callback);
+    set.add(subscriber);
     return () => {
         const current = jobSubscribers.get(id);
         if (current) {
-            current.delete(callback);
+            current.delete(subscriber);
             if (current.size === 0) jobSubscribers.delete(id);
         }
     };
@@ -632,7 +872,7 @@ function notifyJobSubscribers(job, payload) {
     const set = jobSubscribers.get(String(job.id));
     if (!set || set.size === 0) return;
     for (const cb of Array.from(set)) {
-        try { cb(payload); } catch (error) {
+        try { cb(payload, job); } catch (error) {
             console.warn('[LukerGeneration] subscriber threw', error);
         }
     }
@@ -642,7 +882,7 @@ function notifyJobStatus(job) {
     notifyJobSubscribers(job, {
         type: 'status',
         status: job.status,
-        text: job.text,
+        text: getJobDisplayText(job),
         last_seq: job.lastSeq,
         error: job.error || '',
         finished_at: job.finishedAt || null,
@@ -653,13 +893,15 @@ export function failGenerationJob(job, errorMessage = 'Unknown error occurred') 
     if (!job) {
         return;
     }
-    if (job.status === 'cancelled') {
+    if (job.status === 'cancelled' || job.status === 'failed' || job.status === 'completed') {
+        clearGenerationJobPersistenceTimer(job);
+        job.abortController = null;
         return;
     }
     clearGenerationJobPersistenceTimer(job);
     job.persistenceInFlight = false;
     job.status = 'failed';
-    job.error = String(errorMessage || 'Unknown error occurred');
+    job.error = redactText(errorMessage || 'Unknown error occurred');
     job.updatedAt = Date.now();
     job.finishedAt = Date.now();
     job.abortController = null;
@@ -672,9 +914,52 @@ async function persistGeneratedReply(job, text, generationId = '', modelName = '
         return false;
     }
 
-    const finalText = String(text || '');
+    const turn = job?.parsedTurn || null;
+    const finalText = String(text || '') || String(turn?.refusal || '');
     if (!finalText) {
         return false;
+    }
+
+    const messageExtra = {
+        api: String(job?.requestMeta?.api || 'unknown'),
+        model: modelName || job?.modelName || job?.requestMeta?.model || '',
+        luker_server_persisted: true,
+        ...(generationId ? { luker_generation_id: generationId } : {}),
+    };
+    if (turn) {
+        if (typeof turn.reasoning === 'string' && turn.reasoning.length > 0) {
+            messageExtra.reasoning = turn.reasoning;
+        }
+        if (typeof turn.signature === 'string' && turn.signature.length > 0) {
+            messageExtra.reasoning_signature = turn.signature;
+        }
+        if (Array.isArray(turn.reasoningBlocks) && turn.reasoningBlocks.length > 0) {
+            messageExtra.reasoning_blocks = turn.reasoningBlocks;
+        }
+        if (Array.isArray(turn.reasoningDetails) && turn.reasoningDetails.length > 0) {
+            messageExtra.reasoning_details = turn.reasoningDetails;
+        }
+        if (Array.isArray(turn.nativeParts) && turn.nativeParts.length > 0) {
+            messageExtra.native_parts = turn.nativeParts;
+        }
+        if (Array.isArray(turn.nativeContentBlocks) && turn.nativeContentBlocks.length > 0) {
+            messageExtra.native_content_blocks = turn.nativeContentBlocks;
+        }
+        if (Array.isArray(turn.responsesOutputItems) && turn.responsesOutputItems.length > 0) {
+            messageExtra.responses_output_items = turn.responsesOutputItems;
+        }
+        if (Array.isArray(turn.citations) && turn.citations.length > 0) {
+            messageExtra.citations = turn.citations;
+        }
+        if (typeof turn.finishReason === 'string' && turn.finishReason.length > 0) {
+            messageExtra.finish_reason = turn.finishReason;
+        }
+        if (typeof turn.refusal === 'string' && turn.refusal.length > 0) {
+            messageExtra.refusal = turn.refusal;
+        }
+        if (Number.isFinite(turn.usage?.completion_tokens)) {
+            messageExtra.token_count = turn.usage.completion_tokens;
+        }
     }
 
     const message = {
@@ -683,17 +968,19 @@ async function persistGeneratedReply(job, text, generationId = '', modelName = '
         is_system: false,
         send_date: new Date().toISOString(),
         mes: finalText,
-        extra: {
-            api: String(job?.requestMeta?.api || 'unknown'),
-            model: modelName || job?.modelName || job?.requestMeta?.model || '',
-            luker_server_persisted: true,
-            ...(generationId ? { luker_generation_id: generationId } : {}),
-        },
+        extra: messageExtra,
     };
 
     const directories = job?.requestMeta?.directories;
     const chatsDirectory = String(directories?.chats || '');
     const groupChatsDirectory = String(directories?.groupChats || '');
+    const owner = {
+        handle: job?.handle || job?.requestMeta?.handle,
+        directories: {
+            ...(directories && typeof directories === 'object' ? directories : {}),
+            ...(job?.userRoot ? { root: job.userRoot } : {}),
+        },
+    };
 
     if (persistTarget.kind === 'group') {
         const groupId = String(persistTarget.id || '');
@@ -701,22 +988,17 @@ async function persistGeneratedReply(job, text, generationId = '', modelName = '
             return false;
         }
 
-        const chatFilePath = path.join(groupChatsDirectory, sanitize(`${groupId}.jsonl`));
-        await appendMessagesToChatFile({
-            filePath: chatFilePath,
-            messages: [message],
-            chatMetadata: persistTarget.chat_metadata || {},
-            integritySlug: persistTarget.integrity || '',
-            force: Boolean(persistTarget.force),
-            // Route through ChatRepo so writes land in the active engine,
-            // not just the FS scratch directory. (filePath is still passed
-            // so the sidecar gen-id helpers see a stable key.)
-            handle: job?.requestMeta?.handle,
-            charDir: '',
-            name: groupId,
-            isGroup: true,
-            groupId,
-        });
+        await appendMessages(
+            owner,
+            { isGroup: true, groupId },
+            {
+                messages: [message],
+                chatMetadata: persistTarget.chat_metadata || {},
+                integrity: persistTarget.integrity || '',
+                force: Boolean(persistTarget.force),
+                incomingGenerationId: generationId,
+            },
+        );
         return true;
     }
 
@@ -727,23 +1009,18 @@ async function persistGeneratedReply(job, text, generationId = '', modelName = '
             return false;
         }
 
-        const chatFilePath = path.join(
-            chatsDirectory,
-            avatar,
-            fileName,
-        );
         const baseName = fileName.replace(/\.jsonl$/i, '');
-        await appendMessagesToChatFile({
-            filePath: chatFilePath,
-            messages: [message],
-            chatMetadata: persistTarget.chat_metadata || {},
-            integritySlug: persistTarget.integrity || '',
-            force: Boolean(persistTarget.force),
-            handle: job?.requestMeta?.handle,
-            charDir: avatar,
-            name: baseName,
-            isGroup: false,
-        });
+        await appendMessages(
+            owner,
+            { isGroup: false, charDir: avatar, avatarUrl: persistTarget.avatar_url, name: baseName },
+            {
+                messages: [message],
+                chatMetadata: persistTarget.chat_metadata || {},
+                integrity: persistTarget.integrity || '',
+                force: Boolean(persistTarget.force),
+                incomingGenerationId: generationId,
+            },
+        );
         return true;
     }
 
@@ -754,36 +1031,46 @@ export async function completeGenerationJobFromText(request, job, text, modelNam
     if (!job) {
         return false;
     }
-    if (job.status === 'cancelled') {
+    if (job.status === 'cancelled' || job.status === 'failed') {
         clearGenerationJobPersistenceTimer(job);
         job.persistenceInFlight = false;
         job.updatedAt = Date.now();
-        job.finishedAt = Date.now();
+        job.finishedAt = job.finishedAt || Date.now();
         job.abortController = null;
         job.persisted = false;
+        return false;
+    }
+    if (job.status === 'completed') {
+        clearGenerationJobPersistenceTimer(job);
+        job.abortController = null;
+        return Boolean(job.persisted);
+    }
+    if (job.abortController?.signal?.aborted) {
+        const reason = job.abortController.signal.reason;
+        failGenerationJob(job, reason instanceof Error ? reason.message : String(reason || 'Aborted'));
         return false;
     }
 
     const finalText = String(text || '');
     job.text = finalText || job.text || '';
     job.modelName = String(modelName || job.modelName || request.body?.model || '');
-    job.status = 'awaiting_ack';
+    job.status = job.transientSessionId ? 'completed' : 'awaiting_ack';
     job.updatedAt = Date.now();
-    job.finishedAt = null;
+    job.finishedAt = job.transientSessionId ? Date.now() : null;
     job.persisted = false;
     job.persistenceInFlight = false;
     job.abortController = null;
     clearGenerationJobPersistenceTimer(job);
-    job.persistenceTimer = setTimeout(() => {
-        void persistGenerationJobIfUnacked(job);
-    }, LUKER_GENERATION_ACK_GRACE_MS);
+    if (!job.transientSessionId) {
+        job.persistenceTimer = setTimeout(() => {
+            void persistGenerationJobIfUnacked(job);
+        }, LUKER_GENERATION_ACK_GRACE_MS);
+        // A pending grace period must not keep the process alive: while serving,
+        // the HTTP listener does, and shutdown exits without waiting for it.
+        job.persistenceTimer.unref?.();
+    }
     notifyJobStatus(job);
     return false;
-}
-
-export async function completeGenerationJobFromPayload(request, job, payload, modelName = '') {
-    const text = extractTextFromFinalPayload(payload);
-    return await completeGenerationJobFromText(request, job, text, modelName);
 }
 
 /**
@@ -840,9 +1127,22 @@ export function cancelGenerationJobForRequest(request, jobId, reason = 'Cancelle
         return { ok: false, status: 400, message: 'Job id is required.' };
     }
 
-    const job = generationJobs.get(id);
-    if (!job || job.handle !== request.user.profile.handle) {
+    let job;
+    try {
+        job = getGenerationJobForRequest(request, id);
+    } catch (error) {
+        if (error instanceof TransientSessionError) {
+            return { ok: false, status: error.status, message: error.message };
+        }
+        throw error;
+    }
+    if (!job) {
         return { ok: false, status: 404, message: 'Job not found.' };
+    }
+
+    if (job.transientSessionId) {
+        const cancelled = withDispatchLogging(true, () => abortGenerationJobForInspector(job, reason));
+        return { ok: true, status: 200, cancelled, job };
     }
 
     if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
@@ -871,17 +1171,39 @@ export function cancelGenerationJobForRequest(request, jobId, reason = 'Cancelle
     return { ok: true, status: 200, cancelled: true, job };
 }
 
-async function persistGenerationJobIfUnacked(job) {
-    if (!job || job.status === 'cancelled' || job.status === 'failed' || job.persisted || job.acked) {
+export async function persistGenerationJobIfUnacked(job) {
+    if (!job
+        || job.status === 'cancelled'
+        || job.status === 'failed'
+        || job.status === 'completed'
+        || job.persisted
+        || job.acked
+        || job.parseError
+        || job.abortController?.signal?.aborted) {
+        clearGenerationJobPersistenceTimer(job);
         return Boolean(job?.persisted);
     }
 
     clearGenerationJobPersistenceTimer(job);
 
-    if (!job.text) {
+    const isImageJob = String(job.endpoint || '').startsWith('sd/');
+    const hasPersistTarget = Boolean(job.persistTarget && typeof job.persistTarget === 'object');
+    const persistableText = job.text || String(job.parsedTurn?.refusal || '');
+    if (!persistableText || !hasPersistTarget) {
         job.status = 'completed';
+        job.error = '';
         job.updatedAt = Date.now();
         job.finishedAt = Date.now();
+        // Image jobs hold multi-MB payloads that must be released immediately.
+        // Non-image jobs without directly persistable prose (e.g. tool-call
+        // replies or extension stages without a persistTarget) retain their
+        // bounded WS replay events under the global byte budget and TTL while
+        // freeing parser buffers and parsedTurn.
+        if (isImageJob) {
+            releaseJobPayloadBuffers(job);
+        } else {
+            releaseJobParserBuffers(job);
+        }
         notifyJobStatus(job);
         return false;
     }
@@ -892,12 +1214,16 @@ async function persistGenerationJobIfUnacked(job) {
     notifyJobStatus(job);
 
     try {
-        const persisted = await persistGeneratedReply(job, job.text, job.id, job.modelName);
+        const persisted = await persistGeneratedReply(job, persistableText, job.id, job.modelName);
         job.persisted = Boolean(persisted);
         job.status = persisted ? 'completed' : 'failed';
         job.error = persisted ? '' : 'Generation could not be persisted on server.';
         job.updatedAt = Date.now();
         job.finishedAt = Date.now();
+        // Release parser buffers and parsedTurn while retaining bounded WS
+        // replay events under the global byte budget and TTL so a late-resuming
+        // client completes cleanly; ws-delivery refreshes meta.persisted.
+        releaseJobParserBuffers(job);
         notifyJobStatus(job);
         return Boolean(job.persisted);
     } catch (error) {
@@ -906,6 +1232,7 @@ async function persistGenerationJobIfUnacked(job) {
         job.error = String(error?.message || 'Generation could not be persisted on server.');
         job.updatedAt = Date.now();
         job.finishedAt = Date.now();
+        releaseJobParserBuffers(job);
         notifyJobStatus(job);
         return false;
     } finally {
@@ -938,6 +1265,7 @@ export function acknowledgeGenerationJobsForRequest(request, generationIds = [])
             continue;
         }
 
+        const shouldNotifyStatus = !job.acked || job.status !== 'completed';
         clearGenerationJobPersistenceTimer(job);
         job.acked = true;
         job.ackedAt = acknowledgedAt;
@@ -946,6 +1274,10 @@ export function acknowledgeGenerationJobsForRequest(request, generationIds = [])
         job.updatedAt = acknowledgedAt;
         job.finishedAt = acknowledgedAt;
         job.abortController = null;
+        releaseJobPayloadBuffers(job);
+        if (shouldNotifyStatus) {
+            notifyJobStatus(job);
+        }
         acknowledged.push(id);
     }
 
@@ -1005,7 +1337,7 @@ export function getActiveGenerationJobsForRequest(request, persistTarget) {
         .map(job => ({
             id: job.id,
             status: job.status,
-            text: job.text,
+            text: getJobDisplayText(job),
             last_seq: job.lastSeq,
             created_at: job.createdAt,
             updated_at: job.updatedAt,
@@ -1018,5 +1350,17 @@ export function getGenerationJobForRequest(request, jobId) {
     if (!job || job.handle !== request.user.profile.handle) {
         return null;
     }
+    const sessionId = request.headers?.[TRANSIENT_SESSION_HEADER.toLowerCase()];
+    const session = getTransientSessionForUser(sessionId, request.user.profile.handle);
+    if (job.transientSessionId !== session?.id) return null;
     return job;
+}
+
+export function releaseTransientGenerationJobs(session) {
+    for (const [id, job] of generationJobs) {
+        if (job.transientSessionId !== session.id || job.handle !== session.userHandle) continue;
+        deleteGenerationJob(id, job);
+        job.text = '';
+        job.requestMeta = null;
+    }
 }

@@ -1,10 +1,11 @@
 import fs from '@ohos.file.fs';
 import { common } from '@kit.AbilityKit';
-import { process } from '@kit.ArkTS';
+import { connection } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { startBackend } from 'libnode_ctl.so';
+import { AppConfig } from './AppConfig';
 import { BackendManager } from './BackendManager';
-import { assembleEntryParams } from './BackendEntryParams';
+import { assembleEntryParams, formatSystemProxyEnv, SystemProxyEnv } from './BackendEntryParams';
 
 const TAG: string = 'luker.boot';
 const DOMAIN: number = 0xE1EC;
@@ -68,27 +69,49 @@ function resolveScriptPath(bundleCodeDir: string): string {
  * them.
  */
 export function prepareDataDir(context: common.Context): void {
+  if (AppConfig.isLiteBuild()) {
+    return;
+  }
   if (BackendManager.dataDir === '') {
     BackendManager.dataDir = pickDataDir(context);
   }
 }
 
-export function buildEntryParams(context: common.Context): string {
+async function readSystemHttpProxy(): Promise<SystemProxyEnv | undefined> {
+  try {
+    const httpProxy: connection.HttpProxy = await connection.getDefaultHttpProxy();
+    const exclusionList: string[] = Array.isArray(httpProxy.exclusionList) ? httpProxy.exclusionList : [];
+    return formatSystemProxyEnv(httpProxy.host ?? '', httpProxy.port ?? 0, exclusionList);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'getDefaultHttpProxy unavailable: %{public}s', JSON.stringify(e));
+    return undefined;
+  }
+}
+
+export function buildEntryParams(context: common.Context, systemProxy?: SystemProxyEnv): string {
   const dataDir: string = pickDataDir(context);
   BackendManager.dataDir = dataDir;
   const scriptPath: string = resolveScriptPath(context.bundleCodeDir);
-  const entryParams: string = assembleEntryParams(dataDir, scriptPath, BACKEND_PORT, process.pid);
+  const entryParams: string = assembleEntryParams(dataDir, scriptPath, BACKEND_PORT, systemProxy);
   BackendManager.entryParams = entryParams;
   return entryParams;
 }
 
-export function launchInProcessEarly(context: common.Context): boolean {
+export async function launchInProcessEarly(context: common.Context): Promise<boolean> {
+  if (AppConfig.isLiteBuild()) {
+    hilog.warn(DOMAIN, TAG, 'launchInProcessEarly skipped in Lite build');
+    return false;
+  }
   if (BackendManager.launchAttempted) {
     return BackendManager.inProcess;
   }
   BackendManager.launchAttempted = true;
   try {
-    const entryParams: string = buildEntryParams(context);
+    const systemProxy: SystemProxyEnv | undefined = await readSystemHttpProxy();
+    if (systemProxy !== undefined) {
+      hilog.info(DOMAIN, TAG, 'forwarding system HTTP proxy: %{public}s', systemProxy.url);
+    }
+    const entryParams: string = buildEntryParams(context, systemProxy);
     const rc: string = startBackend(entryParams);
     hilog.info(DOMAIN, TAG, 'startBackend -> %{public}s', rc);
     if (rc.startsWith('err:')) {

@@ -4,10 +4,13 @@ import path from 'node:path';
 import express from 'express';
 import mime from 'mime-types';
 import { getSettingsBackupFilePrefix } from './settings.js';
-import { CHAT_BACKUPS_PREFIX } from './chats.js';
+import { CHAT_BACKUPS_PREFIX } from '../chats/backups.js';
+import { parseChatBackupFileName, parseSettingsBackupFileName } from '../backup-prune.js';
 import { isPathUnderParent, tryParse } from '../util.js';
 import { extractLocalMediaPaths, resolveUserImagePath } from '../media-references.js';
 import { SETTINGS_FILE } from '../constants.js';
+import { getChatRepo, getNamedDocRepo, getPresetRepo, getSettingsRepo, isStorageInitialized } from '../storage/index.js';
+import { PRESET_FOLDER_BY_API_ID } from '../storage/repositories/preset-repo.js';
 
 const sha256 = str => crypto.createHash('sha256').update(str).digest('hex');
 
@@ -31,6 +34,8 @@ const sha256 = str => crypto.createHash('sha256').update(str).digest('hex');
  * @property {string} [parent] - The name of the parent directory, if applicable.
  * @property {number} [size] - The size of the file in bytes, if available.
  * @property {number} [mtime] - The last modification time of the file, if available.
+ * @property {string} [backupGroup] - Logical backup group key for native backup files.
+ * @property {string} [backupTimestamp] - Parsed timestamp suffix for native backup files.
  */
 
 /**
@@ -131,16 +136,20 @@ export class DataMaidService {
      * Additionally, adds metadata like size and modification time.
      * @param {string} name The file or directory name to sanitize.
      * @param {boolean} withParent If the model should include the parent directory name.
+     * @param {(fileName: string) => ({ groupKey: string, timestamp: string } | null)} [backupParser] Optional native backup filename parser.
      * @returns {Promise<DataMaidSanitizedRecord>} A sanitized record with the file name, hash, parent directory name, size, and modification time.
      */
-    async #sanitizeRecord(name, withParent) {
+    async #sanitizeRecord(name, withParent, backupParser) {
         const stat = fs.existsSync(name) ? await fs.promises.stat(name) : null;
+        const baseName = path.basename(name);
+        const parsedBackup = typeof backupParser === 'function' ? backupParser(baseName) : null;
         return {
-            name: path.basename(name),
+            name: baseName,
             hash: sha256(name),
             parent: withParent ? path.basename(path.dirname(name)) : void 0,
             size: stat?.size,
             mtime: stat?.mtimeMs,
+            ...(parsedBackup ? { backupGroup: parsedBackup.groupKey, backupTimestamp: parsedBackup.timestamp } : {}),
         };
     }
 
@@ -150,6 +159,7 @@ export class DataMaidService {
      * @returns {Promise<DataMaidSanitizedReport>} A sanitized report with sensitive paths removed.
      */
     async sanitizeReport(report) {
+        const parseSettings = fileName => parseSettingsBackupFileName(fileName, this.handle);
         const sanitizedReport = {
             images: await Promise.all(report.images.map(i => this.#sanitizeRecord(i, true))),
             files: await Promise.all(report.files.map(i => this.#sanitizeRecord(i, false))),
@@ -158,8 +168,8 @@ export class DataMaidService {
             avatarThumbnails: await Promise.all(report.avatarThumbnails.map(i => this.#sanitizeRecord(i, false))),
             backgroundThumbnails: await Promise.all(report.backgroundThumbnails.map(i => this.#sanitizeRecord(i, false))),
             personaThumbnails: await Promise.all(report.personaThumbnails.map(i => this.#sanitizeRecord(i, false))),
-            chatBackups: await Promise.all(report.chatBackups.map(i => this.#sanitizeRecord(i, false))),
-            settingsBackups: await Promise.all(report.settingsBackups.map(i => this.#sanitizeRecord(i, false))),
+            chatBackups: await Promise.all(report.chatBackups.map(i => this.#sanitizeRecord(i, false, parseChatBackupFileName))),
+            settingsBackups: await Promise.all(report.settingsBackups.map(i => this.#sanitizeRecord(i, false, parseSettings))),
         };
 
         return sanitizedReport;
@@ -333,8 +343,8 @@ export class DataMaidService {
             const knownChatFolders = new Set();
             const characters = await fs.promises.readdir(this.directories.characters, { withFileTypes: true });
             for (const file of characters) {
-                if (file.isFile() && path.parse(file.name).ext === '.png') {
-                    knownChatFolders.add(file.name.replace('.png', ''));
+                if (file.isFile() && path.extname(file.name).toLowerCase() === '.png') {
+                    knownChatFolders.add(file.name.replace(/\.png$/i, ''));
                 }
             }
             const chatFolders = await fs.promises.readdir(this.directories.chats, { withFileTypes: true });
@@ -657,24 +667,33 @@ export class DataMaidService {
     async #collectBodyReferencedImagePaths() {
         const diskPaths = new Set();
 
+        const collectFromText = (rawText) => {
+            if (typeof rawText !== 'string' || !rawText) {
+                return;
+            }
+            for (const clientPath of extractLocalMediaPaths(rawText)) {
+                const diskPath = resolveUserImagePath(this.directories.root, clientPath);
+                if (diskPath) {
+                    diskPaths.add(diskPath);
+                }
+            }
+        };
+
         const scanFile = async (filePath) => {
             try {
                 const raw = await fs.promises.readFile(filePath, 'utf-8');
-                for (const clientPath of extractLocalMediaPaths(raw)) {
-                    const diskPath = resolveUserImagePath(this.directories.root, clientPath);
-                    if (diskPath) {
-                        diskPaths.add(diskPath);
-                    }
-                }
+                collectFromText(raw);
             } catch (error) {
                 console.error(`[Data Maid] Error scanning body references in ${filePath}:`, error);
             }
         };
 
+        const isStateSidecarFile = (name) => typeof name === 'string' && name.includes('.state.') && name.endsWith('.json');
+
         try {
             const groupChats = await fs.promises.readdir(this.directories.groupChats, { withFileTypes: true });
             for (const file of groupChats) {
-                if (file.isFile() && path.parse(file.name).ext === '.jsonl') {
+                if (file.isFile() && (path.parse(file.name).ext === '.jsonl' || file.name.endsWith('.json'))) {
                     await scanFile(path.join(this.directories.groupChats, file.name));
                 }
             }
@@ -687,9 +706,101 @@ export class DataMaidService {
                 const directoryPath = path.join(this.directories.chats, directory.name);
                 const chatFiles = await fs.promises.readdir(directoryPath, { withFileTypes: true });
                 for (const file of chatFiles) {
-                    if (file.isFile() && path.parse(file.name).ext === '.jsonl') {
+                    if (file.isFile() && (path.parse(file.name).ext === '.jsonl' || file.name.endsWith('.json'))) {
                         await scanFile(path.join(directoryPath, file.name));
                     }
+                }
+            }
+
+            if (this.directories.characters && fs.existsSync(this.directories.characters)) {
+                const characterEntries = await fs.promises.readdir(this.directories.characters, { withFileTypes: true });
+                for (const entry of characterEntries) {
+                    if (entry.isFile() && isStateSidecarFile(entry.name)) {
+                        await scanFile(path.join(this.directories.characters, entry.name));
+                    }
+                }
+            }
+
+            const scannedPresetDirs = new Set();
+            for (const dirKey of Object.values(PRESET_FOLDER_BY_API_ID)) {
+                const presetDir = this.directories[dirKey];
+                if (!presetDir || scannedPresetDirs.has(presetDir) || !fs.existsSync(presetDir)) {
+                    continue;
+                }
+                scannedPresetDirs.add(presetDir);
+                const presetEntries = await fs.promises.readdir(presetDir, { withFileTypes: true });
+                for (const entry of presetEntries) {
+                    if (entry.isFile() && isStateSidecarFile(entry.name)) {
+                        await scanFile(path.join(presetDir, entry.name));
+                    }
+                }
+            }
+
+            const settingsPath = path.join(this.directories.root, SETTINGS_FILE);
+            if (fs.existsSync(settingsPath)) {
+                await scanFile(settingsPath);
+            }
+
+            const statesDir = path.join(this.directories.root, 'states');
+            if (fs.existsSync(statesDir)) {
+                const stateEntries = await fs.promises.readdir(statesDir, { withFileTypes: true });
+                for (const entry of stateEntries) {
+                    if (entry.isFile() && path.parse(entry.name).ext === '.json') {
+                        await scanFile(path.join(statesDir, entry.name));
+                    }
+                }
+            }
+
+            if (isStorageInitialized()) {
+                try {
+                    const settingsDoc = await getSettingsRepo().get(this.handle);
+                    if (settingsDoc) {
+                        collectFromText(JSON.stringify(settingsDoc));
+                    }
+                    const globalStateDocs = await getNamedDocRepo().listWithDocs(this.handle, 'globalStates');
+                    if (Array.isArray(globalStateDocs)) {
+                        for (const item of globalStateDocs) {
+                            if (item?.doc) {
+                                collectFromText(JSON.stringify(item.doc));
+                            }
+                        }
+                    }
+                    const chatRepo = getChatRepo();
+                    const chatEntries = await chatRepo.listAll(this.handle);
+                    if (Array.isArray(chatEntries)) {
+                        for (const entry of chatEntries) {
+                            const key = entry?.key;
+                            if (!key?.name) continue;
+                            const opts = { isGroup: Boolean(key.isGroup), groupId: key.groupId };
+                            const namespaces = await chatRepo.listStateNamespaces(this.handle, key.charDir, key.name, opts);
+                            for (const ns of Array.isArray(namespaces) ? namespaces : []) {
+                                const stateDoc = await chatRepo.getState(this.handle, key.charDir, key.name, ns, opts);
+                                if (stateDoc) {
+                                    collectFromText(JSON.stringify(stateDoc));
+                                }
+                            }
+                        }
+                    }
+                    const presetRepo = getPresetRepo();
+                    const seenDirKeys = new Set();
+                    for (const [apiId, dirKey] of Object.entries(PRESET_FOLDER_BY_API_ID)) {
+                        if (seenDirKeys.has(dirKey)) continue;
+                        seenDirKeys.add(dirKey);
+                        const presetEntries = await presetRepo.list(this.handle, apiId);
+                        for (const entry of Array.isArray(presetEntries) ? presetEntries : []) {
+                            const name = entry?.key?.name;
+                            if (!name) continue;
+                            const namespaces = await presetRepo.listStateNamespaces(this.handle, apiId, name);
+                            for (const ns of Array.isArray(namespaces) ? namespaces : []) {
+                                const stateDoc = await presetRepo.getState(this.handle, apiId, name, ns);
+                                if (stateDoc) {
+                                    collectFromText(JSON.stringify(stateDoc));
+                                }
+                            }
+                        }
+                    }
+                } catch (error) {
+                    console.error('[Data Maid] Error scanning storage repository image references:', error);
                 }
             }
         } catch (error) {

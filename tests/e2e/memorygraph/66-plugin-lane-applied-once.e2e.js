@@ -24,10 +24,10 @@
 //   - NO outgoing message object may carry the internal
 //     `sourceFloorIndex` provenance marker.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { disableTagImportPopup, writeEmbeddedCharacter } from '../character/_helpers.js';
@@ -35,9 +35,8 @@ import {
     awaitMainUI,
     selectCharacterByName,
     sendMessageAndAwaitReply,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import { fillMgGraph, setMgSettings } from '../_lib/ui-mg-varops.js';
 
 const FIRST_MES = '*Ash unrolls a fresh survey chart across the table, weighting its corners with brass fixtures.* "Look here — along the old reef line my predecessor inked two marks I cannot account for: SENTINEL-P SENTINEL-D, side by side where the kelp shelf meets the deep channel. Help me decide which of them to keep before the tide turns."';
 
@@ -53,9 +52,10 @@ const TURNS = [
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: [...REPLIES] });
-    server = await startServer({ batchKey: 'memorygraph', scenarioId: 'plugin-lane-once' });
+    server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'plugin-lane-once' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -122,16 +122,9 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
+
     await mock?.stop();
 });
-
-async function fillGraphViaUi(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings');
-    await page.locator('#luker_rpg_memory_tabs .luker-tabs-tab[data-luker-tab-key="graph"]').click();
-    await page.locator('#luker_rpg_memory_fill').click();
-}
 
 // Memory Graph issues more than one request shape: the extraction pass, and —
 // when `extractMode` is `crawl` — a bounded exploration pass ahead of it. Both
@@ -164,22 +157,9 @@ test.describe('#66 — plugin lane applied exactly once, lanes never bleed', () 
             await sendMessageAndAwaitReply(page, t);
         }
 
-        // Enable MG through the real checkboxes only.
-        await openExtensionsDrawer(page);
-        await openInlineDrawer(page, 'memory_graph_settings').catch(() => {});
-        await page.evaluate(() => {
-            for (const id of ['luker_rpg_memory_enabled', 'luker_rpg_memory_auto_extraction_enabled']) {
-                const el = document.getElementById(id);
-                if (!el) continue;
-                if (!el.checked) {
-                    el.checked = true;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-            }
-        });
-
-        await fillGraphViaUi(page);
+        // Enable MG through Memory Lens Settings only, then Fill Graph.
+        await setMgSettings(page, { enabled: true, autoExtractionEnabled: true });
+        await fillMgGraph(page, { closeAfter: true });
         await expect.poll(() => {
             const bodies = mock.requests
                 .map(r => r.body)

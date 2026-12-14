@@ -1,30 +1,34 @@
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
-    awaitMainUI, openExtensionsDrawer, openInlineDrawer, closeAnyOpenTopSettingsDrawer,
+    awaitMainUI,
     selectCharacterByName, sendMessageAndAwaitReply,
 } from '../_lib/page.js';
+import {
+    closeWorkbench, openExtensionSettingsCard, setExtensionSettingMaster,
+} from '../_lib/ui-workbench.js';
 
 let server, mock;
 
-test.beforeAll(async () => {
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
     mock = await startMockLLM({ scriptedReplies: ['A quiet reply.'] });
-    server = await startServer({ batchKey: 'image-illustration', scenarioId: '02-menus' });
+    server = await startServer({ scope, batchKey: 'image-illustration', scenarioId: '02-menus' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL, api: 'custom' });
 });
 
 test.afterAll(async () => {
-    await tearDownServer(server);
     await mock?.stop();
 });
 
-async function openIllustrationDrawer(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'sd_illustration_container');
+async function setIllustrationEnabled(page, enabled) {
+    const card = await openExtensionSettingsCard(page, 'stable-diffusion');
+    await setExtensionSettingMaster(card, enabled);
+    await closeWorkbench(page);
 }
 
 test.describe('illustration menus', () => {
@@ -37,10 +41,8 @@ test.describe('illustration menus', () => {
         await expect(page.locator('body')).not.toHaveClass(/illustration-enabled/);
         await expect(page.locator('#sd_illustration_generate_last')).toBeHidden();
 
-        await openIllustrationDrawer(page);
-        await page.locator('#sd_illustration_enabled').check();
+        await setIllustrationEnabled(page, true);
         await expect(page.locator('body')).toHaveClass(/illustration-enabled/);
-        await closeAnyOpenTopSettingsDrawer(page);
 
         await page.locator('#extensionsMenuButton').click();
         await expect(page.locator('#sd_illustration_generate_last')).toBeVisible();
@@ -53,8 +55,7 @@ test.describe('illustration menus', () => {
         const userButton = page.locator('.mes[is_user="true"] .sd_illustration_gen').last();
         expect(await userButton.evaluate(el => getComputedStyle(el).display)).toBe('none');
 
-        await openIllustrationDrawer(page);
-        await page.locator('#sd_illustration_enabled').uncheck();
+        await setIllustrationEnabled(page, false);
         await expect(page.locator('body')).not.toHaveClass(/illustration-enabled/);
         await expect(page.locator('#sd_illustration_generate_last')).toBeHidden();
         expect(await assistantButton.evaluate(el => getComputedStyle(el).display)).toBe('none');

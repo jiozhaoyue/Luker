@@ -13,7 +13,7 @@ import {
     event_types,
     getCurrentChatId,
     printCharactersDebounced,
-    setCharacterId,
+    selectCharacterById,
     setEditedMessageId,
     chat,
     getFirstDisplayedMessageId,
@@ -28,18 +28,27 @@ import {
     doNewChat,
     online_status,
     messageFormatting,
-    extension_prompt_types,
-    extension_prompt_roles,
     deleteMessage,
     settingsReady,
-    isGenerationInFlight,
-    setGenerationInFlightListener,
     name2,
     this_chid,
     getThumbnailUrl,
 } from '../script.js';
+import { hasActiveSource, hasKeepAliveHold, subscribeActivityGuard } from './activity-guard.js';
+import { createMobileKeepAliveController, selectRandomCharacter } from './lib/mobile-keep-alive-controller.js';
+import { accountLocalStorage } from './lens-shared/current-account.js';
+import {
+    createSettingsPreferenceAppliers,
+    getNotificationEnvironment,
+    isOnboardingCompleted,
+    markOnboardingCompleted,
+    normalizeOnboardingCompleted,
+    NOTIFICATION_PERMISSION_STORAGE_KEY,
+} from './lib/settings-onboarding-state.js';
 import { getPipViewStatus, updatePipView } from './luker-pip-view.js';
-import { isMobile, initMovingUI, favsToHotswap, shouldSendOnEnter } from './RossAscends-mods.js';
+import { DEFAULT_IMPERSONATE_SETTINGS, normalizeImpersonateSettings } from './impersonate-core.js';
+import { initImpersonateSettingsUi, syncImpersonateSettingsUi } from './impersonate.js';
+import { isMobile, initMovingUI, favsToHotswap, shouldSendOnEnter, autoFitSendTextAreaDebounced } from './RossAscends-mods.js';
 import {
     getActiveKeepAliveMode,
     getAvailableWebModes,
@@ -53,11 +62,12 @@ import {
     releasePipKeepAlive,
     setKeepAliveMode,
     setPipPrimingEnabled,
+    updateIOSGenerationStatus,
 } from './luker-keep-alive.js';
 import { initAppEndpointControls } from './app-endpoint-controls.js';
+import { applyComposerDraftLayout, refreshComposerDraftLayout } from './composer-draft-layout.js';
 import {
     groups,
-    resetSelectedGroup,
 } from './group-chats.js';
 import {
     instruct_presets,
@@ -80,21 +90,53 @@ import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '
 import { AUTOCOMPLETE_SELECT_KEY, AUTOCOMPLETE_STATE, AUTOCOMPLETE_WIDTH } from './autocomplete/AutoComplete.js';
 import { didMobileLayoutWidthChange, isWorldInfoEditorInputFocused } from './browser-fixes.js';
 import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandEnumValue.js';
+import { classifyThemeLuminance } from './theme-luminance.js';
 import { commonEnumProviders, enumIcons } from './slash-commands/SlashCommandCommonEnumsProvider.js';
-import { POPUP_TYPE, callGenericPopup, fixToastrForDialogs } from './popup.js';
+import { Popup, POPUP_TYPE, callGenericPopup, fixToastrForDialogs } from './popup.js';
+import { createCodeEditor } from './lib/code-editor.js';
 import { loadSystemPrompts } from './sysprompt.js';
 import { fuzzySearchCategories } from './filters.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { extractDominantColor, generateThemePalette, deriveBackgroundName } from './util/ThemeGenerator.js';
 import { DEFAULT_REASONING_TEMPLATE, loadReasoningTemplates } from './reasoning.js';
 import { bindModelTemplates } from './chat-templates.js';
-import { IMAGE_OVERSWIPE, MEDIA_DISPLAY } from './constants.js';
+import { extension_prompt_roles, extension_prompt_types, IMAGE_OVERSWIPE, MEDIA_DISPLAY } from './constants.js';
 import { setFrontendConsoleDebugLoggingEnabled } from './frontend-log-manager.js';
 import { setAndroidDebugRecordingEnabled, isAndroidDebugTrailAvailable, getAndroidDebugRecordingActualState } from './luker-android-debug-trail.js';
-import { t } from './i18n.js';
+import { t, translate } from './i18n.js';
+import {
+    cleanupDeletedThemePalettePreference,
+    getActiveThemePaletteColor,
+    getStoredThemePalettePreference,
+    initThemePalettes,
+    normalizeThemePalettes,
+    rebindActiveThemePaletteKey,
+    setStoredThemePalettePreference,
+    syncThemePalettes,
+} from './theme-palettes.js';
+import {
+    initThemeAppearance,
+    rebindActiveThemeAppearanceKey,
+    refreshTypographySizeReadout,
+    syncThemeAppearance,
+} from './theme-appearance.js';
+import {
+    CUSTOM_STYLE_ID,
+    createThemeManager,
+    reconcileThemeCssDraft,
+    sanitizeImportedTheme,
+    stripInternalThemeFieldsClient,
+} from './theme-manager.js';
+import { createThemeLifecycle } from './theme-lifecycle.js';
+import { initActionableSingleSelect, refreshOpenDropdown } from './select2-actionable-single.js';
+import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
+import { showUndoToast } from './undo-toast.js';
+import { downloadTextFilesAsZip } from './zip-export.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { downloadCurrentSelfProfileReport, setSelfProfilerPreference, syncSelfProfilerEnabled } from './self-profiler.js';
 import { registerDebugMenuAction, setDebugMenuToggleState } from './debug-export.js';
+import { isSummaryResourceEntry, readNamedDocument, readPresetDocument } from './named-resource-read.js';
+import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
 import { persona_description_positions as _persona_description_positions } from './personas.js';
 
 export const toastPositionClasses = [
@@ -145,19 +187,27 @@ const messageNotificationDetailModes = {
     CONTENT: 'content',
 };
 
-const beforeUnloadGuardModes = {
-    OFF: 'off',
-    SMART: 'smart',
-    ALWAYS: 'always',
-};
-
-function normalizeBeforeUnloadGuardMode(value) {
-    const normalized = String(value ?? '').trim().toLowerCase();
-    if (normalized === beforeUnloadGuardModes.OFF || normalized === beforeUnloadGuardModes.ALWAYS) {
-        return normalized;
-    }
-    return beforeUnloadGuardModes.SMART;
-}
+const NEUTRAL_THEME_DEFAULTS = Object.freeze({
+    main_text_color: 'rgba(220, 220, 210, 1)',
+    italics_text_color: 'rgba(145, 145, 145, 1)',
+    underline_text_color: 'rgba(188, 231, 207, 1)',
+    quote_text_color: 'rgba(225, 138, 36, 1)',
+    blur_tint_color: 'rgba(23, 23, 23, 1)',
+    chat_tint_color: 'rgba(23, 23, 23, 1)',
+    user_mes_blur_tint_color: 'rgba(0, 0, 0, 0.3)',
+    bot_mes_blur_tint_color: 'rgba(60, 60, 60, 0.3)',
+    shadow_color: 'rgba(0, 0, 0, 0.5)',
+    border_color: 'rgba(0, 0, 0, 0.5)',
+    blur_strength: 10,
+    shadow_width: 2,
+    font_scale: 1,
+    fast_ui_mode: false,
+    waifuMode: false,
+    avatar_style: avatar_styles.ROUND,
+    chat_display: chat_styles.DEFAULT,
+    noShadows: false,
+    chat_width: 50,
+});
 
 export const power_user = {
     charListGrid: false,
@@ -196,7 +246,6 @@ export const power_user = {
     play_sound_unfocused: true,
     message_complete_notification: false,
     message_complete_notification_detail_mode: messageNotificationDetailModes.CONTENT,
-    before_unload_guard_mode: beforeUnloadGuardModes.SMART,
     auto_save_msg_edits: false,
     confirm_message_delete: true,
 
@@ -218,14 +267,13 @@ export const power_user = {
     shadow_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeShadowColor').trim()}`,
     border_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeBorderColor').trim()}`,
 
-    custom_css: '',
-
     waifuMode: false,
     movingUI: false,
     movingUIState: {},
     movingUIPreset: '',
     noShadows: false,
-    theme: 'Default (Dark) 1.7.1',
+    theme: 'Lens',
+    theme_overrides: {},
 
     gestures: true,
     arrow_key_swipes: true,
@@ -246,13 +294,14 @@ export const power_user = {
     allow_name2_display: false,
     immersive_mode_last_state: false,
     immersive_mode_keep_top_bar: false,
+    expand_composer_on_long_draft: true,
     luker_mobile_keep_alive_android_enabled: false,
     luker_mobile_keep_alive_harmony_enabled: false,
     luker_mobile_keep_alive_ios_enabled: false,
     luker_mobile_keep_alive_web_audio_enabled: false,
     luker_mobile_keep_alive_web_pip_enabled: false,
     luker_open_external_links_in_browser: true,
-    luker_check_beta_updates: true,
+    luker_onboarding_completed: [],
     hotswap_enabled: true,
     timer_enabled: true,
     timestamps_enabled: true,
@@ -268,6 +317,7 @@ export const power_user = {
     prefer_character_jailbreak: true,
     quick_continue: false,
     quick_impersonate: false,
+    impersonate: { ...DEFAULT_IMPERSONATE_SETTINGS },
     continue_on_send: false,
     trim_spaces: true,
     relaxed_api_urls: false,
@@ -419,7 +469,521 @@ Object.defineProperty(power_user, 'tokenizer', {
     },
 });
 
-let themes = [];
+const THEME_CSS_DRAFT_STORAGE_PREFIX = 'luker_theme_css_draft:';
+let accountsEnabledHint = false;
+/** @type {{ mode: 'draft' | 'conflict', themeKey: string, draftCss: string, serverBaseCss: string, serverBaseHash: string } | null} */
+let pendingCssDraftState = null;
+
+const themeCssDraftStorage = accountLocalStorage(() => {
+    const ctx = globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+    if (ctx?.currentUser?.handle) {
+        return ctx;
+    }
+    if (ctx?.settingsReady || settingsReady) {
+        return { settingsReady: true, accountsEnabled: Boolean(ctx?.accountsEnabled ?? accountsEnabledHint) };
+    }
+    if (!accountsEnabledHint) {
+        return { settingsReady: true, accountsEnabled: false };
+    }
+    return ctx;
+});
+
+function readLocalThemeCssDraft(themeKey) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return null;
+    }
+    const raw = themeCssDraftStorage.getItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`);
+    if (!raw) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && typeof parsed.draftCss === 'string' && typeof parsed.baseHash === 'string') {
+            return {
+                baseHash: parsed.baseHash,
+                draftCss: parsed.draftCss,
+                updatedAt: Number(parsed.updatedAt) || 0,
+            };
+        }
+    } catch {
+        // Ignore malformed local draft JSON
+    }
+    return null;
+}
+
+function writeLocalThemeCssDraft(themeKey, { baseCss, draftCss }) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return;
+    }
+    const payload = {
+        baseHash: String(getStringHash(String(baseCss ?? ''))),
+        draftCss: String(draftCss ?? ''),
+        updatedAt: Date.now(),
+    };
+    themeCssDraftStorage.setItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`, JSON.stringify(payload));
+}
+
+function clearLocalThemeCssDraft(themeKey) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return;
+    }
+    themeCssDraftStorage.removeItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`);
+}
+
+function restoreLocalThemeCssDraft(themeKey, savedDraft) {
+    if (
+        typeof themeKey !== 'string' || !themeKey
+        || !savedDraft || typeof savedDraft !== 'object'
+        || typeof savedDraft.draftCss !== 'string'
+        || typeof savedDraft.baseHash !== 'string'
+    ) {
+        return;
+    }
+    const payload = {
+        baseHash: savedDraft.baseHash,
+        draftCss: savedDraft.draftCss,
+        updatedAt: Number(savedDraft.updatedAt) || Date.now(),
+    };
+    themeCssDraftStorage.setItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`, JSON.stringify(payload));
+}
+
+const customCssEditorController = {
+    value: '',
+    readOnly: false,
+    /** @type {any} */
+    handle: null,
+    /** @type {Promise<any> | null} */
+    mountPromise: null,
+    /** @type {any} */
+    maximizedHandle: null,
+
+    getHost() {
+        return typeof document !== 'undefined' ? document.getElementById('customCSS') : null;
+    },
+
+    syncHostAttrs() {
+        const host = this.getHost();
+        if (!host) return;
+        const flag = Boolean(this.readOnly);
+        host.dataset.readonly = String(flag);
+        host.setAttribute('aria-disabled', String(flag));
+        host.setAttribute('aria-readonly', String(flag));
+        host.classList.toggle('is-readonly', flag);
+    },
+
+    ensureMounted() {
+        if (this.handle) return Promise.resolve(this.handle);
+        if (this.mountPromise) return this.mountPromise;
+        const host = this.getHost();
+        if (!host) return Promise.resolve(null);
+        this.syncHostAttrs();
+        this.mountPromise = createCodeEditor(host, {
+            value: this.value,
+            language: 'css',
+            tabSize: 2,
+            readOnly: this.readOnly,
+            theme: 'auto',
+            ariaLabel: t`Custom CSS`,
+            onChange: (next) => {
+                if (!themeManager.getActiveTheme() || themeManager.isActiveThemeBuiltin()) {
+                    return;
+                }
+                this.value = next;
+                power_user.custom_css = next;
+            },
+        }).then((handle) => {
+            if (!handle) {
+                this.mountPromise = null;
+                return null;
+            }
+            this.handle = handle;
+            handle.setValue(this.value, { resetHistory: true });
+            handle.setReadOnly(this.readOnly);
+            requestAnimationFrame(() => handle.requestMeasure());
+            return handle;
+        }).catch((err) => {
+            this.mountPromise = null;
+            console.error('[power-user] Failed to mount custom CSS CodeMirror editor:', err);
+            if (typeof toastr !== 'undefined') {
+                toastr.error(String(err?.message || err), t`Custom CSS`);
+            }
+            return null;
+        });
+        return this.mountPromise;
+    },
+
+    setValue(next, opts = {}) {
+        const str = String(next ?? '');
+        this.value = str;
+        const resetHistory = Boolean(opts?.resetHistory);
+        if (this.handle && (resetHistory || this.handle.getValue() !== str)) {
+            this.handle.setValue(str, opts);
+        }
+        if (this.maximizedHandle && (resetHistory || this.maximizedHandle.getValue() !== str)) {
+            this.maximizedHandle.setValue(str, opts);
+        }
+    },
+
+    setReadOnly(flag) {
+        this.readOnly = Boolean(flag);
+        this.syncHostAttrs();
+        this.handle?.setReadOnly(this.readOnly);
+        this.maximizedHandle?.setReadOnly(this.readOnly);
+    },
+
+    async focus() {
+        const handle = await this.ensureMounted();
+        handle?.focus();
+    },
+
+    onDrawerOpened() {
+        if (!this.handle) {
+            void this.ensureMounted();
+        } else {
+            requestAnimationFrame(() => this.handle?.requestMeasure());
+        }
+    },
+};
+
+function openCustomCssMaximizeModal() {
+    if (!themeManager.getActiveTheme() || themeManager.isActiveThemeBuiltin()) {
+        return;
+    }
+    const wrapper = document.createElement('div');
+    wrapper.className = 'luker_custom_css_modal_editor';
+    const controller = new AbortController();
+    let modalHandle = null;
+
+    const cleanup = () => {
+        controller.abort();
+        if (modalHandle) {
+            if (customCssEditorController.maximizedHandle === modalHandle) {
+                customCssEditorController.maximizedHandle = null;
+            }
+            modalHandle.destroy();
+            modalHandle = null;
+        }
+    };
+
+    const popup = new Popup(wrapper, POPUP_TYPE.TEXT, '', {
+        wide: true,
+        large: true,
+        onOpen: () => {
+            void createCodeEditor(wrapper, {
+                value: String(power_user.custom_css ?? ''),
+                language: 'css',
+                tabSize: 2,
+                readOnly: false,
+                theme: 'auto',
+                ariaLabel: t`Custom CSS`,
+                signal: controller.signal,
+                onChange: (next) => {
+                    if (!themeManager.getActiveTheme() || themeManager.isActiveThemeBuiltin()) {
+                        return;
+                    }
+                    customCssEditorController.value = next;
+                    power_user.custom_css = next;
+                },
+            }).then((handle) => {
+                if (!handle || controller.signal.aborted) {
+                    handle?.destroy();
+                    return;
+                }
+                modalHandle = handle;
+                customCssEditorController.maximizedHandle = handle;
+                handle.focus();
+            }).catch((err) => {
+                if (controller.signal.aborted) return;
+                console.error('[power-user] Failed to mount maximized custom CSS CodeMirror editor:', err);
+                if (typeof toastr !== 'undefined') {
+                    toastr.error(String(err?.message || err), t`Custom CSS`);
+                }
+            });
+        },
+        onClose: cleanup,
+    });
+
+    void popup.show().finally(cleanup);
+}
+
+const themeManager = createThemeManager({
+    onCustomCssApplied: (cssText, options = {}) => {
+        const next = String(cssText ?? '');
+        if (!options?.builtinSessionOverlay) {
+            customCssEditorController.setValue(next, { resetHistory: Boolean(options?.resetHistory) });
+            themeManager.applyCustomStyleTag(next);
+        }
+        refreshComposerDraftLayout();
+        syncIosSystemBarsColor();
+    },
+    onCustomCssDraftChanged: ({ themeKey, baseCss, draftCss, isDirty }) => {
+        if (!themeKey) {
+            return;
+        }
+        if (isDirty) {
+            writeLocalThemeCssDraft(themeKey, { baseCss, draftCss });
+            pendingCssDraftState = {
+                mode: 'draft',
+                themeKey,
+                draftCss,
+                serverBaseCss: baseCss,
+                serverBaseHash: String(getStringHash(baseCss)),
+            };
+        } else {
+            clearLocalThemeCssDraft(themeKey);
+            if (pendingCssDraftState?.themeKey === themeKey) {
+                pendingCssDraftState = null;
+            }
+        }
+        renderCustomCssDraftNotice();
+    },
+    onPalettesApplied: (themeKey, palettes, themeName) => {
+        syncThemePalettes(themeKey, palettes, { legacyThemeName: themeName || themeKey, notify: false });
+        refreshComposerDraftLayout();
+        syncThemeChromeColors();
+    },
+    onBuiltinWriteBlocked: (field, themeName) => {
+        console.warn(`Ignored write to "${field}" on read-only built-in theme "${themeName}". Create an editable copy first.`);
+    },
+    onStylesheetLoaded: () => {
+        refreshComposerDraftLayout();
+        syncThemeChromeColors();
+        syncIosSystemBarsColor();
+    },
+});
+
+themeManager.installPowerUserProxies(power_user);
+
+const themeLifecycle = createThemeLifecycle({
+    themeManager,
+    powerUser: power_user,
+    getRequestHeaders: () => getRequestHeaders(),
+    persistTheme: async (name, doc) => await persistThemeDocToServer(name, doc),
+    readCssDraft: (themeKey) => readLocalThemeCssDraft(themeKey),
+    writeCssDraft: (themeKey, savedDraft) => restoreLocalThemeCssDraft(themeKey, savedDraft),
+    clearCssDraft: (themeKey) => clearLocalThemeCssDraft(themeKey),
+    clearPendingCssDraft: (themeKey) => {
+        if (pendingCssDraftState?.themeKey === themeKey) {
+            pendingCssDraftState = null;
+        }
+    },
+    readPalettePref: (themeKey) => getStoredThemePalettePreference(themeKey),
+    setPalettePref: (themeKey, mode) => setStoredThemePalettePreference(themeKey, mode),
+    cleanupPalettePref: (deletedKey, options) => cleanupDeletedThemePalettePreference(deletedKey, options),
+    rebindActiveThemeKeys: (nextThemeKey) => {
+        rebindActiveThemePaletteKey(nextThemeKey);
+        rebindActiveThemeAppearanceKey(nextThemeKey);
+    },
+    applyTheme: async (name, options) => await applyTheme(name, options),
+    resetToNoTheme: async () => {
+        await themeManager.mountBuiltinStylesheet('');
+        applyCustomCSS();
+        syncThemePalettes('', null, { notify: false });
+        syncThemeAppearance('');
+        syncThemeChromeColors();
+    },
+    renderSelect: (selectedName, selectedSource) => {
+        renderThemeSelectOptions(selectedName, selectedSource);
+    },
+    saveSettings: () => {
+        saveSettingsDebounced();
+    },
+});
+
+/**
+ * Lists all known built-in and user themes with active state and preference keys.
+ * @returns {Array<{ name: string, source: 'user' | 'builtin', builtin: boolean, key: string, active: boolean }>}
+ */
+export function listThemes() {
+    return themeLifecycle.listThemes();
+}
+
+/**
+ * Returns metadata for the currently active theme, or null if none is active.
+ * @returns {{ name: string, source: 'user' | 'builtin', builtin: boolean, key: string, active: true } | null}
+ */
+export function getActiveTheme() {
+    return themeLifecycle.getActiveTheme();
+}
+
+/**
+ * Deletes a user theme by name and synchronizes caches, drafts, overrides, and UI.
+ * Inactive deletions never switch or reapply the active theme.
+ * @param {string} name User theme name to delete.
+ * @returns {Promise<{ deleted: true, name: string, wasActive: boolean, activeTheme: { name: string, source: 'user' | 'builtin', builtin: boolean, key: string, active: true } | null, fallbackError: Error | null }>}
+ */
+export async function deleteUserTheme(name) {
+    return await themeLifecycle.deleteUserTheme(name);
+}
+
+function getActiveThemeKey() {
+    return themeManager.getActiveThemeKey() || power_user.theme || '';
+}
+
+function syncThemeSourceSetting(name, source) {
+    if (name && (source === 'user' || source === 'builtin') && themeManager.hasNameCollision(name)) {
+        power_user.theme_source = source;
+    } else {
+        delete power_user.theme_source;
+    }
+}
+
+function isPlainThemeOverrideObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeThemeOverridesMap(raw) {
+    if (!isPlainThemeOverrideObject(raw)) {
+        return {};
+    }
+    /** @type {Record<string, Record<string, any>>} */
+    const normalized = {};
+    for (const [key, entry] of Object.entries(raw)) {
+        if (typeof key === 'string' && key && isPlainThemeOverrideObject(entry) && Object.keys(entry).length > 0) {
+            normalized[key] = entry;
+        }
+    }
+    return normalized;
+}
+
+function getThemeOverride(themeKey) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return null;
+    }
+    const map = power_user.theme_overrides;
+    if (!isPlainThemeOverrideObject(map)) {
+        return null;
+    }
+    const entry = map[themeKey];
+    return isPlainThemeOverrideObject(entry) ? entry : null;
+}
+
+function patchThemeOverride(themeKey, patch) {
+    if (typeof themeKey !== 'string' || !themeKey || !isPlainThemeOverrideObject(patch)) {
+        return;
+    }
+    if (!isPlainThemeOverrideObject(power_user.theme_overrides)) {
+        power_user.theme_overrides = {};
+    }
+    const prevEntry = isPlainThemeOverrideObject(power_user.theme_overrides[themeKey])
+        ? power_user.theme_overrides[themeKey]
+        : null;
+    const nextEntry = prevEntry ? { ...prevEntry } : {};
+    for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined || value === null || (isPlainThemeOverrideObject(value) && Object.keys(value).length === 0)) {
+            delete nextEntry[key];
+        } else {
+            nextEntry[key] = value;
+        }
+    }
+    const nextValue = Object.keys(nextEntry).length > 0 ? nextEntry : null;
+    if (JSON.stringify(prevEntry) === JSON.stringify(nextValue)) {
+        return;
+    }
+    if (nextValue) {
+        power_user.theme_overrides[themeKey] = nextValue;
+    } else {
+        delete power_user.theme_overrides[themeKey];
+    }
+    saveSettingsDebounced();
+}
+
+function renderCustomCssDraftNotice() {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    const notice = document.getElementById('customCSS_draft_notice');
+    if (!notice) {
+        return;
+    }
+    const textEl = document.getElementById('customCSS_draft_notice_text');
+    const primaryBtn = document.getElementById('customCSS_draft_primary_btn');
+    const secondaryBtn = document.getElementById('customCSS_draft_secondary_btn');
+    const activeThemeKey = getActiveThemeKey();
+    const shouldShow = Boolean(
+        pendingCssDraftState
+        && !themeManager.isActiveThemeBuiltin()
+        && activeThemeKey
+        && pendingCssDraftState.themeKey === activeThemeKey,
+    );
+    if (!shouldShow) {
+        notice.classList.add('displayNone');
+        delete notice.dataset.state;
+        return;
+    }
+    notice.dataset.state = pendingCssDraftState.mode;
+    if (pendingCssDraftState.mode === 'conflict') {
+        if (textEl) {
+            textEl.textContent = t`This theme was updated on another device, and an older local Custom CSS draft was found.`;
+        }
+        if (primaryBtn) {
+            primaryBtn.textContent = t`Keep remote version`;
+        }
+        if (secondaryBtn) {
+            secondaryBtn.textContent = t`Load local draft`;
+        }
+    } else {
+        if (textEl) {
+            textEl.textContent = t`You have unsaved Custom CSS changes for this theme.`;
+        }
+        if (primaryBtn) {
+            primaryBtn.textContent = t`Save update`;
+        }
+        if (secondaryBtn) {
+            secondaryBtn.textContent = t`Discard draft`;
+        }
+    }
+    notice.classList.remove('displayNone');
+}
+
+function reconcileActiveThemeCssDraft() {
+    pendingCssDraftState = null;
+    const activeTheme = themeManager.getActiveTheme();
+    if (!activeTheme || themeManager.isActiveThemeBuiltin()) {
+        renderCustomCssDraftNotice();
+        return;
+    }
+    const themeKey = getActiveThemeKey();
+    const serverCss = themeManager.getActiveThemeBaseCss();
+    const savedDraft = readLocalThemeCssDraft(themeKey);
+    const result = reconcileThemeCssDraft({
+        savedDraft,
+        serverCss,
+        hashFn: getStringHash,
+    });
+    if (result.status === 'clear') {
+        clearLocalThemeCssDraft(themeKey);
+    } else if (result.status === 'draft') {
+        themeManager.setCustomCssDraft(result.draftCss, { notify: false });
+        pendingCssDraftState = {
+            mode: 'draft',
+            themeKey,
+            draftCss: result.draftCss,
+            serverBaseCss: serverCss,
+            serverBaseHash: result.baseHash || String(getStringHash(serverCss)),
+        };
+    } else if (result.status === 'conflict') {
+        pendingCssDraftState = {
+            mode: 'conflict',
+            themeKey,
+            draftCss: result.draftCss,
+            serverBaseCss: serverCss,
+            serverBaseHash: result.baseHash || String(getStringHash(serverCss)),
+        };
+    }
+    renderCustomCssDraftNotice();
+}
+
+function discardActiveThemeCssDraft() {
+    const themeKey = getActiveThemeKey();
+    if (themeKey) {
+        clearLocalThemeCssDraft(themeKey);
+    }
+    pendingCssDraftState = null;
+    themeManager.discardCustomCssDraft();
+    renderCustomCssDraftNotice();
+}
+
 let movingUIPresets = [];
 /** @type {ContextSettings[]} */
 export let context_presets = [];
@@ -514,6 +1078,24 @@ function canUseAndroidBridgeProgressNotifications() {
         && typeof window.LukerAndroid.clearMessageProgressNotification === 'function';
 }
 
+function getEffectiveThemeColor() {
+    return getActiveThemePaletteColor() || power_user.blur_tint_color;
+}
+
+function syncMetaThemeColor() {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    const color = getEffectiveThemeColor();
+    if (!color) {
+        return;
+    }
+    const metaThemeColor = document.querySelector('meta[name=theme-color]');
+    if (metaThemeColor) {
+        metaThemeColor.setAttribute('content', color);
+    }
+}
+
 function canUseAndroidSystemBarsColorBridge() {
     return typeof window !== 'undefined'
         && typeof window.LukerAndroid === 'object'
@@ -524,7 +1106,7 @@ function syncAndroidSystemBarsColor() {
     if (!canUseAndroidSystemBarsColorBridge()) {
         return;
     }
-    const statusBarColor = power_user.blur_tint_color;
+    const statusBarColor = getEffectiveThemeColor();
     if (!statusBarColor) {
         return;
     }
@@ -533,6 +1115,220 @@ function syncAndroidSystemBarsColor() {
     } catch (error) {
         console.warn('Failed to sync Android system bars color via bridge', error);
     }
+}
+
+function canUseIosSystemBarsColorBridge() {
+    return typeof window !== 'undefined'
+        && typeof window.LukerIOS === 'object'
+        && window.LukerIOS !== null
+        && typeof window.LukerIOS.setSystemBarsColor === 'function';
+}
+
+function parseRgbaCssColor(cssColor) {
+    const match = String(cssColor || '').match(/^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/i);
+    if (!match) {
+        return null;
+    }
+    return {
+        r: Number(match[1]),
+        g: Number(match[2]),
+        b: Number(match[3]),
+        a: match[4] === undefined ? 1 : Number(match[4]),
+    };
+}
+
+function resolveCssColorForNative(value) {
+    if (!document.body) {
+        return String(value || '');
+    }
+    const probe = document.createElement('span');
+    probe.style.color = value;
+    probe.style.display = 'none';
+    document.body.appendChild(probe);
+    const resolved = getComputedStyle(probe).color;
+    probe.remove();
+    return resolved;
+}
+
+function sampleCompositeBarColor(selectors, fallbackCssColor) {
+    const layers = [];
+    for (const selector of selectors) {
+        const el = typeof selector === 'string' ? document.querySelector(selector) : selector;
+        if (!el) {
+            continue;
+        }
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') {
+            continue;
+        }
+        const parsed = parseRgbaCssColor(cs.backgroundColor);
+        if (!parsed || parsed.a <= 0) {
+            continue;
+        }
+        layers.push(parsed);
+    }
+    if (layers.length === 0) {
+        if (!fallbackCssColor) {
+            return null;
+        }
+        const resolved = resolveCssColorForNative(fallbackCssColor);
+        const parsed = parseRgbaCssColor(resolved);
+        return parsed
+            ? `rgb(${Math.round(parsed.r)}, ${Math.round(parsed.g)}, ${Math.round(parsed.b)})`
+            : (resolved || null);
+    }
+    let acc = { r: layers[0].r, g: layers[0].g, b: layers[0].b };
+    for (let i = 1; i < layers.length; i++) {
+        const layer = layers[i];
+        const a = Math.min(1, Math.max(0, layer.a));
+        acc = {
+            r: layer.r * a + acc.r * (1 - a),
+            g: layer.g * a + acc.g * (1 - a),
+            b: layer.b * a + acc.b * (1 - a),
+        };
+    }
+    return `rgb(${Math.round(acc.r)}, ${Math.round(acc.g)}, ${Math.round(acc.b)})`;
+}
+
+const pendingIosBarSyncStyleLinks = new WeakSet();
+const observedIosBarSyncStyles = new WeakSet();
+let iosSystemBarsWatchersInstalled = false;
+
+function styleElementHasImportRule(style) {
+    try {
+        const rules = style?.sheet?.cssRules;
+        if (rules) {
+            const importRuleType = typeof CSSRule !== 'undefined' ? CSSRule.IMPORT_RULE : 3;
+            const charsetRuleType = typeof CSSRule !== 'undefined' ? CSSRule.CHARSET_RULE : 2;
+            for (const rule of rules) {
+                if (rule.type === importRuleType) {
+                    return true;
+                }
+                // CSS requires @import to precede all rules other than @charset and statement @layer.
+                if (rule.type !== charsetRuleType
+                    && !(typeof globalThis.CSSLayerStatementRule === 'function' && rule instanceof globalThis.CSSLayerStatementRule)) {
+                    return false;
+                }
+            }
+            return false;
+        }
+    } catch {
+        // Fall through to text check if CSSOM access is unavailable.
+    }
+    return /@import\b/i.test(style?.textContent || '');
+}
+
+function installIosSystemBarsWatchers() {
+    if (iosSystemBarsWatchersInstalled) {
+        return;
+    }
+    iosSystemBarsWatchersInstalled = true;
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        if (typeof colorSchemeQuery.addEventListener === 'function') {
+            colorSchemeQuery.addEventListener('change', () => {
+                syncIosSystemBarsColor();
+            });
+        }
+    }
+
+    if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+        const rootClassObserver = new MutationObserver(() => {
+            syncIosSystemBarsColor();
+        });
+        rootClassObserver.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ['class'],
+        });
+    }
+}
+
+function scheduleIosSystemBarsSyncAfterPendingStylesheets() {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    // WebKit defers active stylesheet recalculation while any <link rel="stylesheet">
+    // or <style> @import rule is still loading, causing getComputedStyle() after
+    // style mutations to read pre-update colors. Re-sync once in-flight stylesheets settle.
+    const links = document.querySelectorAll('link[rel~="stylesheet" i]');
+    for (const link of links) {
+        if (link.disabled || link.sheet || pendingIosBarSyncStyleLinks.has(link)) {
+            continue;
+        }
+        pendingIosBarSyncStyleLinks.add(link);
+        const onSettle = () => {
+            pendingIosBarSyncStyleLinks.delete(link);
+            link.removeEventListener('load', onSettle);
+            link.removeEventListener('error', onSettle);
+            syncIosSystemBarsColor();
+        };
+        link.addEventListener('load', onSettle);
+        link.addEventListener('error', onSettle);
+    }
+
+    // Keep persistent listeners on #custom-style and any @import-bearing <style>:
+    // when textContent is updated with @import rules, WebKit emits an initial pre-import
+    // load event before applying rules, followed by a post-settle load or error event.
+    const styles = document.querySelectorAll('style');
+    for (const style of styles) {
+        if (style.disabled || observedIosBarSyncStyles.has(style)) {
+            continue;
+        }
+        if (style.id !== CUSTOM_STYLE_ID && !styleElementHasImportRule(style)) {
+            continue;
+        }
+        observedIosBarSyncStyles.add(style);
+        const onStyleSettle = () => {
+            syncIosSystemBarsColor();
+        };
+        style.addEventListener('load', onStyleSettle);
+        style.addEventListener('error', onStyleSettle);
+    }
+}
+
+function syncIosSystemBarsColor() {
+    if (!canUseIosSystemBarsColorBridge()) {
+        return;
+    }
+    installIosSystemBarsWatchers();
+    scheduleIosSystemBarsSyncAfterPendingStylesheets();
+    const fallback = getEffectiveThemeColor();
+    const baseSelectors = [document.documentElement, document.body, '#bg1'];
+    const topVisible = ['#top-bar', '#top-settings-holder'].some((sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        return cs.display !== 'none' && cs.visibility !== 'hidden';
+    });
+    const topSelectors = topVisible
+        ? [...baseSelectors, '#top-bar', '#top-settings-holder']
+        : [...baseSelectors, '#sheld', '#chat'];
+    const bottomSelectors = [...baseSelectors, '#sheld', '#form_sheld', '#send_form'];
+    const topColor = sampleCompositeBarColor(topSelectors, fallback);
+    const bottomColor = sampleCompositeBarColor(bottomSelectors, topColor || fallback) || topColor;
+    if (!topColor) {
+        return;
+    }
+    try {
+        window.LukerIOS.setSystemBarsColor(topColor, bottomColor || topColor);
+    } catch (error) {
+        console.warn('Failed to sync iOS system bars color via bridge', error);
+    }
+}
+
+function syncThemeLuminance() {
+    if (typeof document === 'undefined' || !document.documentElement) {
+        return;
+    }
+    document.documentElement.dataset.themeLuminance = classifyThemeLuminance(getEffectiveThemeColor());
+}
+
+function syncThemeChromeColors() {
+    syncThemeLuminance();
+    syncMetaThemeColor();
+    syncAndroidSystemBarsColor();
+    syncIosSystemBarsColor();
 }
 
 function syncMobileKeepAliveCheckbox() {
@@ -555,96 +1351,43 @@ function syncMobileKeepAliveCheckbox() {
     $('#luker_mobile_keep_alive').prop('checked', checked);
 }
 
-// Web audio and HarmonyOS keep-alive are generation-scoped: while the setting
-// is enabled, a generation in flight enters the mode (web audio builds the
-// oscillator + <audio> + MediaSession; HarmonyOS marks the generation active so
-// the shell holds a continuous task once the app is in the background) and the
-// last one to finish schedules exiting it after a grace window. The grace
-// covers chained generations (orchestrator multi-node runs, agent tool loops)
-// so the mode doesn't tear down between one round and the next.
-//
-// "In flight" comes from the core's exact Generate() count (see
-// isGenerationInFlight) rather than the GENERATION_STARTED / GENERATION_ENDED
-// pair, because that pair is not balanced: recursive tool-call and
-// auto-continue-on-truncated rounds, early returns before the stop button is
-// shown, and a quiet generation overlapping a main one all leave STARTED
-// without a matching ENDED, which pinned the keep-alive on after the last
-// generation ended.
-const SCOPED_KEEP_ALIVE_DEACTIVATE_GRACE_MS = 10000;
-let scopedKeepAliveDeactivateTimer = null;
-// Image generations are not Generate() calls, so they are counted separately.
-let scopedKeepAliveImageGenerationCount = 0;
+const mobileKeepAliveController = createMobileKeepAliveController({
+    getPowerUser: () => power_user,
+    getCharacters: () => characters,
+    getChat: () => chat,
+    getThisChid: () => this_chid,
+    getName2: () => name2,
+    getThumbnailUrl: (...args) => getThumbnailUrl(...args),
+    eventSource: {
+        on: (...args) => eventSource.on(...args),
+    },
+    getEventTypes: () => event_types,
+    saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
+    isMobile: (...args) => isMobile(...args),
+    shouldSendOnEnter: (...args) => shouldSendOnEnter(...args),
+    getActiveKeepAliveMode: (...args) => getActiveKeepAliveMode(...args),
+    getKeepAlivePlatform: (...args) => getKeepAlivePlatform(...args),
+    hasNativeKeepAliveBridge: (...args) => hasNativeKeepAliveBridge(...args),
+    initKeepAlive: (...args) => initKeepAlive(...args),
+    isKeepAliveSupported: (...args) => isKeepAliveSupported(...args),
+    isPipWindowOpen: (...args) => isPipWindowOpen(...args),
+    onKeepAliveStateChanged: (...args) => onKeepAliveStateChanged(...args),
+    setKeepAliveMode: (...args) => setKeepAliveMode(...args),
+    setPipPrimingEnabled: (...args) => setPipPrimingEnabled(...args),
+    getPipViewStatus: (...args) => getPipViewStatus(...args),
+    updatePipView: (...args) => updatePipView(...args),
+    updateIOSGenerationStatus: (...args) => updateIOSGenerationStatus(...args),
+    hasActiveSource: (...args) => hasActiveSource(...args),
+    hasKeepAliveHold: (...args) => hasKeepAliveHold(...args),
+    subscribeActivityGuard: (...args) => subscribeActivityGuard(...args),
+    syncMobileKeepAliveCheckbox: (...args) => syncMobileKeepAliveCheckbox(...args),
+    t: (...args) => t(...args),
+});
 
-/**
- * @returns {'audio'|'harmony'|null} the generation-scoped mode enabled on this device
- */
-function getScopedKeepAliveMode() {
-    const platform = getKeepAlivePlatform();
-    if (platform === 'web' && power_user.luker_mobile_keep_alive_web_audio_enabled) return 'audio';
-    if (platform === 'harmony' && power_user.luker_mobile_keep_alive_harmony_enabled) return 'harmony';
-    if (platform === 'ios' && power_user.luker_mobile_keep_alive_ios_enabled) return 'ios';
-    return null;
-}
-
-function scopedKeepAliveShouldHold() {
-    return isGenerationInFlight() || scopedKeepAliveImageGenerationCount > 0;
-}
-
-function scopedKeepAliveActivationSync() {
-    const mode = getScopedKeepAliveMode();
-    if (!mode) return;
-    if (scopedKeepAliveShouldHold()) {
-        if (scopedKeepAliveDeactivateTimer) {
-            clearTimeout(scopedKeepAliveDeactivateTimer);
-            scopedKeepAliveDeactivateTimer = null;
-        }
-        if (getActiveKeepAliveMode() !== mode) {
-            setKeepAliveMode(mode).catch((error) => {
-                console.warn(`[Luker] Failed to enter ${mode} keep-alive`, error);
-            });
-        } else if (mode === 'harmony' || mode === 'ios') {
-            // Native leases can expire while a generation is still running.
-            // Re-arm on every in-flight transition so the next generation
-            // starts a fresh lease instead of trusting the stale active mode.
-            setKeepAliveMode(mode).catch((error) => {
-                console.warn(`[Luker] Failed to renew ${mode} keep-alive`, error);
-            });
-        }
-    } else if (!scopedKeepAliveDeactivateTimer) {
-        scopedKeepAliveDeactivateTimer = setTimeout(() => {
-            scopedKeepAliveDeactivateTimer = null;
-            if (scopedKeepAliveShouldHold()) return;
-            const active = getActiveKeepAliveMode();
-            if (active === 'audio' || active === 'harmony' || active === 'ios') {
-                setKeepAliveMode('off').catch((error) => {
-                    console.warn(`[Luker] Failed to exit ${active} keep-alive`, error);
-                });
-            }
-        }, SCOPED_KEEP_ALIVE_DEACTIVATE_GRACE_MS);
-    }
-}
-
-// Image generation is covered so keep-alive holds any image request in flight
-// even when no LLM generation is active (e.g. wand button image generation
-// while reading a long reply).
-function onScopedKeepAliveImageGenerationStarted() {
-    scopedKeepAliveImageGenerationCount += 1;
-    scopedKeepAliveActivationSync();
-    syncPipReopenBanner();
-}
-
-function onScopedKeepAliveImageGenerationEnded() {
-    scopedKeepAliveImageGenerationCount = Math.max(0, scopedKeepAliveImageGenerationCount - 1);
-    scopedKeepAliveActivationSync();
-    syncPipReopenBanner();
-}
-
-function cancelScopedKeepAliveDeactivateTimer() {
-    if (scopedKeepAliveDeactivateTimer) {
-        clearTimeout(scopedKeepAliveDeactivateTimer);
-        scopedKeepAliveDeactivateTimer = null;
-    }
-}
+export const scopedKeepAliveShouldHold = (...args) => mobileKeepAliveController.scopedKeepAliveShouldHold(...args);
+const cancelScopedKeepAliveDeactivateTimer = (...args) => mobileKeepAliveController.cancelScopedKeepAliveDeactivateTimer(...args);
+export const syncPipReopenBanner = (...args) => mobileKeepAliveController.syncPipReopenBanner(...args);
+export const syncMobileKeepAliveUi = (...args) => mobileKeepAliveController.syncMobileKeepAliveUi(...args);
 
 /**
  * The shell that accepts the external link policy, or null when the page runs
@@ -652,7 +1395,7 @@ function cancelScopedKeepAliveDeactivateTimer() {
  * @returns {object|null}
  */
 function externalLinkPolicyBridge() {
-    for (const bridge of [window.LukerDesktop, window.LukerAndroid, window.LukerHarmony]) {
+    for (const bridge of [window.LukerDesktop, window.LukerAndroid, window.LukerHarmony, window.LukerIOS]) {
         if (bridge && typeof bridge.setOpenExternalLinksInBrowser === 'function') {
             return bridge;
         }
@@ -684,221 +1427,6 @@ function syncExternalLinkPolicyUi() {
     $row.show();
     $('#luker_open_external_links_in_browser').prop('checked', !!power_user.luker_open_external_links_in_browser);
     pushExternalLinkPolicy(power_user.luker_open_external_links_in_browser);
-}
-
-// Closing the PiP window (including tapping it to return to the page) must not
-// switch keep-alive off: iOS closes it every time the user comes back. PiP can
-// only be reopened from a user tap, so the taps that start a generation reopen
-// it. This also restores PiP after a page reload.
-const PIP_REOPEN_SELECTOR = '#send_but, #mes_continue, #mes_impersonate, #option_regenerate, #option_continue, #option_impersonate, .swipe_right';
-
-function reopenPipFromGesture() {
-    if (getKeepAlivePlatform() !== 'web' || !power_user.luker_mobile_keep_alive_web_pip_enabled) return;
-    if (isPipWindowOpen()) return;
-    setKeepAliveMode('pip')
-        .then(() => {
-            syncMobileKeepAliveCheckbox();
-            syncPipReopenBanner();
-        })
-        .catch((error) => {
-            console.warn('[Luker] Failed to reopen PiP keep-alive', error);
-        });
-}
-
-function reopenPipOnGenerationTap(event) {
-    // Auto-continue and scripted triggers dispatch clicks without a user
-    // gesture; WebKit rejects the PiP request and the attempt is wasted.
-    if (event.isTrusted === false) return;
-    if (!(event.target instanceof Element) || !event.target.closest(PIP_REOPEN_SELECTOR)) return;
-    reopenPipFromGesture();
-}
-
-// Enter sends the message without a click, so the keydown itself is the
-// gesture that can reopen PiP.
-function reopenPipOnGenerationKey(event) {
-    if (event.isTrusted === false || event.isComposing || event.key !== 'Enter') return;
-    if (event.shiftKey || event.ctrlKey || event.altKey) return;
-    if (!(event.target instanceof Element) || !event.target.closest('#send_textarea')) return;
-    if (!shouldSendOnEnter()) return;
-    reopenPipFromGesture();
-}
-
-// Tapping the PiP window to return to the page closes it, and a generation that
-// is already running has no tap left to reopen it. This button is that tap.
-let pipReopenBanner = null;
-
-function ensurePipReopenBanner() {
-    if (pipReopenBanner) return pipReopenBanner;
-    pipReopenBanner = $('<button></button>')
-        .attr({ id: 'luker_pip_reopen', type: 'button' })
-        .addClass('menu_button')
-        .text(t`Restore Picture-in-Picture`)
-        .css({
-            position: 'fixed',
-            left: '50%',
-            // Clear the message input so the stop button stays reachable.
-            bottom: 'calc(88px + env(safe-area-inset-bottom, 0px))',
-            transform: 'translateX(-50%)',
-            zIndex: 40000,
-            display: 'none',
-        })
-        .on('click', () => {
-            setKeepAliveMode('pip')
-                .then(() => {
-                    syncMobileKeepAliveCheckbox();
-                    syncPipReopenBanner();
-                })
-                .catch((error) => {
-                    console.warn('[Luker] Failed to restore PiP keep-alive', error);
-                    toastr.warning(t`Picture-in-Picture could not be restored. Tap the page and try again.`);
-                });
-        });
-    $('body').append(pipReopenBanner);
-    return pipReopenBanner;
-}
-
-function syncPipReopenBanner() {
-    // Quiet generations run for internal requests and never surface in the
-    // PiP window, so they do not prompt the user to restore it.
-    const visibleGeneration = getPipViewStatus() === 'generating' || scopedKeepAliveImageGenerationCount > 0;
-    const shouldShow = getKeepAlivePlatform() === 'web'
-        && !!power_user.luker_mobile_keep_alive_web_pip_enabled
-        && visibleGeneration
-        && !isPipWindowOpen();
-    if (!shouldShow) {
-        pipReopenBanner?.hide();
-        return;
-    }
-    ensurePipReopenBanner().show();
-}
-
-// Feeds the PiP keep-alive window: who is replying, the status and the tail of
-// the reply. Updates are throttled inside the view, so per-token calls are fine.
-function syncPipViewCharacter() {
-    const character = this_chid !== undefined ? characters[this_chid] : null;
-    updatePipView({
-        name: character?.name || name2 || '',
-        avatarUrl: character?.avatar ? getThumbnailUrl('avatar', character.avatar) : '',
-    });
-}
-
-let pipGenerationStopped = false;
-
-// The single in-flight listener owned by keep-alive: the generation-scoped
-// modes follow the exact Generate() count, the PiP window closes out its last
-// status here, and the restore button follows both.
-function onGenerationInFlightChanged() {
-    scopedKeepAliveActivationSync();
-    if (!isGenerationInFlight() && !pipGenerationStopped && getPipViewStatus() === 'generating') {
-        updatePipView({ status: 'done' });
-    }
-    syncPipReopenBanner();
-}
-
-function initPipViewFeed() {
-    pipGenerationStopped = false;
-    syncPipViewCharacter();
-    eventSource.on(event_types.CHAT_CHANGED, () => {
-        pipGenerationStopped = false;
-        syncPipViewCharacter();
-        updatePipView({ status: 'idle', text: '' });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.GENERATION_STARTED, (type, _params, dryRun) => {
-        if (dryRun || type === 'quiet') return;
-        pipGenerationStopped = false;
-        syncPipViewCharacter();
-        updatePipView({ status: 'generating', text: '' });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.STREAM_TOKEN_RECEIVED, (text) => {
-        if (pipGenerationStopped) return;
-        updatePipView({ status: 'generating', text: String(text || '') });
-    });
-    eventSource.on(event_types.MESSAGE_RECEIVED, (messageId) => {
-        // A stopped generation still persists its partial reply; keep the
-        // "Stopped" status instead of reporting it as completed.
-        if (pipGenerationStopped) return;
-        const message = chat[messageId];
-        if (!message || message.is_user) return;
-        updatePipView({ name: message.name || name2 || '', status: 'done', text: String(message.mes || '') });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.IMPERSONATE_READY, (text) => {
-        pipGenerationStopped = false;
-        updatePipView({ status: 'done', text: String(text || '') });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.GENERATION_STOPPED, () => {
-        pipGenerationStopped = true;
-        updatePipView({ status: 'stopped' });
-        syncPipReopenBanner();
-    });
-}
-
-function syncMobileKeepAliveUi() {
-    // isMobile() gates the entire subsystem, not just UI visibility. The
-    // audio-mode setting persists in settings.json across devices; if a user
-    // enables it on their phone and then loads the same account on a desktop
-    // browser, initKeepAlive() would report platform === 'web' (AudioContext
-    // exists everywhere) and the in-flight listener would enter
-    // audio mode on every generation — pausing the user's Spotify/YouTube
-    // and showing a MediaSession card, with no UI to turn it off. Skip init
-    // entirely on non-mobile so the persisted flag is inert off-device. A
-    // native app shell bridge identifies the device regardless of the UA.
-    if (!isMobile() && !hasNativeKeepAliveBridge()) {
-        $('#luker_mobile_keep_alive').closest('label.checkbox_label').hide();
-        return;
-    }
-
-    if (!syncMobileKeepAliveUi._initialized) {
-        initKeepAlive();
-        setPipPrimingEnabled(!!power_user.luker_mobile_keep_alive_web_pip_enabled);
-        setGenerationInFlightListener(onGenerationInFlightChanged);
-        eventSource.on(event_types.IMAGE_GENERATION_STARTED, onScopedKeepAliveImageGenerationStarted);
-        eventSource.on(event_types.IMAGE_GENERATION_ENDED, onScopedKeepAliveImageGenerationEnded);
-        document.addEventListener('click', reopenPipOnGenerationTap, true);
-        document.addEventListener('keydown', reopenPipOnGenerationKey, true);
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') syncPipReopenBanner();
-        });
-        initPipViewFeed();
-        onKeepAliveStateChanged(() => {
-            // Reflect whatever the module says is currently in effect — the user closing the
-            // PiP window from the OS UI or autoplay being denied both land here.
-            const active = getActiveKeepAliveMode();
-            const platform = getKeepAlivePlatform();
-            if (platform === 'android') {
-                power_user.luker_mobile_keep_alive_android_enabled = active === 'android';
-                saveSettingsDebounced();
-            }
-            syncMobileKeepAliveCheckbox();
-            syncPipReopenBanner();
-        });
-        syncMobileKeepAliveUi._initialized = true;
-    }
-    const supported = isKeepAliveSupported();
-    const $row = $('#luker_mobile_keep_alive').closest('label.checkbox_label');
-    $row.toggle(supported);
-    syncMobileKeepAliveCheckbox();
-    syncPipReopenBanner();
-
-    if (!supported) return;
-
-    const platform = getKeepAlivePlatform();
-
-    // Android bridge accepts toggling without a user gesture: restore immediately.
-    if (
-        platform === 'android'
-        && power_user.luker_mobile_keep_alive_android_enabled
-        && getActiveKeepAliveMode() !== 'android'
-    ) {
-        setKeepAliveMode('android')
-            .then(syncMobileKeepAliveCheckbox)
-            .catch((error) => {
-                console.warn('[Luker] Failed to restore Android background keep-alive', error);
-            });
-    }
 }
 
 /**
@@ -940,74 +1468,85 @@ async function chooseWebKeepAliveMode(onPipChosen) {
     return null;
 }
 
-async function applyMobileKeepAliveFromUser(checked) {
-    if (!checked) {
-        // A generation-scoped mode may already be held for an in-flight
-        // generation; shut it down explicitly so a generation that ends with
-        // the setting off doesn't leave the mode active.
-        cancelScopedKeepAliveDeactivateTimer();
-        // Clear the saved choice before the mode teardown so the PiP leave
-        // event cannot briefly surface the restore button.
-        const platform = getKeepAlivePlatform();
-        if (platform === 'android') {
-            power_user.luker_mobile_keep_alive_android_enabled = false;
-            saveSettingsDebounced();
-        } else if (platform === 'harmony') {
-            power_user.luker_mobile_keep_alive_harmony_enabled = false;
-            saveSettingsDebounced();
-        } else if (platform === 'ios') {
-            power_user.luker_mobile_keep_alive_ios_enabled = false;
-            saveSettingsDebounced();
-        } else if (platform === 'web') {
-            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
-            power_user.luker_mobile_keep_alive_web_pip_enabled = false;
-            saveSettingsDebounced();
-        }
-        setPipPrimingEnabled(false);
-        try { await setKeepAliveMode('off'); } catch (_) { /* noop */ }
+export { getNotificationEnvironment, isOnboardingCompleted, markOnboardingCompleted };
+
+export function syncMessageNotificationUi() {
+    $('#message_complete_notification').prop('checked', !!power_user.message_complete_notification);
+    $('#message_complete_notification_detail_mode').val(power_user.message_complete_notification_detail_mode);
+    $('#message_complete_notification_detail_mode').prop('disabled', !power_user.message_complete_notification);
+}
+
+const settingsPreferenceAppliers = createSettingsPreferenceAppliers({
+    getPowerUser: () => power_user,
+    normalizeMessageNotificationDetailMode: (value) => normalizeMessageNotificationDetailMode(value),
+    syncMessageNotificationUi,
+    syncMobileKeepAliveUiControls: () => {
         syncMobileKeepAliveCheckbox();
         syncPipReopenBanner();
+    },
+    cancelScopedKeepAliveDeactivateTimer: () => cancelScopedKeepAliveDeactivateTimer(),
+    setKeepAliveMode: (...args) => setKeepAliveMode(...args),
+    setPipPrimingEnabled: (...args) => setPipPrimingEnabled(...args),
+    releasePipKeepAlive: (...args) => releasePipKeepAlive(...args),
+    saveSettings: (...args) => saveSettings(...args),
+    saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
+    notifyWarning: (message) => toastr.warning(message),
+    translate: (key) => translate(key),
+});
+
+export const applyMessageNotificationPreference = (options) =>
+    settingsPreferenceAppliers.applyMessageNotificationPreference(options);
+
+export const applyMobileKeepAliveChoice = (options) =>
+    settingsPreferenceAppliers.applyMobileKeepAliveChoice(options);
+
+async function applyMobileKeepAliveFromUser(checked) {
+    const platform = getKeepAlivePlatform();
+    if (!checked) {
+        await applyMobileKeepAliveChoice({
+            platform,
+            choice: 'off',
+            markCompleted: true,
+            persistMode: 'debounced',
+        });
         return;
     }
 
-    if (getKeepAlivePlatform() === 'android') {
+    if (platform === 'android') {
         try {
-            await setKeepAliveMode('android');
-            power_user.luker_mobile_keep_alive_android_enabled = true;
-            saveSettingsDebounced();
+            await applyMobileKeepAliveChoice({
+                platform: 'android',
+                choice: 'android',
+                markCompleted: true,
+                persistMode: 'debounced',
+            });
         } catch (error) {
             console.warn('[Luker] Failed to enable Android keep-alive', error);
             power_user.luker_mobile_keep_alive_android_enabled = false;
             saveSettingsDebounced();
+            syncMobileKeepAliveCheckbox();
         }
-        syncMobileKeepAliveCheckbox();
         return;
     }
 
-    if (getKeepAlivePlatform() === 'harmony') {
-        // Takes effect on the next GENERATION_STARTED, like web audio mode.
-        power_user.luker_mobile_keep_alive_harmony_enabled = true;
-        saveSettingsDebounced();
-        syncMobileKeepAliveCheckbox();
-        return;
-    }
-
-    if (getKeepAlivePlatform() === 'ios') {
-        // Takes effect on the next GENERATION_STARTED, like the HarmonyOS lease.
-        power_user.luker_mobile_keep_alive_ios_enabled = true;
-        saveSettingsDebounced();
-        syncMobileKeepAliveCheckbox();
+    if (platform === 'harmony' || platform === 'ios') {
+        await applyMobileKeepAliveChoice({
+            platform,
+            choice: platform,
+            markCompleted: true,
+            persistMode: 'debounced',
+        });
         return;
     }
 
     // Web platform: ask which mode. Audio only takes effect on the next
-    // GENERATION_STARTED — the toggle click itself is the user gesture that
+    // generation — the toggle click itself is the user gesture that
     // would be required, but we don't want to claim audio focus until there's
     // an actual generation to keep alive.
     let pipAttempt = null;
     const desired = await chooseWebKeepAliveMode(() => {
         pipAttempt = setKeepAliveMode('pip');
-        // Rejection is handled below once the popup has closed.
+        // Rejection is handled inside applyMobileKeepAliveChoice once the popup closes.
         pipAttempt.catch(() => { /* noop */ });
     });
     if (!desired) {
@@ -1015,32 +1554,13 @@ async function applyMobileKeepAliveFromUser(checked) {
         syncMobileKeepAliveCheckbox();
         return;
     }
-    if (desired === 'pip') {
-        try {
-            await (pipAttempt ?? setKeepAliveMode('pip'));
-            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
-            power_user.luker_mobile_keep_alive_web_pip_enabled = true;
-            saveSettingsDebounced();
-        } catch (_error) {
-            // Keep the choice: the next trusted tap on a generation button
-            // retries, and the session now falls back to the silent video.
-            power_user.luker_mobile_keep_alive_web_audio_enabled = false;
-            power_user.luker_mobile_keep_alive_web_pip_enabled = true;
-            saveSettingsDebounced();
-            toastr.warning(t`Picture-in-Picture did not open. Send a message or tap the restore button to try again.`);
-        }
-        setPipPrimingEnabled(true);
-    } else {
-        // audio: just flag the setting on. The next GENERATION_STARTED enters
-        // audio mode automatically; nothing should happen right now.
-        power_user.luker_mobile_keep_alive_web_audio_enabled = true;
-        power_user.luker_mobile_keep_alive_web_pip_enabled = false;
-        setPipPrimingEnabled(false);
-        releasePipKeepAlive();
-        saveSettingsDebounced();
-    }
-    syncMobileKeepAliveCheckbox();
-    syncPipReopenBanner();
+    await applyMobileKeepAliveChoice({
+        platform: 'web',
+        choice: desired,
+        pipAttempt,
+        markCompleted: true,
+        persistMode: 'debounced',
+    });
 }
 
 function shouldSuppressBackgroundNotification() {
@@ -1105,7 +1625,7 @@ function resolveNotificationSpeakerName(explicitName = '') {
     return '';
 }
 
-async function ensureMessageNotificationPermission() {
+export async function ensureMessageNotificationPermission() {
     if (canUseIOSBridgeNotifications()) {
         try {
             return await window.LukerIOS.requestNotificationPermission() === true;
@@ -1184,6 +1704,8 @@ function maybeShowMessageProgressNotification() {
                 body: bodyWithSpeaker,
                 tag: 'luker-generation-progress',
                 renotify: false,
+                // Status-only: the completion and failure notifications carry the alert.
+                silent: true,
             });
             notification.onclick = () => window.focus();
             activeMessageProgressNotification = notification;
@@ -1434,6 +1956,19 @@ function switchReducedMotion() {
 function switchCompactInputArea() {
     $('#send_form').toggleClass('compact', power_user.compact_input_area);
     $('#compact_input_area').prop('checked', power_user.compact_input_area);
+    refreshComposerDraftLayout();
+}
+
+function syncSendTextareaHeightAfterWrap() {
+    if (!CSS.supports('field-sizing', 'content')) {
+        autoFitSendTextAreaDebounced();
+    }
+}
+
+function switchExpandComposerOnLongDraft() {
+    const enabled = Boolean(power_user.expand_composer_on_long_draft);
+    $('#expand_composer_on_long_draft').prop('checked', enabled);
+    applyComposerDraftLayout(enabled, { onWrapChange: syncSendTextareaHeightAfterWrap });
 }
 
 function switchSwipeNumAllMessages() {
@@ -2041,10 +2576,8 @@ function applyThemeColor(type) {
             document.documentElement.style.setProperty('--SmartThemeFastUIBGColor', power_user.fastui_bg_color);
         } */
     if (type === 'blurTint') {
-        let metaThemeColor = document.querySelector('meta[name=theme-color]');
         document.documentElement.style.setProperty('--SmartThemeBlurTintColor', power_user.blur_tint_color);
-        metaThemeColor.setAttribute('content', power_user.blur_tint_color);
-        syncAndroidSystemBarsColor();
+        syncThemeChromeColors();
     }
     if (type === 'chatTint') {
         document.documentElement.style.setProperty('--SmartThemeChatTintColor', power_user.chat_tint_color);
@@ -2063,21 +2596,40 @@ function applyThemeColor(type) {
     }
 }
 
+function syncThemeActionControls() {
+    const activeTheme = themeManager.getActiveTheme();
+    const builtin = themeManager.isActiveThemeBuiltin();
+    const editable = Boolean(activeTheme) && !builtin;
+    $('#ui-preset-update-button')
+        .toggleClass('disabled', !editable)
+        .attr('aria-disabled', String(!editable));
+    $('#ui-preset-delete-button')
+        .toggleClass('disabled', !editable)
+        .attr('aria-disabled', String(!editable));
+    $('#customCSS_builtin_notice').toggleClass('displayNone', !builtin);
+    customCssEditorController.setReadOnly(!editable);
+    $('#customCSS_maximize').toggleClass('displayNone', !editable);
+    renderCustomCssDraftNotice();
+}
+
 function applyCustomCSS() {
-    $('#customCSS').val(power_user.custom_css);
-    var styleId = 'custom-style';
-    var style = document.getElementById(styleId);
-    if (!style) {
-        style = document.createElement('style');
-        style.setAttribute('type', 'text/css');
-        style.setAttribute('id', styleId);
-        document.head.appendChild(style);
-    }
-    style.innerHTML = power_user.custom_css;
+    const cssText = power_user.custom_css;
+    const editorCss = themeManager.isActiveThemeBuiltin()
+        ? themeManager.getActiveThemeBaseCss()
+        : cssText;
+    customCssEditorController.setValue(editorCss, { resetHistory: true });
+    themeManager.applyCustomStyleTag(cssText);
+    refreshComposerDraftLayout();
+    syncThemeActionControls();
+    syncIosSystemBarsColor();
 }
 
 function applyBlurStrength() {
+    const blurStrength = Number(power_user.blur_strength);
+    const hasBlur = Number.isFinite(blurStrength) && blurStrength > 0;
     document.documentElement.style.setProperty('--blurStrength', String(power_user.blur_strength));
+    document.documentElement.style.setProperty('--SmartThemeBackdropFilter', hasBlur ? 'blur(var(--SmartThemeBlurStrength))' : 'none');
+    document.documentElement.style.setProperty('--SmartThemeBackdropFilter2x', hasBlur ? 'blur(calc(var(--SmartThemeBlurStrength) * 2))' : 'none');
     $('#blur_strength_counter').val(power_user.blur_strength);
     $('#blur_strength').val(power_user.blur_strength);
 }
@@ -2092,10 +2644,14 @@ function applyFontScale(type) {
     //this is to allow forced setting on page load, theme swap, etc
     if (type === 'forced') {
         document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
+        refreshComposerDraftLayout();
+        refreshTypographySizeReadout();
     } else {
         //this is to prevent the slider from updating page in real time
         $('#font_scale').off('mouseup touchend').on('mouseup touchend', () => {
             document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
+            refreshComposerDraftLayout();
+            refreshTypographySizeReadout();
         });
     }
 
@@ -2143,12 +2699,50 @@ function showMediaDisplayReloadPrompt() {
     );
 }
 
-function applyTheme(name) {
-    const theme = themes.find(x => x.name == name);
+let applyThemeSeq = 0;
+
+async function applyTheme(name, { source = undefined } = {}) {
+    const seq = ++applyThemeSeq;
+    const restoreActiveBuiltinStylesheet = async () => {
+        if (seq !== applyThemeSeq) return;
+        const activeTheme = themeManager.getActiveTheme();
+        try {
+            await themeManager.mountBuiltinStylesheet(activeTheme?.builtin ? activeTheme.builtin_stylesheet : '');
+        } catch (restoreErr) {
+            console.error('Failed to restore active built-in theme stylesheet:', restoreErr);
+        }
+    };
+    let theme;
+    try {
+        if (seq !== applyThemeSeq) {
+            return false;
+        }
+        theme = await themeManager.ensureThemeLoaded(name, { source });
+    } catch (error) {
+        await restoreActiveBuiltinStylesheet();
+        throw error;
+    }
+    if (seq !== applyThemeSeq) {
+        return false;
+    }
 
     if (!theme) {
-        return;
+        await restoreActiveBuiltinStylesheet();
+        return false;
     }
+
+    try {
+        await themeManager.mountBuiltinStylesheet(theme.builtin ? theme.builtin_stylesheet : '');
+    } catch (error) {
+        await restoreActiveBuiltinStylesheet();
+        throw error;
+    }
+    if (seq !== applyThemeSeq) {
+        return false;
+    }
+
+    themeManager.setActiveTheme(theme);
+    syncThemeSourceSetting(theme.name, theme.source);
 
     const themeProperties = [
         { key: 'main_text_color', selector: '#main-text-color-picker', type: 'main' },
@@ -2165,12 +2759,6 @@ function applyTheme(name) {
             key: 'blur_strength',
             action: () => {
                 applyBlurStrength();
-            },
-        },
-        {
-            key: 'custom_css',
-            action: () => {
-                applyCustomCSS();
             },
         },
         {
@@ -2344,9 +2932,12 @@ function applyTheme(name) {
     ];
 
     for (const { key, selector, type, action } of themeProperties) {
-        if (theme[key] !== undefined) {
+        const hasDeclaredValue = theme[key] !== undefined;
+        const newValue = hasDeclaredValue
+            ? theme[key]
+            : (Object.hasOwn(NEUTRAL_THEME_DEFAULTS, key) ? NEUTRAL_THEME_DEFAULTS[key] : undefined);
+        if (newValue !== undefined) {
             const oldValue = power_user[key];
-            const newValue = theme[key];
             power_user[key] = newValue;
             if (selector) $(selector).attr('color', newValue);
             if (type) applyThemeColor(type);
@@ -2356,14 +2947,68 @@ function applyTheme(name) {
         }
     }
 
+    reconcileActiveThemeCssDraft();
+    applyCustomCSS();
+    const themeKey = themeManager.getThemeKey(theme.name, theme.source);
+    syncThemePalettes(themeKey, normalizeThemePalettes(theme.palettes), { legacyThemeName: theme.name, notify: false });
+    syncThemeAppearance(themeKey);
+    syncThemeChromeColors();
+
     console.log('theme applied: ' + name);
+    return true;
+}
+
+let movingUIPresetSelectionToken = 0;
+let contextPresetSelectionToken = 0;
+let allContextPresetsHydratePromise = null;
+
+export async function ensureAllContextPresetsHydrated({ concurrency } = {}) {
+    if (!context_presets.some(isSummaryResourceEntry)) {
+        return;
+    }
+    if (!allContextPresetsHydratePromise) {
+        allContextPresetsHydratePromise = hydrateSummaryTemplateList(context_presets, {
+            readDocument: (name, opts) => readPresetDocument('context', name, opts),
+            concurrency,
+        }).finally(() => {
+            allContextPresetsHydratePromise = null;
+        });
+    }
+    await allContextPresetsHydratePromise;
 }
 
 async function applyMovingUIPreset(name) {
-    await resetMovablePanels('quiet');
-    const movingUIPreset = movingUIPresets.find(x => x.name == name);
+    const selectionToken = ++movingUIPresetSelectionToken;
+    let movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == name);
+    let movingUIPreset = movingUIPresetIndex !== -1 ? movingUIPresets[movingUIPresetIndex] : null;
 
     if (!movingUIPreset) {
+        return;
+    }
+
+    if (isSummaryResourceEntry(movingUIPreset)) {
+        try {
+            const hydrated = await readNamedDocument('movingUI', movingUIPreset.name);
+            if (selectionToken !== movingUIPresetSelectionToken) {
+                return;
+            }
+            if (!hydrated) {
+                return;
+            }
+            movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == movingUIPreset.name);
+            if (movingUIPresetIndex !== -1) {
+                movingUIPresets[movingUIPresetIndex] = hydrated;
+            }
+            movingUIPreset = hydrated;
+        } catch (error) {
+            console.error(`Failed to load MovingUI preset "${name}"`, error);
+            toastr.error(t`Failed to load preset.`);
+            return;
+        }
+    }
+
+    await resetMovablePanels('quiet');
+    if (selectionToken !== movingUIPresetSelectionToken) {
         return;
     }
 
@@ -2411,13 +3056,20 @@ export function applyPowerUserSettings() {
     switchUiMode();
     applyFontScale('forced');
     applyThemeColor();
-    syncAndroidSystemBarsColor();
     syncExternalLinkPolicyUi();
     applyChatWidth('forced');
     applyAvatarStyle();
     applyBlurStrength();
     applyShadowWidth();
+    const activeTheme = themeManager.getActiveTheme();
+    const activeThemeName = activeTheme?.name || power_user.theme || '';
+    const activeThemeKey = getActiveThemeKey();
+    void themeManager.mountBuiltinStylesheet(activeTheme?.builtin ? activeTheme.builtin_stylesheet : '');
+    reconcileActiveThemeCssDraft();
     applyCustomCSS();
+    syncThemePalettes(activeThemeKey, power_user.palettes, { legacyThemeName: activeThemeName, notify: false });
+    syncThemeAppearance(activeThemeKey);
+    syncThemeChromeColors();
     switchMovingUI();
     applyNoShadows();
     switchHotswap();
@@ -2429,6 +3081,7 @@ export function applyPowerUserSettings() {
     switchTokenCount();
     switchMessageActions();
     switchSwipeNumAllMessages();
+    switchExpandComposerOnLongDraft();
 }
 
 export function applyStylePins() {
@@ -2506,6 +3159,7 @@ function normalizePowerUserTokenizer(tokenizer) {
 }
 
 export async function loadPowerUserSettings(settings, data) {
+    accountsEnabledHint = Boolean(data?.enable_accounts);
     const defaultStscript = JSON.parse(JSON.stringify(power_user.stscript));
     initTokenizerSelects();
     // Load from settings.json
@@ -2528,10 +3182,15 @@ export async function loadPowerUserSettings(settings, data) {
             }
             delete settings.power_user.tokenizer;
         }
-        Object.assign(power_user, settings.power_user);
+        const powerUserSnapshot = { ...settings.power_user };
+        delete powerUserSnapshot.custom_css;
+        delete powerUserSnapshot.palettes;
+        Object.assign(power_user, powerUserSnapshot);
     }
+    power_user.theme_overrides = normalizeThemeOverridesMap(power_user.theme_overrides);
     power_user.message_complete_notification_detail_mode = normalizeMessageNotificationDetailMode(power_user.message_complete_notification_detail_mode);
-    power_user.before_unload_guard_mode = normalizeBeforeUnloadGuardMode(power_user.before_unload_guard_mode);
+    power_user.luker_onboarding_completed = normalizeOnboardingCompleted(power_user.luker_onboarding_completed);
+    power_user.impersonate = normalizeImpersonateSettings(power_user.impersonate);
 
     if (power_user.stscript === undefined) {
         power_user.stscript = defaultStscript;
@@ -2568,8 +3227,43 @@ export async function loadPowerUserSettings(settings, data) {
         delete power_user.stscript.autocomplete_style;
     }
 
-    if (data.themes !== undefined) {
-        themes = data.themes;
+    if (power_user.theme_source !== 'builtin' && power_user.theme_source !== 'user') {
+        delete power_user.theme_source;
+    }
+
+    themeManager.hydrateFromSettingsData(data);
+    let activeTheme = null;
+    if (power_user.theme) {
+        const requestedSource = power_user.theme_source;
+        activeTheme = await themeManager.ensureThemeLoaded(power_user.theme, { source: requestedSource });
+        if (!activeTheme && requestedSource && !themeManager.hasTheme(power_user.theme, requestedSource)) {
+            const fallbackSource = requestedSource === 'user' ? 'builtin' : 'user';
+            if (themeManager.hasTheme(power_user.theme, fallbackSource)) {
+                activeTheme = await themeManager.ensureThemeLoaded(power_user.theme, { source: fallbackSource });
+            }
+        }
+    }
+    themeManager.setActiveTheme(activeTheme);
+    if (activeTheme) {
+        const prevThemeSource = power_user.theme_source;
+        syncThemeSourceSetting(activeTheme.name, activeTheme.source);
+        if (power_user.theme_source !== prevThemeSource) {
+            saveSettingsDebounced();
+        }
+        if (activeTheme.builtin && activeTheme.builtin_stylesheet) {
+            await themeManager.mountBuiltinStylesheet(activeTheme.builtin_stylesheet);
+        }
+    } else if (power_user.theme) {
+        const hadThemeSource = Object.hasOwn(power_user, 'theme_source');
+        delete power_user.theme_source;
+        if (hadThemeSource) {
+            saveSettingsDebounced();
+        }
+        toastr.warning(
+            t`Theme "${power_user.theme}" was not found. If you use cross-device sync, check that the "Themes" category is enabled.`,
+            t`Theme not found`,
+            { preventDuplicates: true },
+        );
     }
 
     if (data.movingUIPresets !== undefined) {
@@ -2618,9 +3312,13 @@ export async function loadPowerUserSettings(settings, data) {
     $('#trim_spaces').prop('checked', power_user.trim_spaces);
     $('#continue_on_send').prop('checked', power_user.continue_on_send);
     $('#quick_continue').prop('checked', power_user.quick_continue);
-    $('#quick_impersonate').prop('checked', power_user.quick_continue);
+    $('#quick_impersonate').prop('checked', power_user.quick_impersonate);
     $('#mes_continue').css('display', power_user.quick_continue ? '' : 'none');
     $('#mes_impersonate').css('display', power_user.quick_impersonate ? '' : 'none');
+    syncImpersonateSettingsUi({
+        context: globalThis.Luker?.getContext?.() ?? null,
+        powerUser: power_user,
+    });
     $('#gestures-checkbox').prop('checked', power_user.gestures);
     $('#gestures-checkbox').closest('label.checkbox_label').toggle(isMobile());
     $('#arrow-key-swipes').prop('checked', power_user.arrow_key_swipes);
@@ -2660,7 +3358,6 @@ export async function loadPowerUserSettings(settings, data) {
     $(`#encoding_tokenizer option[value="${power_user.encoding_tokenizer}"]`).prop('selected', true);
     $(`#send_on_enter option[value=${power_user.send_on_enter}]`).prop('selected', true);
     $('#confirm_message_delete').prop('checked', power_user.confirm_message_delete !== undefined ? !!power_user.confirm_message_delete : true);
-    $('#before_unload_guard_mode').val(power_user.before_unload_guard_mode);
     $('#spoiler_free_mode').prop('checked', power_user.spoiler_free_mode);
     $('#collapse-newlines-checkbox').prop('checked', power_user.collapse_newlines);
     $('#always-force-name2-checkbox').prop('checked', power_user.always_force_name2);
@@ -2678,9 +3375,7 @@ export async function loadPowerUserSettings(settings, data) {
     $('#auto_continue_target_length').val(power_user.auto_continue.target_length);
     $('#play_message_sound').prop('checked', power_user.play_message_sound);
     $('#play_sound_unfocused').prop('checked', power_user.play_sound_unfocused);
-    $('#message_complete_notification').prop('checked', power_user.message_complete_notification);
-    $('#message_complete_notification_detail_mode').val(power_user.message_complete_notification_detail_mode);
-    $('#message_complete_notification_detail_mode').prop('disabled', !power_user.message_complete_notification);
+    syncMessageNotificationUi();
     $('#never_resize_avatars').prop('checked', power_user.never_resize_avatars);
     $('#fast_token_preview').prop('checked', power_user.fast_token_preview);
     $('#show_card_avatar_urls').prop('checked', power_user.show_card_avatar_urls);
@@ -2691,7 +3386,6 @@ export async function loadPowerUserSettings(settings, data) {
     $('#hotswapEnabled').prop('checked', power_user.hotswap_enabled);
     $('#immersiveKeepTopBar').prop('checked', power_user.immersive_mode_keep_top_bar);
     syncMobileKeepAliveUi();
-    $('#luker_check_beta_updates').prop('checked', power_user.luker_check_beta_updates !== false);
     $('#messageTimerEnabled').prop('checked', power_user.timer_enabled);
     $('#messageTimestampsEnabled').prop('checked', power_user.timestamps_enabled);
     $('#messageModelIconEnabled').prop('checked', power_user.timestamp_model_icon);
@@ -2771,13 +3465,7 @@ export async function loadPowerUserSettings(settings, data) {
     $('#media_display').val(power_user.media_display);
     $('#image_overswipe').val(power_user.image_overswipe);
 
-    for (const theme of themes) {
-        const option = document.createElement('option');
-        option.value = theme.name;
-        option.innerText = theme.name;
-        option.selected = theme.name == power_user.theme;
-        $('#themes').append(option);
-    }
+    renderThemeSelectOptions(power_user.theme, activeTheme?.source ?? power_user.theme_source);
 
     for (const movingUIPreset of movingUIPresets) {
         const option = document.createElement('option');
@@ -2791,6 +3479,7 @@ export async function loadPowerUserSettings(settings, data) {
     $(`#character_sort_order option[data-order="${power_user.sort_order}"][data-field="${power_user.sort_field}"]`).prop('selected', true);
     switchReducedMotion();
     switchCompactInputArea();
+    switchExpandComposerOnLongDraft();
     reloadMarkdownProcessor();
     await loadInstructMode(data);
     await loadContextSettings();
@@ -3029,55 +3718,82 @@ async function loadContextSettings() {
     });
 
     $('#context_presets').on('change', function () {
+        const selectionToken = ++contextPresetSelectionToken;
         const name = String($(this).find(':selected').text());
-        const preset = context_presets.find(x => x.name === name);
+        return trackPresetApplication('context', (async () => {
+            let preset = context_presets.find(x => x.name === name);
 
-        if (!preset) {
-            return;
-        }
+            if (!preset) {
+                return;
+            }
 
-        // Migrate story string to add missing fields
-        autoFixStoryString(preset);
-
-        power_user.context.preset = name;
-
-        contextControls.forEach(control => {
-            const presetValue = preset[control.property] ?? control.defaultValue;
-
-            if (presetValue !== undefined) {
-                if (control.isGlobalSetting) {
-                    power_user[control.property] = presetValue;
-                } else {
-                    power_user.context[control.property] = presetValue;
-                }
-
-                const $element = $(`#${control.id}`);
-
-                if (control.isCheckbox) {
-                    $element
-                        .prop('checked', control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property])
-                        .trigger('input');
-                } else {
-                    $element.val(control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property]);
-                    $element.trigger('input');
+            if (isSummaryResourceEntry(preset)) {
+                try {
+                    const fetched = await readPresetDocument('context', name);
+                    if (selectionToken !== contextPresetSelectionToken) {
+                        return;
+                    }
+                    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+                        throw new Error(`Context template "${name}" payload is not a JSON object`);
+                    }
+                    const stamped = typeof fetched.name === 'string' && fetched.name
+                        ? fetched
+                        : { ...fetched, name };
+                    const idx = context_presets.findIndex(x => x.name === name);
+                    if (idx !== -1) {
+                        context_presets[idx] = stamped;
+                    }
+                    preset = stamped;
+                } catch (error) {
+                    console.error(`Failed to load context template "${name}"`, error);
+                    toastr.error(t`Failed to load template.`);
+                    return;
                 }
             }
-        });
 
-        if (power_user.instruct.bind_to_context) {
-            // Select matching instruct preset
-            for (const instruct_preset of instruct_presets) {
-                // If instruct preset matches the context template
-                if (instruct_preset.name === name) {
-                    selectInstructPreset(instruct_preset.name, { isAuto: true });
-                    break;
+            // Migrate story string to add missing fields
+            autoFixStoryString(preset);
+
+            power_user.context.preset = name;
+
+            contextControls.forEach(control => {
+                const presetValue = preset[control.property] ?? control.defaultValue;
+
+                if (presetValue !== undefined) {
+                    if (control.isGlobalSetting) {
+                        power_user[control.property] = presetValue;
+                    } else {
+                        power_user.context[control.property] = presetValue;
+                    }
+
+                    const $element = $(`#${control.id}`);
+
+                    if (control.isCheckbox) {
+                        $element
+                            .prop('checked', control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property])
+                            .trigger('input');
+                    } else {
+                        $element.val(control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property]);
+                        $element.trigger('input');
+                    }
+                }
+            });
+
+            if (power_user.instruct.bind_to_context) {
+                // Select matching instruct preset
+                for (const instruct_preset of instruct_presets) {
+                    // If instruct preset matches the context template
+                    if (instruct_preset.name === name) {
+                        selectInstructPreset(instruct_preset.name, { isAuto: true });
+                        break;
+                    }
                 }
             }
-        }
 
-        updateBindModelTemplatesState();
+            updateBindModelTemplatesState();
 
-        saveSettingsDebounced();
+            saveSettingsDebounced();
+        })());
     });
 }
 
@@ -3372,59 +4088,347 @@ export function sortEntitiesList(entities, forceSearch, filterHelper = null) {
     });
 }
 
+function renderThemeSelectOptions(
+    selectedName = power_user.theme,
+    selectedSource = themeManager.getActiveTheme()?.source ?? power_user.theme_source,
+) {
+    const $select = $('#themes');
+    if (!$select.length) {
+        return;
+    }
+    $select.empty();
+    const selectedValue = selectedName ? themeManager.getThemeKey(selectedName, selectedSource) : '';
+    for (const theme of themeManager.listThemeEntries()) {
+        const option = document.createElement('option');
+        const colliding = themeManager.hasNameCollision(theme.name);
+        const optionValue = themeManager.getThemeKey(theme.name, theme.source);
+        option.value = optionValue;
+        option.dataset.themeName = theme.name;
+        option.dataset.themeSource = theme.source;
+        option.textContent = colliding
+            ? `${theme.name} (${theme.source === 'builtin' ? t`Built-in` : t`User`})`
+            : theme.name;
+        option.selected = optionValue === selectedValue;
+        $select.append(option);
+    }
+    if (selectedValue) {
+        $select.val(selectedValue);
+    } else {
+        $select.val('');
+    }
+    if ($select.data('select2')) {
+        const isOpen = $select.next('.select2-container').hasClass('select2-container--open');
+        if (isOpen) {
+            refreshOpenDropdown($select.get(0));
+        } else {
+            $select.trigger('change.select2');
+        }
+    }
+    syncThemeActionControls();
+}
+
+async function persistThemeDocToServer(name, theme) {
+    const cleanTheme = stripInternalThemeFieldsClient(theme);
+    cleanTheme.name = name;
+    const response = await fetch('/api/themes/save', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(cleanTheme),
+    });
+
+    if (!response.ok) {
+        if (response.status === 403) {
+            toastr.warning(t`Built-in themes are read-only. Create an editable copy to save changes.`);
+            throw new Error('Built-in themes are read-only.');
+        }
+        toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Theme could not be saved`);
+        console.error('Theme could not be saved', response);
+        throw new Error('Theme could not be saved');
+    }
+
+    return themeManager.registerSavedTheme(cleanTheme) ?? cleanTheme;
+}
+
 /**
  * Updates the current UI theme file.
  */
 async function updateTheme() {
-    await saveTheme(power_user.theme);
-    toastr.success('Theme saved.');
+    if (themeManager.isActiveThemeBuiltin()) {
+        toastr.info(t`Built-in themes are read-only. Create an editable copy to save changes.`);
+        return;
+    }
+    const activeName = themeManager.getActiveTheme()?.name;
+    if (!activeName) {
+        toastr.info(t`No theme selected.`);
+        return;
+    }
+    const saved = await saveTheme(activeName, undefined, { source: 'user' });
+    if (saved) {
+        toastr.success(t`Theme saved.`);
+    }
 }
 
-async function deleteTheme() {
-    const themeName = power_user.theme;
-
-    if (!themeName) {
-        toastr.info('No theme selected.');
-        return;
+async function deleteThemeInteractive(targetName = undefined) {
+    let themeName;
+    if (typeof targetName === 'string' && targetName) {
+        if (!themeManager.hasUserTheme(targetName)) {
+            if (themeManager.hasBuiltinTheme(targetName)) {
+                toastr.info(t`Built-in themes cannot be deleted.`);
+            }
+            return false;
+        }
+        themeName = targetName;
+    } else {
+        if (themeManager.isActiveThemeBuiltin()) {
+            toastr.info(t`Built-in themes cannot be deleted.`);
+            return false;
+        }
+        themeName = themeManager.getActiveTheme()?.name;
+        if (!themeName) {
+            toastr.info(t`No theme selected.`);
+            return false;
+        }
     }
 
     const template = $(await renderTemplateAsync('themeDelete', { themeName }));
     const confirm = await callGenericPopup(template, POPUP_TYPE.CONFIRM);
 
     if (!confirm) {
-        return;
+        return false;
     }
 
-    const response = await fetch('/api/themes/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: themeName }),
-    });
-
-    if (!response.ok) {
-        toastr.error('Failed to delete theme. Check the console for more information.');
-        return;
+    const snapshot = await themeLifecycle.captureUserThemeSnapshot(themeName);
+    let result;
+    try {
+        result = await themeLifecycle.deleteUserTheme(themeName);
+    } catch (error) {
+        console.error('Failed to delete theme:', error);
+        toastr.error(t`Failed to delete theme. Check the console for more information.`);
+        return false;
     }
 
-    const themeIndex = themes.findIndex(x => x.name == themeName);
+    if (result.fallbackError) {
+        toastr.error(String(result.fallbackError?.message || result.fallbackError), t`Failed to apply theme.`);
+    }
 
-    if (themeIndex !== -1) {
-        themes.splice(themeIndex, 1);
-        $(`#themes option[value="${themeName}"]`).remove();
-        power_user.theme = themes[0]?.name;
-        saveSettingsDebounced();
-        if (power_user.theme) {
-            applyTheme(power_user.theme);
+    if (snapshot.doc) {
+        showUndoToast({
+            message: t`Theme deleted.`,
+            onUndo: async () => {
+                try {
+                    await themeLifecycle.restoreDeletedThemeSnapshots([snapshot]);
+                } catch (error) {
+                    console.error('Failed to restore deleted theme:', error);
+                    toastr.error(t`Failed to restore theme.`);
+                }
+            },
+        });
+    } else if (!result.fallbackError) {
+        toastr.success(t`Theme deleted.`);
+    }
+
+    return true;
+}
+
+async function deleteThemesInteractive(names) {
+    const resolvedNames = Array.from(new Set(
+        (Array.isArray(names) ? names : [])
+            .filter((name) => typeof name === 'string' && themeManager.hasUserTheme(name)),
+    ));
+    if (!resolvedNames.length) {
+        return false;
+    }
+
+    const confirmed = await Popup.show.confirm(
+        t`Delete the selected themes?`,
+        `${buildBulkDeleteConfirmBody(resolvedNames)}<br><br>${t`This action is irreversible!`}`,
+    );
+    if (!confirmed) {
+        return false;
+    }
+
+    const batch = await themeLifecycle.deleteUserThemes(resolvedNames);
+
+    if (batch.failed.length) {
+        toastr.warning(batch.failed.map((item) => item.name).join(', '), t`Some themes could not be deleted`);
+    }
+
+    if (batch.fallbackError) {
+        toastr.error(String(batch.fallbackError?.message || batch.fallbackError), t`Failed to apply theme.`);
+    }
+
+    if (!batch.removed.length) {
+        if (!batch.failed.length) {
+            toastr.error(t`Failed to delete theme. Check the console for more information.`);
         }
-        toastr.success('Theme deleted.');
+        return false;
     }
+
+    const restorable = batch.removed.filter((snapshot) => Boolean(snapshot.doc));
+    const successMessage = batch.removed.length === 1 ? t`Theme deleted.` : t`Themes deleted`;
+    if (restorable.length) {
+        showUndoToast({
+            message: successMessage,
+            onUndo: async () => {
+                try {
+                    await themeLifecycle.restoreDeletedThemeSnapshots(restorable);
+                } catch (error) {
+                    console.error('Failed to restore deleted themes:', error);
+                    toastr.error(t`Failed to restore theme.`);
+                }
+            },
+        });
+    } else if (!batch.fallbackError) {
+        toastr.success(successMessage);
+    }
+
+    return true;
+}
+
+async function exportUserThemesAsZip(names) {
+    const resolvedNames = Array.from(new Set(
+        (Array.isArray(names) ? names : [])
+            .filter((name) => typeof name === 'string' && themeManager.hasUserTheme(name)),
+    ));
+    if (!resolvedNames.length) {
+        return;
+    }
+
+    const activeTheme = themeManager.getActiveTheme();
+    const files = [];
+    const missing = [];
+
+    for (const name of resolvedNames) {
+        const sourceTheme = await themeManager.ensureThemeLoaded(name, { source: 'user' });
+        if (!sourceTheme) {
+            missing.push(name);
+            continue;
+        }
+        const isActiveUser = Boolean(activeTheme && activeTheme.source === 'user' && activeTheme.name === name);
+        const exportedDoc = isActiveUser
+            ? await themeManager.buildIndependentThemeSnapshot({
+                name,
+                baseFields: getThemeObject(name),
+                sourceTheme,
+            })
+            : stripInternalThemeFieldsClient(sourceTheme);
+        exportedDoc.name = name;
+        files.push({
+            name: `${name}.json`,
+            content: JSON.stringify(exportedDoc, null, 4),
+        });
+    }
+
+    if (missing.length) {
+        throw new Error(`Theme data not found: ${missing.join(', ')}`);
+    }
+
+    await downloadTextFilesAsZip(files, 'themes.zip');
+}
+
+async function deleteTheme() {
+    return await deleteThemeInteractive();
 }
 
 /**
- * Exports the current theme to a file.
+ * Derives a completely independent, self-contained copy of a theme (works for
+ * both built-in and external/user themes) and switches to the derived theme.
+ */
+async function deriveTheme({
+    sourceName = power_user.theme,
+    source = themeManager.getActiveTheme()?.source ?? power_user.theme_source,
+    promptForName = true,
+    focusCustomCss = false,
+    suffix = 'Copy',
+} = {}) {
+    const resolvedSourceName = typeof sourceName === 'string' ? sourceName : '';
+    const sourceTheme = resolvedSourceName
+        ? await themeManager.ensureThemeLoaded(resolvedSourceName, { source })
+        : null;
+    const defaultName = themeManager.suggestDerivedThemeName(resolvedSourceName || 'Theme', suffix);
+
+    let targetName = defaultName;
+    if (promptForName) {
+        const entered = await callGenericPopup(t`Enter a theme preset name:`, POPUP_TYPE.INPUT, defaultName);
+        if (!entered) {
+            return null;
+        }
+        targetName = await getSanitizedFilename(String(entered));
+        if (!targetName) {
+            return null;
+        }
+    } else {
+        targetName = await getSanitizedFilename(defaultName);
+    }
+
+    if (themeManager.hasBuiltinTheme(targetName)) {
+        toastr.warning(t`Built-in theme names are reserved. Please choose another name.`);
+        return null;
+    }
+
+    const baseFields = getThemeObject(targetName);
+    const standaloneTheme = await themeManager.buildIndependentThemeSnapshot({
+        name: targetName,
+        baseFields,
+        sourceTheme,
+    });
+
+    const sourceOverrideKey = themeManager.getThemeKey(resolvedSourceName, sourceTheme?.source ?? source);
+    await persistThemeDocToServer(targetName, standaloneTheme);
+    const sourceOverride = getThemeOverride(sourceOverrideKey);
+    const hadPrevTargetOverride = isPlainThemeOverrideObject(power_user.theme_overrides)
+        && Object.prototype.hasOwnProperty.call(power_user.theme_overrides, targetName);
+    const prevTargetOverride = hadPrevTargetOverride
+        ? JSON.parse(JSON.stringify(power_user.theme_overrides[targetName]))
+        : undefined;
+    if (sourceOverride) {
+        if (!isPlainThemeOverrideObject(power_user.theme_overrides)) {
+            power_user.theme_overrides = {};
+        }
+        power_user.theme_overrides[targetName] = JSON.parse(JSON.stringify(sourceOverride));
+    }
+    power_user.theme = targetName;
+    syncThemeSourceSetting(targetName, 'user');
+    renderThemeSelectOptions(targetName, 'user');
+    const applied = await applyTheme(targetName, { source: 'user' });
+    if (applied) {
+        saveSettingsDebounced();
+    } else if (sourceOverride && isPlainThemeOverrideObject(power_user.theme_overrides)) {
+        if (hadPrevTargetOverride) {
+            power_user.theme_overrides[targetName] = prevTargetOverride;
+        } else {
+            delete power_user.theme_overrides[targetName];
+        }
+    }
+
+    if (focusCustomCss) {
+        await customCssEditorController.focus();
+    }
+
+    toastr.success(t`Created editable copy "${targetName}".`);
+    return standaloneTheme;
+}
+
+/**
+ * Exports the current theme to a standalone file without writing to disk.
  */
 async function exportTheme() {
-    const themeFile = await saveTheme(power_user.theme);
+    const activeTheme = themeManager.getActiveTheme();
+    const currentName = activeTheme?.name || power_user.theme;
+    if (!currentName) {
+        toastr.info(t`No theme selected.`);
+        return;
+    }
+    const currentSource = activeTheme?.source ?? power_user.theme_source;
+    const sourceTheme = await themeManager.ensureThemeLoaded(currentName, { source: currentSource });
+    const themeFile = await themeManager.buildIndependentThemeSnapshot({
+        name: currentName,
+        baseFields: getThemeObject(currentName),
+        sourceTheme,
+    });
+    if (!themeFile) {
+        return;
+    }
     const fileName = `${themeFile.name}.json`;
     download(JSON.stringify(themeFile, null, 4), fileName, 'application/json');
 }
@@ -3442,12 +4446,39 @@ async function importTheme(file) {
     const fileText = await getFileText(file);
     const parsed = JSON.parse(fileText);
 
-    if (!parsed.name) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Theme must be a JSON object');
+    }
+    if (typeof parsed.name !== 'string' || !parsed.name.trim()) {
         throw new Error('Missing name');
     }
 
-    if (themes.some(t => t.name === parsed.name)) {
-        throw new Error('Theme with that name already exists');
+    let targetName = await getSanitizedFilename(parsed.name.trim());
+    if (!targetName) {
+        throw new Error('Missing name');
+    }
+
+    const collidesBuiltin = themeManager.hasBuiltinTheme(targetName);
+    const collidesExisting = themeManager.hasTheme(targetName);
+    if (collidesBuiltin || collidesExisting) {
+        const suggestedName = themeManager.suggestDerivedThemeName(targetName, 'Imported');
+        const promptText = collidesBuiltin
+            ? t`Theme name "${targetName}" is reserved by a built-in theme. Enter a new name to import it as a copy:`
+            : t`A theme named "${targetName}" already exists. Enter a new name to import it as a copy:`;
+        const entered = await callGenericPopup(promptText, POPUP_TYPE.INPUT, suggestedName);
+        if (!entered) {
+            return;
+        }
+        targetName = await getSanitizedFilename(String(entered).trim());
+        if (!targetName) {
+            return;
+        }
+        if (themeManager.hasBuiltinTheme(targetName)) {
+            throw new Error(t`Built-in theme names are reserved. Please choose another name.`);
+        }
+        if (themeManager.hasTheme(targetName)) {
+            throw new Error(t`Theme with that name already exists`);
+        }
     }
 
     if (typeof parsed.custom_css === 'string' && parsed.custom_css.includes('@import')) {
@@ -3458,68 +4489,57 @@ async function importTheme(file) {
         }
     }
 
-    themes.push(parsed);
-    await saveTheme(parsed.name, getNewTheme(parsed));
-    const option = document.createElement('option');
-    option.selected = false;
-    option.value = parsed.name;
-    option.innerText = parsed.name;
-    $('#themes').append(option);
-    saveSettingsDebounced();
-    toastr.success(parsed.name, 'Theme imported');
+    const newTheme = getNewTheme(parsed, targetName);
+    await persistThemeDocToServer(targetName, newTheme);
+    renderThemeSelectOptions(power_user.theme, themeManager.getActiveTheme()?.source ?? power_user.theme_source);
+    toastr.success(targetName, t`Theme imported`);
 }
 
 /**
  * Saves the current theme to the server.
- * @param {string|undefined} name Theme name. If undefined, a popup will be shown to enter a name.
+ * @param {string|undefined} name Theme name. If undefined, derives/prompts for a new name.
  * @param {object|undefined} theme Theme object. If undefined, the current theme will be saved.
- * @returns {Promise<object>} A promise that resolves when the theme is saved.
+ * @param {object} [options]
+ * @param {boolean} [options.saveSettings=true] Whether to persist settings.json after saving.
+ * @param {'user'|'builtin'} [options.source='user'] Target theme source bucket.
+ * @returns {Promise<object|null>} A promise that resolves when the theme is saved.
  */
-async function saveTheme(name = undefined, theme = undefined) {
+async function saveTheme(name = undefined, theme = undefined, { saveSettings = true, source = 'user' } = {}) {
     if (typeof name !== 'string') {
-        const newName = await callGenericPopup('Enter a theme preset name:', POPUP_TYPE.INPUT, power_user.theme);
+        return await deriveTheme({ promptForName: true, suffix: 'Copy' });
+    }
 
-        if (!newName) {
-            return;
+    if (source === 'builtin' || (themeManager.hasBuiltinTheme(name) && !themeManager.hasUserTheme(name))) {
+        toastr.warning(t`Built-in themes are read-only. Create an editable copy to save changes.`);
+        return null;
+    }
+
+    if (typeof theme !== 'object' || theme === null) {
+        const active = themeManager.getActiveTheme();
+        const baseDoc = (active && !active.builtin && active.name === name)
+            ? stripInternalThemeFieldsClient(active)
+            : {};
+        theme = { ...baseDoc, ...getThemeObject(name) };
+        if (theme.palettes === undefined) {
+            delete theme.palettes;
         }
-
-        name = await getSanitizedFilename(String(newName));
     }
 
-    if (typeof theme !== 'object') {
-        theme = getThemeObject(name);
+    const saved = await persistThemeDocToServer(name, theme);
+    const savedKey = themeManager.getThemeKey(name, 'user');
+    clearLocalThemeCssDraft(savedKey);
+    if (pendingCssDraftState?.themeKey === savedKey) {
+        pendingCssDraftState = null;
     }
-
-    const response = await fetch('/api/themes/save', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(theme),
-    });
-
-    if (!response.ok) {
-        toastr.error('Check the server connection and reload the page to prevent data loss.', 'Theme could not be saved');
-        console.error('Theme could not be saved', response);
-        throw new Error('Theme could not be saved');
-    }
-
-    const themeIndex = themes.findIndex(x => x.name == name);
-
-    if (themeIndex == -1) {
-        themes.push(theme);
-        const option = document.createElement('option');
-        option.selected = true;
-        option.value = name;
-        option.innerText = name;
-        $('#themes').append(option);
-    } else {
-        themes[themeIndex] = theme;
-        $(`#themes option[value="${name}"]`).prop('selected', true);
-    }
-
     power_user.theme = name;
-    saveSettingsDebounced();
+    syncThemeSourceSetting(name, 'user');
+    renderThemeSelectOptions(name, 'user');
+    renderCustomCssDraftNotice();
+    if (saveSettings) {
+        saveSettingsDebounced();
+    }
 
-    return theme;
+    return saved;
 }
 
 /**
@@ -3561,6 +4581,7 @@ export function getThemeObject(name) {
         enableLabMode: power_user.enableLabMode,
         hotswap_enabled: power_user.hotswap_enabled,
         custom_css: power_user.custom_css,
+        palettes: normalizeThemePalettes(power_user.palettes) ?? undefined,
         bogus_folders: power_user.bogus_folders,
         zoomed_avatar_magnification: power_user.zoomed_avatar_magnification,
         reduced_motion: power_user.reduced_motion,
@@ -3572,18 +4593,13 @@ export function getThemeObject(name) {
 }
 
 /**
- * Applies imported theme properties to the theme object.
+ * Sanitizes an imported theme sparsely without leaking active theme fields.
  * @param {object} parsed Parsed object to get the theme from.
- * @returns {Theme} Theme assigned to the parsed object.
+ * @param {string} [resolvedName] Optional sanitized target theme name.
+ * @returns {Theme} Sanitized sparse theme object.
  */
-function getNewTheme(parsed) {
-    const theme = getThemeObject(parsed.name);
-    for (const key in parsed) {
-        if (Object.hasOwn(theme, key)) {
-            theme[key] = parsed[key];
-        }
-    }
-    return theme;
+function getNewTheme(parsed, resolvedName = undefined) {
+    return /** @type {Theme} */ (sanitizeImportedTheme(parsed, resolvedName));
 }
 
 async function saveMovingUI() {
@@ -3748,41 +4764,16 @@ function findTagIdByName(name) {
     }
 }
 
-async function doRandomChat(_, tagName) {
-    /**
-     * Gets the ID of a random character.
-     * @returns {string} The order index of the randomly selected character.
-     */
-    function getRandomCharacterId() {
-        if (!tagName) {
-            return Math.floor(Math.random() * characters.length).toString();
-        }
-
-        const tagId = findTagIdByName(tagName);
-        const taggedCharacters = Object.entries(tag_map)
-            .filter(x => x[1].includes(tagId)) // Get only records that include the tag
-            .map(x => x[0]) // Map the character avatar
-            .filter(x => characters.find(y => y.avatar === x)); // Filter out characters that don't exist
-        const randomCharacter = taggedCharacters[Math.floor(Math.random() * taggedCharacters.length)];
-        const randomIndex = characters.findIndex(x => x.avatar === randomCharacter);
-        if (randomIndex === -1) {
-            return;
-        }
-        return randomIndex.toString();
-    }
-
-    resetSelectedGroup();
-    const characterId = getRandomCharacterId();
-    if (!characterId) {
-        toastr.error('No characters found');
-        return;
-    }
-    setCharacterId(characterId);
-    setActiveCharacter(characters[characterId]?.avatar);
-    setActiveGroup(null);
-    await delay(1);
-    await reloadCurrentChat();
-    return characters[characterId]?.name;
+export async function doRandomChat(_, tagName) {
+    return await selectRandomCharacter({
+        tagName,
+        characters,
+        tagMap: tag_map,
+        findTagIdByName,
+        selectCharacterById,
+        setActiveCharacter,
+        setActiveGroup,
+    });
 }
 
 /**
@@ -3914,8 +4905,13 @@ async function setAvgBG(args) {
     const bgName = deriveBackgroundName(bgUrl);
     const themeName = nameOverride || `bgcol - ${bgName}`;
 
+    if (themeManager.hasBuiltinTheme(themeName)) {
+        toastr.warning(t`Built-in theme names are reserved. Please choose another name.`);
+        return '';
+    }
+
     // Check if a theme with the same name already exists
-    if (themes.some(t => t.name === themeName) && !force) {
+    if (themeManager.hasTheme(themeName) && !force) {
         toastr.warning('Pass "force=true" to overwrite.', `A theme named "${themeName}" already exists.`);
         return '';
     }
@@ -3935,16 +4931,78 @@ async function setAvgBG(args) {
     // Generate a full theme palette from the dominant color
     const palette = generateThemePalette(dominantRgb);
 
-    // Create theme object from current settings, then override colors
-    const theme = getThemeObject(themeName);
-    Object.assign(theme, palette);
+    // Create an independent theme snapshot from current settings (preserving
+    // built-in stylesheets such as Lens), then override extracted palette colors.
+    const activeName = power_user.theme;
+    const activeSource = themeManager.getActiveTheme()?.source ?? power_user.theme_source;
+    const sourceTheme = activeName ? await themeManager.ensureThemeLoaded(activeName, { source: activeSource }) : null;
+    const baseFields = getThemeObject(themeName);
+    Object.assign(baseFields, palette);
+    const theme = await themeManager.buildIndependentThemeSnapshot({
+        name: themeName,
+        baseFields,
+        sourceTheme,
+    });
 
     // Save as a new theme
-    await saveTheme(themeName, theme);
-    applyTheme(themeName);
-
-    toastr.success(`Theme "${themeName}" generated and applied.`);
+    const saved = await saveTheme(themeName, theme, { saveSettings: false, source: 'user' });
+    if (!saved) {
+        return '';
+    }
+    power_user.theme = themeName;
+    syncThemeSourceSetting(themeName, 'user');
+    renderThemeSelectOptions(themeName, 'user');
+    const applied = await applyTheme(themeName, { source: 'user' });
+    if (applied) {
+        saveSettingsDebounced();
+        toastr.success(`Theme "${themeName}" generated and applied.`);
+    }
     return '';
+}
+
+async function switchThemeWithRollback(themeName, { source = undefined, updateSelect = false } = {}) {
+    const committedTheme = themeManager.getActiveTheme()?.name || power_user.theme;
+    const committedSource = themeManager.getActiveTheme()?.source ?? power_user.theme_source;
+    power_user.theme = themeName;
+    syncThemeSourceSetting(themeName, source);
+    const applyPromise = applyTheme(themeName, { source });
+    const mySeq = applyThemeSeq;
+    try {
+        const applied = await applyPromise;
+        if (mySeq !== applyThemeSeq) {
+            return false;
+        }
+        if (applied) {
+            const active = themeManager.getActiveTheme();
+            const appliedName = active?.name || themeName;
+            const appliedSource = active?.source ?? source;
+            const selectValue = themeManager.getThemeKey(appliedName, appliedSource);
+            power_user.theme = appliedName;
+            syncThemeSourceSetting(appliedName, appliedSource);
+            if (updateSelect || $('#themes').val() !== selectValue) {
+                $('#themes').val(selectValue).trigger('change.select2');
+            }
+            saveSettingsDebounced();
+            return true;
+        }
+        const rollbackTheme = themeManager.getActiveTheme()?.name || committedTheme;
+        const rollbackSource = themeManager.getActiveTheme()?.source ?? committedSource;
+        power_user.theme = rollbackTheme;
+        syncThemeSourceSetting(rollbackTheme, rollbackSource);
+        $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource)).trigger('change.select2');
+        return false;
+    } catch (err) {
+        console.error('Failed to apply theme:', err);
+        toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        if (mySeq === applyThemeSeq) {
+            const rollbackTheme = themeManager.getActiveTheme()?.name || committedTheme;
+            const rollbackSource = themeManager.getActiveTheme()?.source ?? committedSource;
+            power_user.theme = rollbackTheme;
+            syncThemeSourceSetting(rollbackTheme, rollbackSource);
+            $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource)).trigger('change.select2');
+        }
+        return false;
+    }
 }
 
 async function setThemeCallback(_, themeName) {
@@ -3955,7 +5013,7 @@ async function setThemeCallback(_, themeName) {
     }
 
     // @ts-ignore
-    const fuse = new Fuse(themes, {
+    const fuse = new Fuse(themeManager.listThemeEntries(), {
         keys: [
             { name: 'name', weight: 1 },
         ],
@@ -3967,13 +5025,10 @@ async function setThemeCallback(_, themeName) {
 
     if (!theme) {
         toastr.warning(`Could not find theme with name: ${themeName}`);
-        return;
+        return '';
     }
 
-    power_user.theme = theme.name;
-    applyTheme(theme.name);
-    $('#themes').val(theme.name);
-    saveSettingsDebounced();
+    await switchThemeWithRollback(theme.name, { source: theme.source, updateSelect: true });
     return '';
 }
 
@@ -4121,6 +5176,24 @@ export function forceCharacterEditorTokenize() {
 }
 
 jQuery(() => {
+    initThemePalettes({
+        translate,
+        readSavedMode: (themeKey) => getThemeOverride(themeKey)?.palette ?? null,
+        writeSavedMode: (themeKey, mode) => patchThemeOverride(themeKey, { palette: mode ?? null }),
+        onPaletteChange: () => {
+            refreshComposerDraftLayout();
+            syncThemeChromeColors();
+        },
+    });
+    initThemeAppearance({
+        translate,
+        getOverride: getThemeOverride,
+        patchOverride: patchThemeOverride,
+        onUiFontChange: () => {
+            refreshComposerDraftLayout();
+        },
+    });
+
     const adjustAutocompleteDebounced = debounce(() => {
         $('.ui-autocomplete-input').each(function () {
             const isOpen = $(this).autocomplete('widget')[0].style.display !== 'none';
@@ -4356,10 +5429,74 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
-    $('#customCSS').on('input', () => {
-        power_user.custom_css = String($('#customCSS').val());
-        saveSettingsDebounced();
-        applyCustomCSS();
+    customCssEditorController.syncHostAttrs();
+    const userSettingsBlock = document.getElementById('user-settings-block');
+    if (userSettingsBlock) {
+        if (userSettingsBlock.classList.contains('openDrawer')) {
+            customCssEditorController.onDrawerOpened();
+        }
+        if (typeof MutationObserver === 'function') {
+            let wasOpen = userSettingsBlock.classList.contains('openDrawer');
+            const drawerObserver = new MutationObserver(() => {
+                const isOpen = userSettingsBlock.classList.contains('openDrawer');
+                if (isOpen && !wasOpen) {
+                    customCssEditorController.onDrawerOpened();
+                }
+                wasOpen = isOpen;
+            });
+            drawerObserver.observe(userSettingsBlock, { attributes: true, attributeFilter: ['class'] });
+        }
+    }
+
+    $('#customCSS_maximize').on('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openCustomCssMaximizeModal();
+    });
+
+    $('#ui_preset_derive_button').on('click', () => {
+        void deriveTheme({ promptForName: false, focusCustomCss: true, suffix: 'Custom' }).catch((err) => {
+            console.error('Failed to derive theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        });
+    });
+
+    $('#customCSS_draft_primary_btn').on('click', () => {
+        if (!pendingCssDraftState) {
+            return;
+        }
+        if (pendingCssDraftState.mode === 'conflict') {
+            clearLocalThemeCssDraft(pendingCssDraftState.themeKey);
+            pendingCssDraftState = null;
+            renderCustomCssDraftNotice();
+            return;
+        }
+        void updateTheme().catch((err) => {
+            console.error('Failed to update theme:', err);
+            toastr.error(String(err?.message || err), t`Theme could not be saved`);
+        });
+    });
+
+    $('#customCSS_draft_secondary_btn').on('click', () => {
+        if (!pendingCssDraftState) {
+            return;
+        }
+        if (pendingCssDraftState.mode === 'conflict') {
+            const { themeKey, draftCss, serverBaseCss, serverBaseHash } = pendingCssDraftState;
+            themeManager.setCustomCssDraft(draftCss, { notify: false });
+            writeLocalThemeCssDraft(themeKey, { baseCss: serverBaseCss, draftCss });
+            pendingCssDraftState = {
+                mode: 'draft',
+                themeKey,
+                draftCss,
+                serverBaseCss,
+                serverBaseHash,
+            };
+            applyCustomCSS();
+            renderCustomCssDraftNotice();
+            return;
+        }
+        discardActiveThemeCssDraft();
     });
 
     $('#movingUImode').on('change', function () {
@@ -4519,24 +5656,93 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
-    $('#themes').on('change', function () {
-        const themeSelected = String($(this).find(':selected').val());
-        power_user.theme = themeSelected;
-        applyTheme(themeSelected);
-        saveSettingsDebounced();
+    $('#themes').on('change', async function () {
+        const $selected = $(this).find(':selected');
+        const themeSelected = String($selected.attr('data-theme-name') || $selected.val() || '');
+        const rawSource = $selected.attr('data-theme-source');
+        const source = (rawSource === 'user' || rawSource === 'builtin') ? rawSource : undefined;
+        await switchThemeWithRollback(themeSelected, { source });
+    });
+
+    initActionableSingleSelect($('#themes'), {
+        searchInputPlaceholder: t`Search...`,
+        deleteButtonTitle: t`Delete a theme`,
+        canDelete: ({ element }) => {
+            const name = element?.dataset?.themeName || '';
+            const source = element?.dataset?.themeSource || '';
+            return source === 'user' && Boolean(name) && themeManager.hasUserTheme(name);
+        },
+        onDelete: async ({ element }) => {
+            const name = element?.dataset?.themeName || '';
+            if (!name) {
+                return;
+            }
+            await deleteThemeInteractive(name);
+        },
+        onBulkDelete: async (items) => {
+            const names = Array.from(new Set(
+                items
+                    .filter((item) => item.element?.dataset?.themeSource === 'user')
+                    .map((item) => item.element?.dataset?.themeName || '')
+                    .filter(Boolean),
+            ));
+            if (!names.length) {
+                return;
+            }
+            await deleteThemesInteractive(names);
+        },
+        bulkDeleteButtonTitle: t`Delete a theme`,
+        onBulkExport: async (items) => {
+            const names = Array.from(new Set(
+                items
+                    .filter((item) => item.element?.dataset?.themeSource === 'user')
+                    .map((item) => item.element?.dataset?.themeName || '')
+                    .filter(Boolean),
+            ));
+            if (!names.length) {
+                return;
+            }
+            try {
+                await exportUserThemesAsZip(names);
+            } catch (error) {
+                console.error('Failed to export themes', error);
+                toastr.error(String(error?.message || error), t`Failed to export themes`);
+            }
+        },
+        bulkExportButtonTitle: t`Export`,
+        selectAllTitle: t`Select all`,
+        selectedLabel: t`Selected`,
+        select2Options: {
+            width: '100%',
+        },
     });
 
     $('#movingUIPresets').on('change', async function () {
         console.log('saw MUI preset change');
         const movingUIPresetSelected = String($(this).find(':selected').val());
         power_user.movingUIPreset = movingUIPresetSelected;
-        applyMovingUIPreset(movingUIPresetSelected);
+        await applyMovingUIPreset(movingUIPresetSelected);
         saveSettingsDebounced();
     });
 
-    $('#ui-preset-save-button').on('click', () => saveTheme());
-    $('#ui-preset-update-button').on('click', () => updateTheme());
-    $('#ui-preset-delete-button').on('click', () => deleteTheme());
+    $('#ui-preset-save-button').on('click', () => {
+        void deriveTheme({ promptForName: true, suffix: 'Copy' }).catch((err) => {
+            console.error('Failed to derive theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        });
+    });
+    $('#ui-preset-update-button').on('click', () => {
+        void updateTheme().catch((err) => {
+            console.error('Failed to update theme:', err);
+            toastr.error(String(err?.message || err), t`Theme could not be saved`);
+        });
+    });
+    $('#ui-preset-delete-button').on('click', () => {
+        void deleteTheme().catch((err) => {
+            console.error('Failed to delete theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to delete theme. Check the console for more information.`);
+        });
+    });
     $('#movingui-preset-save-button').on('click', saveMovingUI);
 
     $('#never_resize_avatars').on('input', function () {
@@ -4566,12 +5772,21 @@ jQuery(() => {
     });
 
     $('#message_complete_notification').on('input', async function () {
-        power_user.message_complete_notification = !!$(this).prop('checked');
-        $('#message_complete_notification_detail_mode').prop('disabled', !power_user.message_complete_notification);
-        if (power_user.message_complete_notification) {
+        const enabled = !!$(this).prop('checked');
+        await applyMessageNotificationPreference({
+            enabled,
+            markCompleted: true,
+            persistMode: 'debounced',
+        });
+        if (enabled) {
             await ensureMessageNotificationPermission();
+            const deviceStorage = accountLocalStorage(null);
+            if (canUseIOSBridgeNotifications()) {
+                deviceStorage.setItem(NOTIFICATION_PERMISSION_STORAGE_KEY, 'handled');
+            } else if (deviceStorage.getItem(NOTIFICATION_PERMISSION_STORAGE_KEY) === 'dismissed') {
+                deviceStorage.removeItem(NOTIFICATION_PERMISSION_STORAGE_KEY);
+            }
         }
-        saveSettingsDebounced();
     });
 
     $('#message_complete_notification_detail_mode').on('input', function () {
@@ -4746,18 +5961,12 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
-    $('#before_unload_guard_mode').on('input', function () {
-        power_user.before_unload_guard_mode = normalizeBeforeUnloadGuardMode(String($(this).val()));
-        $(this).val(power_user.before_unload_guard_mode);
-        saveSettingsDebounced();
-    });
-
     initAppEndpointControls();
 
     $('#reload_chat').on('click', async function () {
         const currentChatId = getCurrentChatId();
         if (currentChatId !== undefined && currentChatId !== null) {
-            await saveSettings();
+            if (!(await saveSettings()).ok) return;
             await saveChatConditional();
             await reloadCurrentChat();
         }
@@ -4872,6 +6081,12 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
+    $('#expand_composer_on_long_draft').on('input', function () {
+        power_user.expand_composer_on_long_draft = !!$(this).prop('checked');
+        switchExpandComposerOnLongDraft();
+        saveSettingsDebounced();
+    });
+
     $('#luker_mobile_keep_alive').on('change', function () {
         const desired = !!$(this).prop('checked');
         applyMobileKeepAliveFromUser(desired);
@@ -4882,11 +6097,6 @@ jQuery(() => {
         power_user.luker_open_external_links_in_browser = value;
         saveSettingsDebounced();
         pushExternalLinkPolicy(value);
-    });
-
-    $('#luker_check_beta_updates').on('change', function () {
-        power_user.luker_check_beta_updates = !!$(this).prop('checked');
-        saveSettingsDebounced();
     });
 
     $('#prefer_character_prompt').on('input', function () {
@@ -4914,11 +6124,12 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
-    $('#quick_impersonate').on('input', function () {
-        const value = !!$(this).prop('checked');
-        power_user.quick_impersonate = value;
-        $('#mes_impersonate').css('display', value ? '' : 'none');
-        saveSettingsDebounced();
+    initImpersonateSettingsUi({
+        getContextFn: () => globalThis.Luker?.getContext?.() ?? null,
+        powerUser: power_user,
+        saveSettingsDebounced,
+        eventSource,
+        eventTypes: event_types,
     });
 
     $('#trim_spaces').on('input', function () {
@@ -5391,7 +6602,7 @@ jQuery(() => {
             SlashCommandArgument.fromProps({
                 description: 'theme name',
                 typeList: [ARGUMENT_TYPE.STRING],
-                enumProvider: () => themes.map(theme => new SlashCommandEnumValue(theme.name)),
+                enumProvider: () => themeManager.listThemeNames().map(name => new SlashCommandEnumValue(name)),
             }),
         ],
         helpString: `

@@ -4,33 +4,53 @@
 /**
  * Advanced-settings defaults and normalization.
  *
- * `ADVANCED_SETTING_DEFAULTS` carries only the keys that are seeded into
- * `defaultSettings`. The five unseeded keys are deliberately absent so their
- * slots stay empty on disk and the code constants keep driving the runtime
- * value; a seeded text slot would freeze the constant for that user.
- *
- * `normalizeAdvancedSettings` returns all 24 registered keys. The Advanced
- * panel and the Layer-2 API both write the whole normalized object, so the
- * shape stays a full snapshot even though the registry knows more keys than
- * the seeded defaults.
+ * Built-in prompt text is stored verbatim. Legacy blank defaults are
+ * initialized once; normalization preserves subsequent edits.
  */
 
 import { CONFIG_FIELDS } from './fields.js';
+import { initializePromptDefaults } from '../../../lib/prompt-values.js';
 
-const UNSEDDED_KEYS = new Set([
-    'extractTemplate',
-    'extractEdgeRules',
-    'extractConcurrent',
-    'graphIterSystemPrompt',
-    'configIterSystemPrompt',
-]);
+const PROMPT_DEFAULTS = Object.fromEntries(Object.values(CONFIG_FIELDS)
+    .filter(def => def.kind === 'text')
+    .map(def => [def.key, def.defaultValue]));
 
 /** Settings keys seeded into `defaultSettings` with their code defaults. */
 export const ADVANCED_SETTING_DEFAULTS = Object.freeze(Object.fromEntries(
     Object.values(CONFIG_FIELDS)
-        .filter(def => !UNSEDDED_KEYS.has(def.key))
+        .filter(def => def.key !== 'extractConcurrent')
         .map(def => [def.key, def.defaultValue]),
 ));
+
+/** Initialize legacy prompt values, keeping character overrides sparse. */
+export function migrateAdvancedPromptSettings(settings, { sparse = false } = {}) {
+    return initializePromptDefaults(settings, PROMPT_DEFAULTS, { sparse });
+}
+
+/**
+ * One-shot migration splitting the legacy `includeWorldInfoWithPreset` toggle
+ * into `extractIncludeWorldInfo` and `recallIncludeWorldInfo` and deleting the
+ * legacy key. Mutates `settings` in place and returns whether it changed.
+ */
+export function migrateLegacyWorldInfoToggle(settings) {
+    if (!settings || typeof settings !== 'object') {
+        return false;
+    }
+    if (!Object.prototype.hasOwnProperty.call(settings, 'includeWorldInfoWithPreset')) {
+        return false;
+    }
+    const legacy = settings.includeWorldInfoWithPreset;
+    if (typeof legacy === 'boolean') {
+        if (settings.extractIncludeWorldInfo === undefined) {
+            settings.extractIncludeWorldInfo = legacy;
+        }
+        if (settings.recallIncludeWorldInfo === undefined) {
+            settings.recallIncludeWorldInfo = legacy;
+        }
+    }
+    delete settings.includeWorldInfoWithPreset;
+    return true;
+}
 
 function pickBase(fallbackSource) {
     return fallbackSource && typeof fallbackSource === 'object'
@@ -39,7 +59,10 @@ function pickBase(fallbackSource) {
 }
 
 function normalizeInt(def, input, base) {
-    const raw = Number(input[def.key]);
+    const rawValue = input[def.key];
+    const raw = (rawValue === '' || rawValue === null || rawValue === undefined || typeof rawValue === 'boolean')
+        ? NaN
+        : Number(rawValue);
     const fallback = Number(base[def.key] ?? def.defaultValue);
     let value = Math.floor(Number.isFinite(raw) ? raw : fallback);
     if (Number.isFinite(def.min)) {
@@ -71,21 +94,40 @@ function normalizeEnum(def, input, base) {
 }
 
 function normalizeText(def, input, base) {
-    let value = String(input[def.key] ?? '').trim();
-    if (!value) {
-        const baseValue = String(base[def.key] ?? '').trim();
-        value = def.fillDefaultOnNormalize ? (baseValue || def.defaultValue) : baseValue;
-    }
-    if (def.clearWhenDefault && value === def.defaultValue) {
-        return '';
-    }
-    return value;
+    return String(input[def.key] ?? base[def.key] ?? def.defaultValue);
+}
+
+/**
+ * Normalize the crawl candidate limit. 0 means unlimited; positive values
+ * clamp to the registry bounds. Empty, non-numeric, and negative values fall
+ * back instead of silently turning into the unlimited sentinel.
+ */
+export function normalizeCrawlCandidateLimit(value, fallback = 40) {
+    const def = CONFIG_FIELDS['settings.extractCrawlCandidateLimit'];
+    const rawText = value === null || value === undefined ? '' : String(value).trim();
+    const raw = rawText === '' ? NaN : Number(rawText);
+    const fallbackNum = Number(fallback);
+    const candidate = Number.isFinite(raw) && raw >= 0
+        ? raw
+        : (Number.isFinite(fallbackNum) && fallbackNum >= 0 ? fallbackNum : def.defaultValue);
+    return Math.max(def.min, Math.min(def.max, Math.floor(candidate)));
+}
+
+/**
+ * Normalize the max follow-up rounds per extraction setting. Returns `fallback`
+ * for null, undefined, boolean, blank strings, and non-finite inputs; floors
+ * finite numbers and clamps at 0 with no upper cap.
+ */
+export function normalizeExtractMaxContinuations(value, fallback = CONFIG_FIELDS['settings.extractMaxContinuations'].defaultValue) {
+    if (value === null || value === undefined || typeof value === 'boolean') return fallback;
+    if (typeof value === 'string' && value.trim() === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback;
 }
 
 /**
  * Normalize a settings snapshot against a fallback source. Returns every
- * registered key; text slots that only repeat a default stay empty unless
- * the field is explicitly seeded from the default.
+ * registered key, preserving stored prompt text including empty edits.
  */
 export function normalizeAdvancedSettings(source = null, fallbackSource = null) {
     const input = source && typeof source === 'object' ? source : {};
@@ -94,7 +136,16 @@ export function normalizeAdvancedSettings(source = null, fallbackSource = null) 
     for (const def of Object.values(CONFIG_FIELDS)) {
         switch (def.kind) {
             case 'int':
-                normalized[def.key] = normalizeInt(def, input, base);
+                if (def.key === 'extractCrawlCandidateLimit') {
+                    normalized[def.key] = normalizeCrawlCandidateLimit(input[def.key], base[def.key] ?? def.defaultValue);
+                } else if (def.key === 'extractMaxContinuations') {
+                    normalized[def.key] = normalizeExtractMaxContinuations(
+                        input[def.key],
+                        normalizeExtractMaxContinuations(base[def.key], def.defaultValue),
+                    );
+                } else {
+                    normalized[def.key] = normalizeInt(def, input, base);
+                }
                 break;
             case 'bool':
                 normalized[def.key] = normalizeBool(def, input, base);
@@ -113,7 +164,7 @@ export function normalizeAdvancedSettings(source = null, fallbackSource = null) 
 }
 
 /**
- * Normalize `values` against `target` and write all 24 keys back. Mutates
+ * Normalize `values` against `target` and write all 26 keys back. Mutates
  * `target` in place.
  */
 export function applyAdvancedSettings(target, values) {

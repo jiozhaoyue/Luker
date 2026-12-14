@@ -14,7 +14,7 @@ import { SentencePieceProcessor } from '@agnai/sentencepiece-js';
 import { TEXTGEN_TYPES } from '../constants.js';
 import { setAdditionalHeaders } from '../additional-headers.js';
 import { getConfigValue, isValidUrl, trimV1 } from '../util.js';
-import { createTiktokenTokenizer } from '../tiktoken-adapter.js';
+import { createTiktokenTokenizerForEncoding, getTiktokenEncodingName } from '../tiktoken-adapter.js';
 
 /**
  * @typedef { (req: import('express').Request, res: import('express').Response) => Promise<any> } TokenizationHandler
@@ -443,7 +443,7 @@ export function getTokenizerModel(requestModel) {
         return 'o1';
     }
 
-    if (requestModel.includes('gpt-5') || requestModel.includes('gpt-6-astra') || requestModel.includes('o3') || requestModel.includes('o4-mini')) {
+    if (requestModel.includes('gpt-5') || requestModel.includes('gpt-6') || requestModel.includes('o3') || requestModel.includes('o4-mini')) {
         return 'o1';
     }
 
@@ -540,13 +540,14 @@ export function getTokenizerModel(requestModel) {
 }
 
 export function getTiktokenTokenizer(model) {
-    if (tokenizersCache[model]) {
-        return tokenizersCache[model];
+    const encodingName = getTiktokenEncodingName(model);
+    if (tokenizersCache[encodingName]) {
+        return tokenizersCache[encodingName];
     }
 
-    const tokenizer = createTiktokenTokenizer(model);
-    console.info('Instantiated the tokenizer for', model);
-    tokenizersCache[model] = tokenizer;
+    const tokenizer = createTiktokenTokenizerForEncoding(encodingName);
+    console.info('Instantiated the tokenizer for', encodingName);
+    tokenizersCache[encodingName] = tokenizer;
     return tokenizer;
 }
 

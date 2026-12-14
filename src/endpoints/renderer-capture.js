@@ -1,21 +1,17 @@
 /**
- * On-demand capture of the renderer behind the webview.
+ * On-demand Node.js backend diagnostics and capture artifact download endpoints.
  *
- * Admin-only: a heap snapshot carries the whole page's JavaScript state, so a
- * secondary account must not be able to trigger one.
+ * Admin-only: a heap snapshot exposes process memory state, so a secondary
+ * account must not be able to trigger or download one.
  */
-import { statSync } from 'node:fs';
+import { rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import {
     captureDir,
-    captureHeapSnapshot,
-    isTraceRecording,
-    probeCapture,
-    removeArtifact,
-    startTrace,
-    stopTrace,
-} from '../renderer-capture/index.js';
+    captureNodeHeapSnapshot,
+    readNodeMemoryStats,
+} from '../node-heap-snapshot.js';
 
 /**
  * @param {{ isAdmin: (request: import('express').Request) => boolean }} options
@@ -35,42 +31,20 @@ export function createRendererCaptureRouter({ isAdmin }) {
         next();
     });
 
-    router.get('/status', async (_request, response) => {
-        const probe = await probeCapture();
-        response.json({ ...probe, recording: isTraceRecording() });
+    router.get('/status', (_request, response) => {
+        response.json({ nodeHeapAvailable: true });
     });
 
-    router.post('/heap', async (_request, response) => {
-        try {
-            response.json(await captureHeapSnapshot());
-        } catch (error) {
-            response.status(500).json({ error: error.message });
-        }
+    router.get('/memory', (_request, response) => {
+        response.json(readNodeMemoryStats());
     });
 
-    router.post('/trace/start', async (_request, response) => {
-        if (isTraceRecording()) {
-            response.status(409).json({ error: 'a recording is already running' });
-            return;
-        }
-
+    router.post('/node-heap', async (_request, response) => {
         try {
-            response.json(await startTrace());
+            response.json(await captureNodeHeapSnapshot());
         } catch (error) {
-            response.status(500).json({ error: error.message });
-        }
-    });
-
-    router.post('/trace/stop', async (_request, response) => {
-        if (!isTraceRecording()) {
-            response.status(409).json({ error: 'no recording is running' });
-            return;
-        }
-
-        try {
-            response.json(await stopTrace());
-        } catch (error) {
-            response.status(500).json({ error: error.message });
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            response.status(status).json({ error: error.message });
         }
     });
 
@@ -104,7 +78,13 @@ export function createRendererCaptureRouter({ isAdmin }) {
         }
 
         response.download(file, name, (error) => {
-            removeArtifact(name);
+            try {
+                // Use the absolute path captured during request handling rather
+                // than re-reading globalThis.DATA_ROOT asynchronously.
+                rmSync(file, { force: true });
+            } catch {
+                // Best-effort cleanup after download completes or aborts.
+            }
             if (error && !response.headersSent) {
                 response.status(500).json({ error: error.message });
             }

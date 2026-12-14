@@ -1,14 +1,16 @@
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
 import { promises as fsPromises } from 'node:fs';
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import storage from 'node-persist';
 import express from 'express';
+import fetch from 'node-fetch';
 import ipaddr from 'ipaddr.js';
 import yauzl from 'yauzl';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
@@ -16,14 +18,27 @@ import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { getUserAvatar, toKey, getPasswordHash, getPasswordSalt, createBackupArchive, ensurePublicDirectoriesExist, toAvatarKey, getAccountVersion, getUserDirectories, getUserBackupTargets, normalizeUserBackupSelection } from '../users.js';
 import { SETTINGS_FILE, PUBLIC_DIRECTORIES, UPLOADS_DIRECTORY } from '../constants.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
-import { invalidateRecentChatIndex } from './chats.js';
-import { color, Cache, getConfigValue, ensureDirectory, isValidUrl, normalizeZipEntryPath, trimTrailingSlash } from '../util.js';
+import { invalidateRecentChatIndex } from '../chats/recent-index.js';
+import { invalidateLegacyThemeMigration } from '../themes/theme-migration.js';
+import { buildLanUrlCandidateDetails, color, Cache, getConfigValue, ensureDirectory, hasGitMetadataSegment, isValidUrl, normalizeZipEntryPath, trimTrailingSlash } from '../util.js';
+import {
+    classifyExtensionGitPath,
+    hasNonCanonicalGitSegment,
+    readStreamUtf8,
+    sanitizeGitEntryContent,
+} from '../git/safe-git-archive.js';
 import { getIpAddress, retryAfter } from '../express-common.js';
-import { createLanMigrationOffer, LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
+import { createLanMigrationOffer, LAN_MIGRATION_OFFER_TTL_MS, LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
+import { managedLanListener } from '../lan-listener.js';
+import { isPrivateSyncPermitted } from '../sync/net-guard.js';
+import { describeFetchFailure } from '../sync/backends/lan/client.js';
 import { listForUser, mergeReadIds } from '../announcements.js';
+import { evaluateWhatsNew, getRuntimeIdentity, shouldApplyAck } from '../whats-new.js';
 import { getStorageEngine } from '../storage/index.js';
+import { RestoreDumpInvalidError } from '../storage/errors.js';
 import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from '../storage/engine-backup-entries.js';
 import { crossModeRestore } from '../storage/migration/cross-mode-restore.js';
+import { selectionToRunnerCategories } from '../storage/migration/selection-mapping.js';
 import {
     CrossModeScratchCredsRequiredError,
     CrossModeScratchConnectionError,
@@ -42,46 +57,23 @@ import {
     getRestoreUploadArchivePath,
 } from '../restore-upload-sessions.js';
 import { getAdminSettings } from '../admin-settings.js';
+import { STAGING_PREFIX, isStagingEntryName } from '../sync/staging.js';
 
 // Two sentinel filenames the backup ZIP carries when the storage engine isn't
 // fs (spec §5.1/§5.2). The meta entry is captured during the analyze pass for
-// engine-kind validation; the dump entry is consumed during extract by
-// `engine.restoreUser(handle, stream)` instead of being written to disk.
-// Defined in src/storage/engine-backup-entries.js so the writer side
+// engine-kind validation; the dump entry is consumed by `engine.restoreUser`
+// instead of being written to disk. Defined in
+// src/storage/engine-backup-entries.js so the writer side
 // (createBackupArchive, snapshotUser) and the reader side here cannot drift.
 
 /**
- * Thrown when an uploaded backup's engine kind does not match the engine the
- * server is currently running. The route handler converts this into a 400 so
- * the operator sees an actionable message instead of an opaque 500. Migrating
- * a backup across engines requires the explicit storage-migrate tool, not
- * silent restore.
+ * True when the restore failed on an engine dump the engine rejected. The
+ * overwrite path wraps the engine error after rolling back its snapshots,
+ * so the original travels as `cause`.
+ * @param {unknown} error
  */
-class RestoreEngineKindMismatchError extends Error {
-    constructor(backupKind, currentKind) {
-        super(`Backup engine kind ${backupKind} does not match current engine ${currentKind}. Run storage-migrate to convert the backup first.`);
-        this.name = 'RestoreEngineKindMismatchError';
-        this.backupKind = backupKind;
-        this.currentKind = currentKind;
-    }
-}
-
-/**
- * Thrown when an uploaded backup lacks `_engine_meta.json` (a legacy fs-only
- * archive, produced before engine-dump injection existed) but the server
- * is currently running on a db engine (sqlite/mysql/postgres). Silently
- * extracting such a ZIP would unpack the disk tree but leave the engine slot
- * empty — every Repo read returns null, every chat appears deleted.
- * Missing engineMeta on a non-fs server is a 400 with an actionable
- * message: the operator must run `storage-migrate` to convert the legacy
- * backup before restore can proceed.
- */
-class RestoreLegacyFsOnDbModeError extends Error {
-    constructor(currentKind) {
-        super(`Legacy fs-only backup uploaded to ${currentKind}-mode server. Run storage-migrate to convert the backup first.`);
-        this.name = 'RestoreLegacyFsOnDbModeError';
-        this.currentKind = currentKind;
-    }
+function isRestoreDumpInvalid(error) {
+    return error instanceof RestoreDumpInvalidError || error?.cause instanceof RestoreDumpInvalidError;
 }
 
 const RESET_POINTS = getConfigValue('rateLimiting.accountsResetMaxAttempts', 5, 'number');
@@ -149,7 +141,7 @@ function isLanMigrationAddress(address) {
 
         const range = parsed.range();
         if (parsed.kind() === 'ipv4') {
-            return ['private', 'loopback', 'linkLocal'].includes(range);
+            return ['private', 'loopback', 'linkLocal', 'carrierGradeNat'].includes(range);
         }
 
         return ['uniqueLocal', 'loopback', 'linkLocal'].includes(range);
@@ -210,32 +202,72 @@ async function resolveLanMigrationSourceUrl(input) {
     }
 
     url.pathname = normalizedPath;
-    return url;
+    return { url, addresses };
 }
 
-async function downloadLanMigrationArchive(sourceUrl, destinationPath) {
-    const response = await fetch(sourceUrl, {
-        method: 'GET',
-        redirect: 'error',
-        cache: 'no-store',
-        headers: {
-            'Accept': 'application/zip, application/octet-stream;q=0.9',
+function createPinnedMigrationAgent(protocol, pinnedAddresses) {
+    const normalizedPinned = (Array.isArray(pinnedAddresses) ? pinnedAddresses : [])
+        .map((address) => {
+            const clean = String(address || '').trim().replace(/^\[|\]$/g, '');
+            const family = net.isIP(clean);
+            return family ? { address: clean, family } : null;
+        })
+        .filter(Boolean);
+
+    const AgentClass = protocol === 'https:' ? https.Agent : http.Agent;
+    return new AgentClass({
+        keepAlive: false,
+        lookup: (_host, opts, cb) => {
+            const callback = typeof opts === 'function' ? opts : cb;
+            const options = typeof opts === 'object' && opts !== null ? opts : {};
+            const requestedFamily = options.family === 4 || options.family === 6 ? options.family : 0;
+            const matching = requestedFamily
+                ? normalizedPinned.filter(entry => entry.family === requestedFamily)
+                : normalizedPinned;
+            if (matching.length === 0) {
+                const err = Object.assign(new Error('No pinned LAN migration address available.'), { code: 'ENOTFOUND' });
+                return callback(err);
+            }
+            if (options.all) {
+                return callback(null, matching.map(entry => ({ address: entry.address, family: entry.family })));
+            }
+            return callback(null, matching[0].address, matching[0].family);
         },
     });
+}
 
-    if (response.status === 404 || response.status === 410) {
-        throw new Error('Migration link expired or already used.');
+async function downloadLanMigrationArchive(sourceUrl, destinationPath, pinnedAddresses = []) {
+    const parsedUrl = sourceUrl instanceof URL ? sourceUrl : new URL(String(sourceUrl));
+    const agent = createPinnedMigrationAgent(parsedUrl.protocol, pinnedAddresses);
+
+    try {
+        let response;
+        try {
+            response = await fetch(parsedUrl.toString(), {
+                method: 'GET',
+                redirect: 'error',
+                agent,
+                headers: {
+                    'Accept': 'application/zip, application/octet-stream;q=0.9',
+                    'Cache-Control': 'no-store',
+                },
+            });
+        } catch (error) {
+            throw new Error(`Failed to download migration archive: ${describeFetchFailure(error)}`, { cause: error });
+        }
+
+        if (response.status === 404 || response.status === 410) {
+            throw new Error('Migration link expired or already used.');
+        }
+
+        if (!response.ok || !response.body) {
+            throw new Error(`Failed to download migration archive (${response.status}).`);
+        }
+
+        await pipeline(response.body, fs.createWriteStream(destinationPath, { mode: 0o600 }));
+    } finally {
+        agent.destroy();
     }
-
-    if (!response.ok || !response.body) {
-        throw new Error(`Failed to download migration archive (${response.status}).`);
-    }
-
-    // The patched global fetch returns a WHATWG stream when WebAssembly is
-    // available (undici) and a Node Readable when it falls back to node-fetch
-    // (jitless). Normalize both to a Node stream before piping.
-    const body = typeof response.body.getReader === 'function' ? Readable.fromWeb(response.body) : response.body;
-    await pipeline(body, fs.createWriteStream(destinationPath, { mode: 0o600 }));
 }
 
 function normalizeRestoreArchiveEntryPath(entryName) {
@@ -276,28 +308,36 @@ function toPosixRelativePath(basePath, targetPath) {
     return path.posix.normalize(relative.split(path.sep).join('/'));
 }
 
-function buildRestoreDirectoryAliases(rootPath, allowedDirectories) {
+function buildRestoreDirectoryAliases(rootPath, allowedDirectories, filteredDirectories = []) {
     const aliases = [];
     const globalExtensionsPath = path.resolve(PUBLIC_DIRECTORIES.globalExtensions);
 
-    for (const directory of allowedDirectories) {
+    const addDirectoryAliases = (directory, match = null) => {
         const resolvedDirectory = path.resolve(directory);
         const fromRoot = toPosixRelativePath(rootPath, resolvedDirectory);
         if (fromRoot) {
-            aliases.push({ prefix: fromRoot, directory: resolvedDirectory });
+            aliases.push({ prefix: fromRoot, directory: resolvedDirectory, match });
         }
 
         const fromCwd = toPosixRelativePath(process.cwd(), resolvedDirectory);
         if (fromCwd) {
-            aliases.push({ prefix: fromCwd, directory: resolvedDirectory });
+            aliases.push({ prefix: fromCwd, directory: resolvedDirectory, match });
         }
 
-        if (resolvedDirectory === globalExtensionsPath) {
-            aliases.push({ prefix: 'public/scripts/extensions/third-party', directory: resolvedDirectory });
-            aliases.push({ prefix: 'scripts/extensions/third-party', directory: resolvedDirectory });
-            aliases.push({ prefix: 'extensions/third-party', directory: resolvedDirectory });
-            aliases.push({ prefix: 'third-party', directory: resolvedDirectory });
+        if (!match && resolvedDirectory === globalExtensionsPath) {
+            aliases.push({ prefix: 'public/scripts/extensions/third-party', directory: resolvedDirectory, match: null });
+            aliases.push({ prefix: 'scripts/extensions/third-party', directory: resolvedDirectory, match: null });
+            aliases.push({ prefix: 'extensions/third-party', directory: resolvedDirectory, match: null });
+            aliases.push({ prefix: 'third-party', directory: resolvedDirectory, match: null });
         }
+    };
+
+    for (const directory of allowedDirectories) {
+        addDirectoryAliases(directory, null);
+    }
+
+    for (const { directory, match } of filteredDirectories) {
+        addDirectoryAliases(directory, match);
     }
 
     const deduplicated = new Map();
@@ -315,7 +355,7 @@ function buildRestoreDirectoryAliases(rootPath, allowedDirectories) {
     return [...deduplicated.values()];
 }
 
-function resolveAllowedRestorePath(normalizedEntryPath, rootPath, allowedFiles, allowedDirectories, directoryAliases = []) {
+function resolveAllowedRestorePath(normalizedEntryPath, rootPath, allowedFiles, allowedDirectories, directoryAliases = [], filteredDirectories = []) {
     const parts = normalizedEntryPath.split('/').filter(Boolean);
     const candidates = [];
 
@@ -352,6 +392,15 @@ function resolveAllowedRestorePath(normalizedEntryPath, rootPath, allowedFiles, 
             }
         }
 
+        for (const { directory, match } of filteredDirectories) {
+            if (resolved.startsWith(directory + path.sep)) {
+                const relPosix = toPosixRelativePath(directory, resolved);
+                if (relPosix && match(relPosix)) {
+                    return resolved;
+                }
+            }
+        }
+
         for (const alias of directoryAliases) {
             if (!candidate.startsWith(`${alias.prefix}/`)) {
                 continue;
@@ -359,6 +408,10 @@ function resolveAllowedRestorePath(normalizedEntryPath, rootPath, allowedFiles, 
 
             const suffix = candidate.slice(alias.prefix.length + 1);
             if (!suffix) {
+                continue;
+            }
+
+            if (typeof alias.match === 'function' && !alias.match(suffix)) {
                 continue;
             }
 
@@ -401,6 +454,10 @@ function buildRestoreCategoryTargets(directories, selection, options = {}) {
             name: category,
             files: new Set(categoryTargets.files.map(file => path.resolve(file))),
             directories: categoryTargets.directories.map(directory => path.resolve(directory)),
+            filteredDirectories: (categoryTargets.filteredDirectories || []).map(({ directory, match }) => ({
+                directory: path.resolve(directory),
+                match,
+            })),
         });
     }
     return categories;
@@ -417,12 +474,43 @@ function resolveRestoreCategoryByTargetPath(targetPath, categoryTargets) {
                 return category.name;
             }
         }
+
+        for (const { directory, match } of (category.filteredDirectories || [])) {
+            if (targetPath.startsWith(directory + path.sep)) {
+                const relPosix = toPosixRelativePath(directory, targetPath);
+                if (relPosix && match(relPosix)) {
+                    return category.name;
+                }
+            }
+        }
     }
 
     return '';
 }
 
-async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, targetDirectories, categoryTargets, onProgress = null) {
+async function collectFilteredFilesForSnapshot(rootDirectory, match) {
+    /** @type {string[]} */
+    const matchedFiles = [];
+    const walk = async (currentDir, relPrefix) => {
+        const entries = await fsPromises.readdir(currentDir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (entry.isSymbolicLink() || isStagingEntryName(entry.name)) {
+                continue;
+            }
+            const fullPath = path.join(currentDir, entry.name);
+            const relPosixPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+                await walk(fullPath, relPosixPath);
+            } else if (entry.isFile() && match(relPosixPath)) {
+                matchedFiles.push(fullPath);
+            }
+        }
+    };
+    await walk(rootDirectory, '');
+    return matchedFiles;
+}
+
+async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, targetDirectories, targetFilteredDirectories, categoryTargets, onProgress = null) {
     /** @type {Map<string, { targetPath: string, category: string }>} */
     const targetByNormalizedEntry = new Map();
     const categoryStats = Object.fromEntries(
@@ -444,7 +532,10 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
     };
     /** @type {object|null} Parsed contents of `_engine_meta.json`, or null if the archive has no engine dump. */
     let engineMeta = null;
-    const directoryAliases = buildRestoreDirectoryAliases(targetRoot, targetDirectories);
+    const directoryAliases = buildRestoreDirectoryAliases(targetRoot, targetDirectories, targetFilteredDirectories);
+    const extensionRoots = categoryTargets
+        .filter(c => c.name === 'extensions' || c.name === 'globalExtensions')
+        .flatMap(c => c.directories);
     const reportAnalyzeProgress = typeof onProgress === 'function'
         ? (entryCount) => {
             try { onProgress({ phase: 'analyze', current: report.totalEntries, total: entryCount }); } catch { /* sink errors ignored */ }
@@ -468,6 +559,7 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                 }
                 finished = true;
                 if (error) {
+                    try { zipfile.close(); } catch { /* already closed */ }
                     reject(error);
                 } else {
                     resolve();
@@ -549,9 +641,74 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                         return;
                     }
 
-                    report.fileEntries += 1;
-                    const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases);
+                    const commitTargetableEntry = (targetPath, category, extra = {}) => {
+                        report.fileEntries += 1;
+                        targetByNormalizedEntry.set(normalized, { targetPath, category, ...extra });
+                        report.targetableEntries += 1;
+                        if (category && report.categoryStats[category]) {
+                            report.categoryStats[category].targetableEntries += 1;
+                        }
+                        const now = Date.now();
+                        if (now - lastProgressAt >= 200) {
+                            lastProgressAt = now;
+                            reportAnalyzeProgress(entryCount);
+                        }
+                        zipfile.readEntry();
+                    };
+
+                    if (hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) {
+                        if (hasNonCanonicalGitSegment(entry.fileName) || hasNonCanonicalGitSegment(normalized)) {
+                            report.rejectedEntries += 1;
+                            addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                            zipfile.readEntry();
+                            return;
+                        }
+
+                        const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases, targetFilteredDirectories);
+                        const category = targetPath ? resolveRestoreCategoryByTargetPath(targetPath, categoryTargets) : '';
+                        const extRoot = targetPath && (category === 'extensions' || category === 'globalExtensions')
+                            ? extensionRoots.find(root => targetPath.startsWith(root + path.sep))
+                            : null;
+                        const relWithinExtRoot = extRoot ? toPosixRelativePath(extRoot, targetPath) : '';
+                        const gitMeta = relWithinExtRoot ? classifyExtensionGitPath(relWithinExtRoot) : { kind: 'reject' };
+
+                        if (!targetPath || !extRoot || gitMeta.kind === 'reject' || gitMeta.kind === 'normal') {
+                            report.rejectedEntries += 1;
+                            addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                            zipfile.readEntry();
+                            return;
+                        }
+
+                        if (gitMeta.kind === 'binary') {
+                            commitTargetableEntry(targetPath, category, { gitMeta });
+                            return;
+                        }
+
+                        zipfile.openReadStream(entry, async (streamErr, readStream) => {
+                            if (streamErr) {
+                                finish(streamErr);
+                                return;
+                            }
+                            try {
+                                const rawText = await readStreamUtf8(readStream);
+                                const sanitizedContent = sanitizeGitEntryContent(gitMeta.kind, rawText, gitMeta.gitRelPath);
+                                if (sanitizedContent === null) {
+                                    report.rejectedEntries += 1;
+                                    addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                                    zipfile.readEntry();
+                                    return;
+                                }
+                                commitTargetableEntry(targetPath, category, { gitMeta, sanitizedContent });
+                            } catch (sanitizeErr) {
+                                finish(sanitizeErr);
+                            }
+                        });
+                        return;
+                    }
+
+                    const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases, targetFilteredDirectories);
                     if (!targetPath) {
+                        report.fileEntries += 1;
                         report.skippedEntries += 1;
                         addRestoreReportSample(report, normalized, 'path_not_in_selected_categories');
                         zipfile.readEntry();
@@ -559,17 +716,7 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                     }
 
                     const category = resolveRestoreCategoryByTargetPath(targetPath, categoryTargets);
-                    targetByNormalizedEntry.set(normalized, { targetPath, category });
-                    report.targetableEntries += 1;
-                    if (category && report.categoryStats[category]) {
-                        report.categoryStats[category].targetableEntries += 1;
-                    }
-                    const now = Date.now();
-                    if (now - lastProgressAt >= 200) {
-                        lastProgressAt = now;
-                        reportAnalyzeProgress(entryCount);
-                    }
-                    zipfile.readEntry();
+                    commitTargetableEntry(targetPath, category);
                 } catch (error) {
                     finish(error);
                 }
@@ -587,8 +734,103 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
     return { targetByNormalizedEntry, report, engineMeta };
 }
 
+const DIRECTORY_RENAME_IN_PLACE_CODES = new Set(['EBUSY', 'EXDEV', 'EACCES', 'EPERM', 'EROFS']);
+
+async function isDirectoryRequiringInPlaceSnapshot(directoryPath) {
+    let targetStat;
+    try {
+        targetStat = await fsPromises.lstat(directoryPath);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return { exists: false, inPlace: false };
+        }
+        throw error;
+    }
+
+    if (targetStat.isSymbolicLink()) {
+        const resolvedStat = await fsPromises.stat(directoryPath);
+        if (!resolvedStat.isDirectory()) {
+            throw new Error(`Expected directory at restore target: ${directoryPath}`);
+        }
+        return { exists: true, inPlace: true };
+    }
+
+    if (!targetStat.isDirectory()) {
+        throw new Error(`Expected directory at restore target: ${directoryPath}`);
+    }
+
+    const parentStat = await fsPromises.stat(path.dirname(directoryPath));
+    // Different device IDs confirm a mount boundary where rename(2) to a
+    // sibling cannot succeed. Same-filesystem bind mounts share st_dev and
+    // are handled via DIRECTORY_RENAME_IN_PLACE_CODES when rename fails.
+    return { exists: true, inPlace: targetStat.dev !== parentStat.dev };
+}
+
+async function snapshotDirectoryContentsInPlace(directoryPath, inPlaceSnapshotName, snapshots) {
+    const existingEntries = await fsPromises.readdir(directoryPath);
+    if (existingEntries.length === 0) {
+        snapshots.push({
+            type: 'directory-contents',
+            original: directoryPath,
+            snapshot: null,
+            snapshotName: null,
+            complete: true,
+        });
+        return;
+    }
+
+    const snapshotDir = path.join(directoryPath, inPlaceSnapshotName);
+    await fsPromises.mkdir(snapshotDir);
+    const record = {
+        type: 'directory-contents',
+        original: directoryPath,
+        snapshot: snapshotDir,
+        snapshotName: inPlaceSnapshotName,
+        complete: false,
+    };
+    snapshots.push(record);
+
+    for (const entryName of existingEntries) {
+        await fsPromises.rename(
+            path.join(directoryPath, entryName),
+            path.join(snapshotDir, entryName),
+        );
+    }
+    record.complete = true;
+}
+
+async function snapshotDirectoryForOverwrite(directoryPath, snapshotSuffix, inPlaceSnapshotName, snapshots) {
+    const { exists, inPlace } = await isDirectoryRequiringInPlaceSnapshot(directoryPath);
+    if (!exists) {
+        snapshots.push({ type: 'created', original: directoryPath, snapshot: null });
+        ensureDirectory(directoryPath);
+        return;
+    }
+
+    if (inPlace) {
+        await snapshotDirectoryContentsInPlace(directoryPath, inPlaceSnapshotName, snapshots);
+        return;
+    }
+
+    const snapshot = directoryPath + snapshotSuffix;
+    try {
+        await fsPromises.rename(directoryPath, snapshot);
+    } catch (error) {
+        if (DIRECTORY_RENAME_IN_PLACE_CODES.has(error?.code)) {
+            await snapshotDirectoryContentsInPlace(directoryPath, inPlaceSnapshotName, snapshots);
+            return;
+        }
+        throw error;
+    }
+    snapshots.push({ type: 'directory', original: directoryPath, snapshot });
+    ensureDirectory(directoryPath);
+}
+
 async function discardRestoreSnapshots(snapshots) {
     await Promise.all(snapshots.map(async (snap) => {
+        if (snap.type === 'created' || !snap.snapshot) {
+            return;
+        }
         try {
             if (snap.type === 'file') {
                 await fsPromises.rm(snap.snapshot, { force: true });
@@ -601,8 +843,93 @@ async function discardRestoreSnapshots(snapshots) {
     }));
 }
 
+async function rollbackDirectoryContentsSnapshot(snap) {
+    let partialCleanFailed = false;
+
+    // Only clear live entries when snapshotting finished for this directory.
+    // If snapshotting aborted mid-way (complete === false), unmoved entries
+    // in snap.original are still the user's untouched pre-restore data.
+    if (snap.complete) {
+        let liveEntries = [];
+        try {
+            liveEntries = await fsPromises.readdir(snap.original);
+        } catch (error) {
+            console.error(`Failed to list partial restore directory ${snap.original} during rollback:`, error);
+            return snap;
+        }
+
+        for (const entryName of liveEntries) {
+            if (snap.snapshotName && entryName === snap.snapshotName) {
+                continue;
+            }
+            try {
+                await fsPromises.rm(path.join(snap.original, entryName), { recursive: true, force: true });
+            } catch (error) {
+                console.error(`Failed to remove partial restore entry ${path.join(snap.original, entryName)} during rollback:`, error);
+                partialCleanFailed = true;
+            }
+        }
+    }
+
+    if (!snap.snapshot) {
+        return partialCleanFailed ? snap : null;
+    }
+
+    let snapshotEntries = [];
+    try {
+        snapshotEntries = await fsPromises.readdir(snap.snapshot);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return partialCleanFailed ? { ...snap, snapshot: null } : null;
+        }
+        console.error(`Failed to list snapshot directory ${snap.snapshot} during rollback:`, error);
+        return snap;
+    }
+
+    let restoreEntryFailed = false;
+    for (const entryName of snapshotEntries) {
+        try {
+            await fsPromises.rename(
+                path.join(snap.snapshot, entryName),
+                path.join(snap.original, entryName),
+            );
+        } catch (error) {
+            console.error(`Failed to roll back snapshot entry ${path.join(snap.snapshot, entryName)} -> ${path.join(snap.original, entryName)}:`, error);
+            restoreEntryFailed = true;
+        }
+    }
+
+    if (restoreEntryFailed) {
+        return snap;
+    }
+
+    try {
+        await fsPromises.rmdir(snap.snapshot);
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            console.warn(`Failed to remove empty restore snapshot directory ${snap.snapshot}:`, error);
+        }
+    }
+
+    return partialCleanFailed ? { ...snap, snapshot: null } : null;
+}
+
 async function rollbackRestoreSnapshots(snapshots) {
     const results = await Promise.all(snapshots.map(async (snap) => {
+        if (snap.type === 'created') {
+            try {
+                await fsPromises.rm(snap.original, { recursive: true, force: true });
+                return null;
+            } catch (error) {
+                console.error(`Failed to remove newly created restore target ${snap.original} during rollback:`, error);
+                return snap;
+            }
+        }
+
+        if (snap.type === 'directory-contents') {
+            return rollbackDirectoryContentsSnapshot(snap);
+        }
+
         try {
             if (snap.type === 'file') {
                 await fsPromises.rm(snap.original, { force: true });
@@ -622,6 +949,61 @@ async function rollbackRestoreSnapshots(snapshots) {
         }
     }));
     return results.filter((snap) => snap !== null);
+}
+
+async function restoreEngineDumpEntry(uploadPath, engine, handle) {
+    await new Promise((resolve, reject) => {
+        yauzl.open(uploadPath, { lazyEntries: true, decodeStrings: true }, (openError, zipfile) => {
+            if (openError) {
+                reject(openError);
+                return;
+            }
+            let settled = false;
+            const finish = (error) => {
+                if (settled) return;
+                settled = true;
+                try { zipfile.close(); } catch { /* already closed */ }
+                if (error) reject(error);
+                else resolve();
+            };
+            zipfile.readEntry();
+            zipfile.on('entry', (entry) => {
+                if (entry.fileName !== ENGINE_DUMP_ENTRY) {
+                    zipfile.readEntry();
+                    return;
+                }
+                zipfile.openReadStream(entry, async (streamError, readStream) => {
+                    if (streamError) {
+                        finish(streamError);
+                        return;
+                    }
+                    if (settled) {
+                        if (!readStream.destroyed) {
+                            readStream.on('error', () => {});
+                            readStream.destroy();
+                        }
+                        return;
+                    }
+                    try {
+                        await engine.restoreUser(handle, readStream);
+                        if (!readStream.destroyed && !readStream.readableEnded) {
+                            readStream.on('error', () => {});
+                            readStream.destroy();
+                        }
+                        finish();
+                    } catch (error) {
+                        if (!readStream.destroyed) {
+                            readStream.on('error', () => {});
+                            readStream.destroy();
+                        }
+                        finish(error);
+                    }
+                });
+            });
+            zipfile.on('end', () => finish(new RestoreDumpInvalidError(`backup archive is missing ${ENGINE_DUMP_ENTRY}`)));
+            zipfile.on('error', finish);
+        });
+    });
 }
 
 async function restoreUserBackupArchive(uploadPath, directories, selection, mode, options = {}) {
@@ -652,14 +1034,19 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
     const targetRoot = path.resolve(directories.root);
     const targetDirectories = backupTargets.directories.map(dir => path.resolve(dir));
     const targetFiles = new Set(backupTargets.files.map(file => path.resolve(file)));
+    const targetFilteredDirectories = (backupTargets.filteredDirectories || []).map(({ directory, match, allMatched }) => ({
+        directory: path.resolve(directory),
+        match,
+        allMatched: Boolean(allMatched),
+    }));
 
-    if (targetDirectories.length === 0 && targetFiles.size === 0) {
+    if (targetDirectories.length === 0 && targetFiles.size === 0 && targetFilteredDirectories.length === 0) {
         throw new Error('At least one restore category must be selected.');
     }
 
     const categoryTargets = buildRestoreCategoryTargets(directories, selection, options);
     const tAnalyze = Date.now();
-    const analysis = await analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, targetDirectories, categoryTargets, reportProgress);
+    const analysis = await analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, targetDirectories, targetFilteredDirectories, categoryTargets, reportProgress);
     const analyzeMs = Date.now() - tAnalyze;
 
     // When the archive carries an engine dump, validate that the
@@ -701,23 +1088,35 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
             preflight: analysis.report,
         };
     }
-    // Note: the legacy-fs-on-db-server path now goes through crossModeRestore
-    // above (synthesized engineMeta = fs). The `RestoreLegacyFsOnDbModeError`
-    // type is kept exported for defensive backward compat with consumers that
-    // still match on it, but the throw site has been removed.
+    const selectsEngineCategories = Object.values(selectionToRunnerCategories(selection)).some(Boolean);
+    const willRestoreEngineDump = Boolean(analysis.engineMeta && currentEngine.kind !== 'fs' && selectsEngineCategories);
 
-    if (mode === 'overwrite' && analysis.report.targetableEntries === 0 && !analysis.engineMeta) {
+    if (willRestoreEngineDump) {
+        if (analysis.report.engineDumpEntries > 1) {
+            throw new RestoreDumpInvalidError(`backup archive contains multiple ${ENGINE_DUMP_ENTRY} entries`);
+        }
+        if (analysis.report.engineDumpEntries === 0) {
+            throw new RestoreDumpInvalidError(`backup archive is missing ${ENGINE_DUMP_ENTRY}`);
+        }
+    }
+
+    if (mode === 'overwrite' && analysis.report.targetableEntries === 0 && !willRestoreEngineDump) {
         throw new Error('Archive does not match selected restore categories. Overwrite was cancelled to protect existing data.');
     }
 
-    /** @type {{type: 'file'|'directory', original: string, snapshot: string}[]} */
+    /** @type {{type: 'file'|'directory'|'directory-contents'|'created', original: string, snapshot?: string|null, snapshotName?: string|null, complete?: boolean}[]} */
     const snapshots = [];
+    const snapshotId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const snapshotSuffix = `.restore-snapshot-${snapshotId}`;
+    const inPlaceSnapshotName = `${STAGING_PREFIX}replaced-restore-snapshot-${snapshotId}`;
     let snapshotMs = 0;
+
+    const snapshottedFilteredFiles = new Set();
+    const partialFilteredDirectories = targetFilteredDirectories.filter((entry) => !entry.allMatched);
 
     if (mode === 'overwrite') {
         const tSnap = Date.now();
-        const snapshotSuffix = `.restore-snapshot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-        const snapshotTotal = targetFiles.size + targetDirectories.length;
+        const snapshotTotal = targetFiles.size + targetDirectories.length + targetFilteredDirectories.length;
         let snapshotCurrent = 0;
         reportProgress({ phase: 'snapshot', current: 0, total: snapshotTotal });
 
@@ -725,6 +1124,7 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
             for (const filePath of targetFiles) {
                 snapshotCurrent += 1;
                 if (!fs.existsSync(filePath)) {
+                    snapshots.push({ type: 'created', original: filePath, snapshot: null });
                     reportProgress({ phase: 'snapshot', current: snapshotCurrent, total: snapshotTotal });
                     continue;
                 }
@@ -734,21 +1134,32 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                 reportProgress({ phase: 'snapshot', current: snapshotCurrent, total: snapshotTotal });
             }
 
-            for (const directoryPath of targetDirectories) {
+            for (const { directory: directoryPath, match, allMatched } of [
+                ...targetDirectories.map((directory) => ({ directory, match: null, allMatched: true })),
+                ...targetFilteredDirectories,
+            ]) {
                 snapshotCurrent += 1;
-                if (fs.existsSync(directoryPath)) {
-                    const snapshot = directoryPath + snapshotSuffix;
-                    await fsPromises.rename(directoryPath, snapshot);
-                    snapshots.push({ type: 'directory', original: directoryPath, snapshot });
+                if (allMatched) {
+                    await snapshotDirectoryForOverwrite(directoryPath, snapshotSuffix, inPlaceSnapshotName, snapshots);
+                } else if (fs.existsSync(directoryPath)) {
+                    const matchedFiles = await collectFilteredFilesForSnapshot(directoryPath, match);
+                    for (const filePath of matchedFiles) {
+                        const snapshot = filePath + snapshotSuffix;
+                        await fsPromises.rename(filePath, snapshot);
+                        snapshots.push({ type: 'file', original: filePath, snapshot });
+                        snapshottedFilteredFiles.add(filePath);
+                    }
+                } else {
+                    snapshots.push({ type: 'created', original: directoryPath, snapshot: null });
+                    ensureDirectory(directoryPath);
                 }
-                ensureDirectory(directoryPath);
                 reportProgress({ phase: 'snapshot', current: snapshotCurrent, total: snapshotTotal });
             }
         } catch (snapshotError) {
             const orphaned = await rollbackRestoreSnapshots(snapshots);
             const baseMessage = snapshotError instanceof Error ? snapshotError.message : String(snapshotError);
             if (orphaned.length > 0) {
-                const paths = orphaned.map(snap => snap.snapshot).join(', ');
+                const paths = orphaned.map(snap => snap.snapshot ?? snap.original).join(', ');
                 throw new Error(`Failed to snapshot existing data before overwrite: ${baseMessage}. Manual recovery required for: ${paths}`);
             }
             throw new Error(`Failed to snapshot existing data before overwrite: ${baseMessage}`);
@@ -778,6 +1189,7 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
         lastExtractProgressAt = now;
         reportProgress({ phase: 'extract', current: result.restoredCount + result.failedCount, total: extractTotal });
     };
+    const touchedMergeTargets = new Set();
     try {
         await new Promise((resolve, reject) => {
             yauzl.open(uploadPath, { lazyEntries: true, decodeStrings: true }, (openError, zipfile) => {
@@ -793,6 +1205,7 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                     }
                     finished = true;
                     if (error) {
+                        try { zipfile.close(); } catch { /* already closed */ }
                         reject(error);
                     } else {
                         resolve();
@@ -803,36 +1216,13 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
 
                 zipfile.on('entry', (entry) => {
                     (async () => {
-                        // Engine sentinel entries (spec §5.2). _engine_meta.json
-                        // was already consumed during analyze for kind
-                        // validation, so skip it on disk. _engine_dump.bin is
-                        // routed to engine.restoreUser(handle, stream) and
-                        // never lands as a file under the user's data root —
-                        // it's the opaque payload the engine ingests itself.
-                        if (entry.fileName === ENGINE_META_ENTRY) {
+                        // Engine sentinel entries never land on disk.
+                        // _engine_meta.json was consumed during analyze;
+                        // _engine_dump.bin is ingested atomically after FS
+                        // extraction succeeds so an FS failure never leaves
+                        // the DB overwritten.
+                        if (entry.fileName === ENGINE_META_ENTRY || entry.fileName === ENGINE_DUMP_ENTRY) {
                             zipfile.readEntry();
-                            return;
-                        }
-                        if (entry.fileName === ENGINE_DUMP_ENTRY) {
-                            if (!analysis.engineMeta) {
-                                // Defensive: dump without meta is a malformed
-                                // archive — discard the bytes and move on
-                                // rather than risk a half-restore.
-                                zipfile.readEntry();
-                                return;
-                            }
-                            zipfile.openReadStream(entry, async (streamError, readStream) => {
-                                if (streamError) {
-                                    finish(streamError);
-                                    return;
-                                }
-                                try {
-                                    await currentEngine.restoreUser(handle, readStream);
-                                    zipfile.readEntry();
-                                } catch (error) {
-                                    finish(error);
-                                }
-                            });
                             return;
                         }
 
@@ -859,8 +1249,78 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                             return;
                         }
 
+                        if ((hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) && !targetMapping.gitMeta) {
+                            zipfile.readEntry();
+                            return;
+                        }
+
                         const targetPath = targetMapping.targetPath;
                         ensureDirectory(path.dirname(targetPath));
+
+                        if (mode === 'overwrite'
+                            && partialFilteredDirectories.length > 0
+                            && !snapshottedFilteredFiles.has(targetPath)
+                            && !touchedMergeTargets.has(targetPath)
+                            && partialFilteredDirectories.some(({ directory }) => targetPath.startsWith(directory + path.sep))) {
+                            touchedMergeTargets.add(targetPath);
+                            snapshots.push({ type: 'created', original: targetPath });
+                        }
+
+                        // In merge mode when a DB restore follows, record an undo
+                        // snapshot for each touched FS file so an invalid DB dump
+                        // or mid-extract failure rolls back FS mutations cleanly.
+                        if (mode !== 'overwrite' && willRestoreEngineDump && !touchedMergeTargets.has(targetPath)) {
+                            touchedMergeTargets.add(targetPath);
+                            let stat = null;
+                            try {
+                                stat = await fsPromises.lstat(targetPath);
+                            } catch (statErr) {
+                                if (statErr?.code !== 'ENOENT') throw statErr;
+                            }
+                            if (!stat) {
+                                snapshots.push({ type: 'created', original: targetPath });
+                            } else if (stat.isFile() || stat.isSymbolicLink()) {
+                                const snapshot = targetPath + snapshotSuffix;
+                                await fsPromises.rename(targetPath, snapshot);
+                                snapshots.push({ type: 'file', original: targetPath, snapshot });
+                            }
+                        }
+
+                        const finalizeWrittenEntry = async () => {
+                            const zipLastModified = typeof entry.getLastModDate === 'function'
+                                ? entry.getLastModDate()
+                                : null;
+                            if (zipLastModified instanceof Date && !Number.isNaN(zipLastModified.getTime())) {
+                                try {
+                                    await fsPromises.utimes(targetPath, zipLastModified, zipLastModified);
+                                } catch {
+                                    // Non-fatal: keep restored content even if timestamp restore fails.
+                                }
+                            }
+                            result.restoredCount += 1;
+                            if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
+                                result.preflight.categoryStats[targetMapping.category].restoredEntries += 1;
+                            }
+                            reportExtractProgress(false);
+                            zipfile.readEntry();
+                        };
+
+                        if (typeof targetMapping.sanitizedContent === 'string') {
+                            try {
+                                await fsPromises.chmod(targetPath, 0o644).catch(() => {});
+                                await fsPromises.writeFile(targetPath, targetMapping.sanitizedContent, { encoding: 'utf8', mode: 0o644 });
+                                await finalizeWrittenEntry();
+                            } catch (error) {
+                                result.failedCount += 1;
+                                if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
+                                    result.preflight.categoryStats[targetMapping.category].failedEntries += 1;
+                                }
+                                addRestoreReportSample(result.preflight, normalized, `write_failed:${error instanceof Error ? error.message : String(error)}`);
+                                reportExtractProgress(true);
+                                finish(error);
+                            }
+                            return;
+                        }
 
                         zipfile.openReadStream(entry, async (streamError, readStream) => {
                             if (streamError) {
@@ -871,23 +1331,12 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                             try {
                                 await fsPromises.chmod(targetPath, 0o644).catch(() => {});
                                 await pipeline(readStream, fs.createWriteStream(targetPath, { mode: 0o644 }));
-                                const zipLastModified = typeof entry.getLastModDate === 'function'
-                                    ? entry.getLastModDate()
-                                    : null;
-                                if (zipLastModified instanceof Date && !Number.isNaN(zipLastModified.getTime())) {
-                                    try {
-                                        await fsPromises.utimes(targetPath, zipLastModified, zipLastModified);
-                                    } catch {
-                                        // Non-fatal: keep restored content even if timestamp restore fails.
-                                    }
-                                }
-                                result.restoredCount += 1;
-                                if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
-                                    result.preflight.categoryStats[targetMapping.category].restoredEntries += 1;
-                                }
-                                reportExtractProgress(false);
-                                zipfile.readEntry();
+                                await finalizeWrittenEntry();
                             } catch (error) {
+                                if (!readStream.destroyed) {
+                                    readStream.on('error', () => {});
+                                    readStream.destroy();
+                                }
                                 result.failedCount += 1;
                                 if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
                                     result.preflight.categoryStats[targetMapping.category].failedEntries += 1;
@@ -908,9 +1357,18 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
         extractMs = Date.now() - tExtract;
         reportExtractProgress(true);
 
-        if (mode === 'overwrite') {
+        // Commit the DB dump only after FS snapshot and extraction succeeded.
+        // Engine-side restoreUser is atomic; any failure rolls back FS
+        // snapshots/undo entries in the catch block below.
+        if (willRestoreEngineDump) {
+            await restoreEngineDumpEntry(uploadPath, currentEngine, handle);
+        }
+
+        if (snapshots.length > 0) {
             const tDiscard = Date.now();
-            reportProgress({ phase: 'finalize' });
+            if (mode === 'overwrite') {
+                reportProgress({ phase: 'finalize' });
+            }
             await discardRestoreSnapshots(snapshots);
             discardMs = Date.now() - tDiscard;
         }
@@ -918,14 +1376,16 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
         extractMs = Date.now() - tExtract;
         const totalMs = Date.now() - restoreStart;
         console.warn(`[user-backup] Restore failed after ${totalMs}ms (analyze=${analyzeMs}ms snapshot=${snapshotMs}ms extract=${extractMs}ms): ${extractError?.message || extractError}`);
-        if (mode === 'overwrite' && snapshots.length > 0) {
+        if (snapshots.length > 0) {
             const orphaned = await rollbackRestoreSnapshots(snapshots);
             const baseMessage = extractError instanceof Error ? extractError.message : String(extractError);
             if (orphaned.length > 0) {
-                const paths = orphaned.map(snap => snap.snapshot).join(', ');
-                throw new Error(`Restore failed; previous data partially rolled back from snapshot. Manual recovery required for: ${paths}. Original error: ${baseMessage}`);
+                const paths = orphaned.map(snap => snap.snapshot ?? snap.original).join(', ');
+                throw new Error(`Restore failed; previous data partially rolled back from snapshot. Manual recovery required for: ${paths}. Original error: ${baseMessage}`, { cause: extractError });
             }
-            throw new Error(`Restore failed; previous data restored from snapshot. Original error: ${baseMessage}`);
+            if (mode === 'overwrite') {
+                throw new Error(`Restore failed; previous data restored from snapshot. Original error: ${baseMessage}`, { cause: extractError });
+            }
         }
         throw extractError;
     }
@@ -1114,7 +1574,7 @@ router.post('/backup', async (request, response) => {
 
         const handle = request.body.handle;
 
-        if (!handle) {
+        if (!handle || typeof handle !== 'string') {
             console.warn('Backup failed: Missing required fields');
             return response.status(400).json({ error: 'Missing required fields' });
         }
@@ -1122,6 +1582,11 @@ router.post('/backup', async (request, response) => {
         if (handle !== request.user.profile.handle && !request.user.profile.admin) {
             console.error('Backup failed: Unauthorized');
             return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        if (handle !== request.user.profile.handle && !(await storage.getItem(toKey(handle)))) {
+            console.warn('Backup failed: User not found');
+            return response.status(404).json({ error: 'User not found' });
         }
 
         const isAdminUser = Boolean(request.user?.profile?.admin);
@@ -1138,15 +1603,26 @@ router.post('/backup', async (request, response) => {
     }
 });
 
+function buildCallerOwner(request) {
+    return {
+        getCurrentProfile: async () => (await storage.getItem(toKey(request.user.profile.handle))) ?? request.user.profile,
+    };
+}
+
 router.post('/lan-migration/offer', async (request, response) => {
     try {
-        const handle = String(request.body?.handle || '').trim();
+        const rawHandle = request.body?.handle;
+        const handle = typeof rawHandle === 'string' ? rawHandle.trim() : '';
         if (!handle) {
             return response.status(400).json({ error: 'Missing required fields' });
         }
 
         if (handle !== request.user.profile.handle && !request.user.profile.admin) {
             return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        if (handle !== request.user.profile.handle && !(await storage.getItem(toKey(handle)))) {
+            return response.status(404).json({ error: 'User not found' });
         }
 
         const isAdminUser = Boolean(request.user?.profile?.admin);
@@ -1163,9 +1639,85 @@ router.post('/lan-migration/offer', async (request, response) => {
         });
         const baseUrl = trimTrailingSlash(getRequestBaseUrl(request));
         const url = `${baseUrl}${LAN_MIGRATION_PATH_PREFIX}${token}`;
-        return response.json({ url, expiresAt });
+
+        const callerOwner = buildCallerOwner(request);
+        const permitted = await isPrivateSyncPermitted(callerOwner);
+        const cliArgs = globalThis.COMMAND_LINE_ARGS;
+        const candidateDetails = buildLanUrlCandidateDetails(baseUrl, cliArgs, undefined, {
+            managed: !cliArgs?.listen && permitted,
+        });
+        const candidateBaseUrls = candidateDetails.map(detail => detail.url);
+
+        if (!cliArgs?.listen && permitted) {
+            const topAuto = candidateDetails.find(detail => detail.autoSelect);
+            await managedLanListener.registerMigrationHold({
+                token,
+                callerHandle: request.user.profile.handle,
+                targetHandle: handle,
+                address: topAuto?.address ?? null,
+                ttlMs: LAN_MIGRATION_OFFER_TTL_MS,
+            });
+        }
+
+        const lanListener = await managedLanListener.getStatusForOwner(callerOwner);
+        return response.json({
+            url,
+            token,
+            expiresAt,
+            candidateBaseUrls,
+            candidateDetails,
+            lanListener,
+        });
     } catch (error) {
         console.error('LAN migration offer failed', error);
+        return response.sendStatus(500);
+    }
+});
+
+router.post('/lan-migration/address', async (request, response) => {
+    try {
+        if (!request.user?.profile?.handle) {
+            return response.status(401).json({ error: 'Auth required' });
+        }
+
+        const rawToken = request.body?.token;
+        const token = typeof rawToken === 'string' ? rawToken.trim().toLowerCase() : '';
+        if (!token) {
+            return response.status(400).json({ error: 'Migration token is required', code: 'INVALID_TOKEN' });
+        }
+
+        const rawAddress = request.body?.address;
+        if (rawAddress !== null && typeof rawAddress !== 'string') {
+            return response.status(400).json({ error: 'Address must be a string or null', code: 'INVALID_LAN_ADDRESS' });
+        }
+
+        const callerOwner = buildCallerOwner(request);
+        if (!(await isPrivateSyncPermitted(callerOwner))) {
+            return response.status(403).json({
+                error: 'Outbound sync to private addresses is disabled for this account',
+                code: 'SYNC_PRIVATE_ADDRESS',
+            });
+        }
+
+        const callerProfile = await callerOwner.getCurrentProfile();
+        const isAdminUser = Boolean(callerProfile?.admin);
+        const result = await managedLanListener.selectMigrationHoldAddress({
+            token,
+            callerHandle: request.user.profile.handle,
+            isAdmin: isAdminUser,
+            address: rawAddress,
+        });
+        if (!result?.ok) {
+            const status = Number.isInteger(result?.status) ? result.status : 400;
+            return response.status(status).json({
+                code: result?.code || 'INVALID_LAN_ADDRESS',
+                error: result?.error || 'Could not select migration listener address',
+            });
+        }
+
+        return response.json({ lanListener: result.status });
+    } catch (error) {
+        console.error('LAN migration address selection failed', error);
         return response.sendStatus(500);
     }
 });
@@ -1204,12 +1756,16 @@ async function loadRestoreUploadSession(request, response, { requireArchive = fa
 
 router.post('/restore-backup/uploads', async (request, response) => {
     try {
-        const handle = String(request.body?.handle || '').trim();
+        const rawHandle = request.body?.handle;
+        const handle = typeof rawHandle === 'string' ? rawHandle.trim() : '';
         if (!handle) {
             return response.status(400).json({ error: 'Missing required fields' });
         }
         if (handle !== request.user.profile.handle && !request.user.profile.admin) {
             return response.status(403).json({ error: 'Unauthorized' });
+        }
+        if (handle !== request.user.profile.handle && !(await storage.getItem(toKey(handle)))) {
+            return response.status(404).json({ error: 'User not found' });
         }
         const fileName = String(request.body?.fileName || '');
         if (!fileName.toLowerCase().endsWith('.zip')) {
@@ -1364,6 +1920,7 @@ function readEngineMetaFromZip(zipPath) {
             zipfile.on('error', (err) => {
                 if (settled) return;
                 settled = true;
+                try { zipfile.close(); } catch { /* already closed */ }
                 reject(err);
             });
         });
@@ -1411,7 +1968,7 @@ router.post('/restore-backup', async (request, response) => {
 
     try {
         const handle = request.body.handle;
-        if (!handle) {
+        if (!handle || typeof handle !== 'string') {
             console.warn('Restore failed: Missing required fields');
             return response.status(400).json({ error: 'Missing required fields' });
         }
@@ -1419,6 +1976,11 @@ router.post('/restore-backup', async (request, response) => {
         if (handle !== request.user.profile.handle && !request.user.profile.admin) {
             console.error('Restore failed: Unauthorized');
             return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        if (handle !== request.user.profile.handle && !(await storage.getItem(toKey(handle)))) {
+            console.warn('Restore failed: User not found');
+            return response.status(404).json({ error: 'User not found' });
         }
 
         session = await loadRestoreUploadSession(request, response, { requireArchive: true });
@@ -1452,7 +2014,8 @@ router.post('/restore-backup', async (request, response) => {
                 scratchCreds,
             },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({ handle, directories });
+        invalidateLegacyThemeMigration(handle);
 
         const payload = { mode, ...restoreResult };
         if (stream) {
@@ -1495,8 +2058,7 @@ router.post('/restore-backup', async (request, response) => {
                 },
             });
         }
-        const isValidationError = error instanceof RestoreEngineKindMismatchError
-            || error instanceof RestoreLegacyFsOnDbModeError
+        const isValidationError = isRestoreDumpInvalid(error)
             || message.includes('Archive does not match selected restore categories');
         const statusCode = isValidationError ? 400 : 500;
         return response.status(statusCode).json({ error: message });
@@ -1513,13 +2075,18 @@ router.post('/lan-migration/import', async (request, response) => {
     let stream = null;
 
     try {
-        const handle = String(request.body?.handle || '').trim();
+        const rawHandle = request.body?.handle;
+        const handle = typeof rawHandle === 'string' ? rawHandle.trim() : '';
         if (!handle) {
             return response.status(400).json({ error: 'Missing required fields' });
         }
 
         if (handle !== request.user.profile.handle && !request.user.profile.admin) {
             return response.status(403).json({ error: 'Unauthorized' });
+        }
+
+        if (handle !== request.user.profile.handle && !(await storage.getItem(toKey(handle)))) {
+            return response.status(404).json({ error: 'User not found' });
         }
 
         const rawUrl = String(request.body?.url || '').trim();
@@ -1534,7 +2101,7 @@ router.post('/lan-migration/import', async (request, response) => {
         }
 
         const mode = String(request.body.mode || 'merge').toLowerCase() === 'overwrite' ? 'overwrite' : 'merge';
-        const sourceUrl = await resolveLanMigrationSourceUrl(rawUrl);
+        const { url: sourceUrl, addresses: pinnedAddresses } = await resolveLanMigrationSourceUrl(rawUrl);
         const uploadsPath = path.join(globalThis.DATA_ROOT, UPLOADS_DIRECTORY);
         ensureDirectory(uploadsPath);
         downloadPath = path.join(uploadsPath, `lan-migration-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.zip`);
@@ -1544,7 +2111,7 @@ router.post('/lan-migration/import', async (request, response) => {
             stream.onProgress({ phase: 'download' });
         }
 
-        await downloadLanMigrationArchive(sourceUrl.toString(), downloadPath);
+        await downloadLanMigrationArchive(sourceUrl.toString(), downloadPath, pinnedAddresses);
 
         const directories = handle === request.user.profile.handle ? request.user.directories : getUserDirectories(handle);
         const scratchCreds = parseScratchCreds(request.body);
@@ -1555,7 +2122,8 @@ router.post('/lan-migration/import', async (request, response) => {
             mode,
             { includeGlobalExtensions: isAdminUser, onProgress: stream?.onProgress, scratchCreds },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({ handle, directories });
+        invalidateLegacyThemeMigration(handle);
 
         const payload = {
             mode,
@@ -1595,8 +2163,7 @@ router.post('/lan-migration/import', async (request, response) => {
                 crossModeFailure: { rollback: error.rollback, snapshotPath: error.snapshotPath },
             });
         }
-        const isValidationError = error instanceof RestoreEngineKindMismatchError
-            || error instanceof RestoreLegacyFsOnDbModeError
+        const isValidationError = isRestoreDumpInvalid(error)
             || message.includes('Migration link')
             || message.includes('No migration link provided')
             || message.includes('At least one restore category')
@@ -1619,19 +2186,23 @@ router.post('/import/data-zip', async (request, response) => {
             return response.status(400).json({ error: 'No backup file uploaded' });
         }
 
+        uploadPath = request.file.path;
         const originalName = String(request.file.originalname || '');
         if (!originalName.toLowerCase().endsWith('.zip')) {
             return response.status(400).json({ error: 'Backup file must be a .zip archive' });
         }
 
-        uploadPath = request.file.path;
         const mode = String(request.body.mode || 'merge').toLowerCase() === 'overwrite' ? 'overwrite' : 'merge';
         const scratchCreds = parseScratchCreds(request.body);
         const restoreResult = await restoreUserBackupArchive(
             uploadPath, request.user.directories, FULL_IMPORT_SELECTION, mode,
             { includeGlobalExtensions: false, scratchCreds },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({
+            handle: request.user.profile.handle,
+            directories: request.user.directories,
+        });
+        invalidateLegacyThemeMigration(request.user.profile.handle);
 
         return response.json({
             mode,
@@ -1655,17 +2226,19 @@ router.post('/import/data-zip', async (request, response) => {
                 crossModeFailure: { rollback: error.rollback, snapshotPath: error.snapshotPath },
             });
         }
-        // Mirror /restore-backup and /lan-migration/import: typed errors for
-        // engine-kind mismatch and legacy-fs-on-db (spec §5.2) plus the
-        // legacy preflight string surface as 400 — operator-correctable.
-        const isValidationError = error instanceof RestoreEngineKindMismatchError
-            || error instanceof RestoreLegacyFsOnDbModeError
+        // Mirror /restore-backup and /lan-migration/import: invalid engine dump
+        // and preflight category mismatch surface as 400 — operator-correctable.
+        const isValidationError = isRestoreDumpInvalid(error)
             || message.includes('Archive does not match selected restore categories');
         const statusCode = isValidationError ? 400 : 500;
         return response.status(statusCode).json({ error: message });
     } finally {
         if (uploadPath) {
-            await fsPromises.rm(uploadPath, { force: true });
+            try {
+                fs.rmSync(uploadPath, { force: true });
+            } catch (cleanupErr) {
+                console.warn('Failed to clean up uploaded data ZIP:', uploadPath, cleanupErr);
+            }
         }
     }
 });
@@ -1682,6 +2255,7 @@ router.post('/reset-settings', async (request, response) => {
         const pathToFile = path.join(request.user.directories.root, SETTINGS_FILE);
         await fsPromises.rm(pathToFile, { force: true });
         await checkForNewContent([request.user.directories], [CONTENT_TYPES.SETTINGS]);
+        invalidateLegacyThemeMigration(request.user.profile.handle);
 
         return response.sendStatus(204);
     } catch (error) {
@@ -1779,6 +2353,7 @@ router.post('/reset-step2', async (request, response) => {
 
         await ensurePublicDirectoriesExist();
         await checkForNewContent([request.user.directories]);
+        invalidateLegacyThemeMigration(request.user.profile.handle);
 
         await resetLimiter.delete(ip);
         RESET_CACHE.remove(request.user.profile.handle);
@@ -1813,6 +2388,33 @@ router.post('/announcements/me/list', async (request, response) => {
     }
 });
 
+/** @type {Map<string, Promise<any>>} */
+const USER_RECORD_WRITE_QUEUES = new Map();
+
+/**
+ * Serializes read-modify-write mutations on a user's `node-persist` record so
+ * concurrent endpoints (e.g. whats-new ack + announcements mark-read) do not
+ * clobber each other's sibling fields.
+ * @template T
+ * @param {string} handle
+ * @param {(userRecord: Record<string, any> | undefined) => Promise<T> | T} mutator
+ * @returns {Promise<T>}
+ */
+function enqueueUserRecordWrite(handle, mutator) {
+    const prev = USER_RECORD_WRITE_QUEUES.get(handle) || Promise.resolve();
+    const run = prev.catch(() => undefined).then(async () => {
+        const userRecord = await storage.getItem(toKey(handle));
+        return await mutator(userRecord);
+    });
+    const tracked = run.catch(() => undefined).finally(() => {
+        if (USER_RECORD_WRITE_QUEUES.get(handle) === tracked) {
+            USER_RECORD_WRITE_QUEUES.delete(handle);
+        }
+    });
+    USER_RECORD_WRITE_QUEUES.set(handle, tracked);
+    return run;
+}
+
 router.post('/announcements/me/mark-read', async (request, response) => {
     try {
         if (!request.user) {
@@ -1820,19 +2422,80 @@ router.post('/announcements/me/mark-read', async (request, response) => {
         }
         const ids = Array.isArray(request.body?.ids) ? request.body.ids : [];
         const handle = request.user.profile.handle;
-        const userRecord = await storage.getItem(toKey(handle));
-        if (!userRecord) {
+        const found = await enqueueUserRecordWrite(handle, async (userRecord) => {
+            if (!userRecord) {
+                return false;
+            }
+            const next = mergeReadIds({
+                existing: userRecord.readAnnouncementIds,
+                ids,
+            });
+            userRecord.readAnnouncementIds = next;
+            await storage.setItem(toKey(handle), userRecord);
+            return true;
+        });
+        if (!found) {
             return response.sendStatus(404);
         }
-        const next = mergeReadIds({
-            existing: userRecord.readAnnouncementIds,
-            ids,
-        });
-        userRecord.readAnnouncementIds = next;
-        await storage.setItem(toKey(handle), userRecord);
         return response.sendStatus(204);
     } catch (error) {
         console.error('Announcements me/mark-read failed:', error);
+        return response.sendStatus(500);
+    }
+});
+
+router.post('/whats-new', async (request, response) => {
+    try {
+        if (!request.user) {
+            return response.sendStatus(403);
+        }
+        const handle = request.user.profile.handle;
+        const locale = typeof request.body?.locale === 'string' ? request.body.locale : '';
+        const current = await getRuntimeIdentity();
+        const userRecord = await storage.getItem(toKey(handle));
+        if (!userRecord) {
+            return response.json({ show: false });
+        }
+        const { payload, silentSync } = evaluateWhatsNew({ userRecord, current, locale });
+        if (silentSync) {
+            await enqueueUserRecordWrite(handle, async (latest) => {
+                if (!latest) return;
+                latest.lastSeenVersion = silentSync.lastSeenVersion;
+                latest.lastSeenRevision = silentSync.lastSeenRevision;
+                await storage.setItem(toKey(handle), latest);
+            });
+        }
+        return response.json(payload);
+    } catch (error) {
+        console.error('Whats-new evaluation failed:', error);
+        return response.sendStatus(500);
+    }
+});
+
+router.post('/whats-new/ack', async (request, response) => {
+    try {
+        if (!request.user) {
+            return response.sendStatus(403);
+        }
+        const ackVersion = typeof request.body?.version === 'string' ? request.body.version.trim() : '';
+        if (!ackVersion) {
+            return response.status(400).json({ error: 'version is required' });
+        }
+        const ackRevision = typeof request.body?.revision === 'string' ? request.body.revision.trim() : null;
+        const current = await getRuntimeIdentity();
+        if (!shouldApplyAck({ ackVersion, ackRevision, current })) {
+            return response.sendStatus(204);
+        }
+        const handle = request.user.profile.handle;
+        await enqueueUserRecordWrite(handle, async (userRecord) => {
+            if (!userRecord) return;
+            userRecord.lastSeenVersion = current.version;
+            userRecord.lastSeenRevision = current.revision ?? null;
+            await storage.setItem(toKey(handle), userRecord);
+        });
+        return response.sendStatus(204);
+    } catch (error) {
+        console.error('Whats-new ack failed:', error);
         return response.sendStatus(500);
     }
 });

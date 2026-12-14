@@ -44,12 +44,13 @@ context.generateTask({
     apiPresetName?: string = '',                  // connection profile name (e.g. 'claude')
     llmPresetName?: string = '',                  // chat completion preset name (e.g. 'low-temp')
     tools?: Array | null = null,                  // OpenAI-style tool definitions
-    toolChoice?: 'auto' | 'none' | object = 'auto',
+    toolChoice?: 'auto' | 'required' | 'none' | object = 'auto',
     jsonSchema?: object | null = null,            // for structured-output mode (mutually exclusive with tools)
-    functionCallMode?: 'auto' | 'native' | 'prompt_xml' | 'prompt_json' = 'auto',
+    functionCallMode?: 'auto' | 'native' | 'prompt_xml' = 'auto',
     functionCallOptions?: object | null = null,   // e.g. { protocolStyle, requiredFunctionName }
     abortSignal?: AbortSignal | null = null,
     substituteMacros?: boolean = true,            // resolve {{...}} in taskMessages.content; opt out for authoring flows
+    activity?: boolean | object = true,           // ambient global activity lease; pass false to opt out or an object to override
 }): Promise<{
     assistantText: string,
     toolCalls: Array<{ name, args, raw }>,
@@ -143,10 +144,9 @@ functionCallOptions: { requiredFunctionName: 'my_fn' },
 
 | Mode | When to pick it |
 |------|-----------------|
-| `'auto'` (default) | Let the runtime decide based on the active connection profile. |
+| `'auto'` (default) | Follow the resolved connection profile's plain-text function calling setting (honoring `apiPresetName` when provided, otherwise the active connection; `'prompt_xml'` when enabled, otherwise `'native'`). |
 | `'native'` | Force native tool-calling (e.g., OpenAI tools / Anthropic tool_use). |
-| `'prompt_xml'` | Embed tool definitions in the system prompt as XML — useful for models without native tool calling. |
-| `'prompt_json'` | Embed tool definitions as JSON in the prompt. |
+| `'prompt_xml'` | Force plain-text XML tool calling by embedding tool definitions in the system prompt — useful for models without native tool calling. |
 
 ### Structured Output (JSON Schema)
 
@@ -202,6 +202,7 @@ try {
 | `rate_limit` | Rate limited (429). |
 | `invalid_input` | The options object is malformed (e.g., `tools` and `jsonSchema` both set, `worldInfoSource:'custom'` without `customWorldInfoMessages`). |
 | `unsupported_api` | The resolved request API isn't supported by the runtime. |
+| `capability_conflict` | Non-retryable provider or model capability conflict (e.g., an unsupported feature combination for the resolved model, or a `nonRetryable` sender error); sets `error.nonRetryable = true` and preserves `error.status` when present. |
 | `stream_unavailable` | The resolved request API does not support streaming through `generateTaskStream` (kobold / koboldhorde / novel / textgenerationwebui). |
 | `tool_call_parse` | Model returned a tool call whose `arguments` failed `JSON.parse`. |
 | `json_schema_violation` | `jsonSchema` mode failed validation. |
@@ -308,6 +309,57 @@ Breaking out of `for await (const chunk of stream)` does **not** cancel the unde
 #### Not consuming the stream
 
 `await result` works on its own. Increments arriving before any consumer attaches are dropped (not buffered for late delivery); the internal accumulator still builds the complete terminal `result`. Use this when you want the response shape without per-token rendering.
+
+### resolveTaskAi
+
+Resolves the effective connection profile (`apiPresetName`) and prompt preset (`llmPresetName`) for a plugin LLM task, following Luker's standard fallback hierarchy without reading `extensionSettings.connectionManager` directly.
+
+```ts
+context.resolveTaskAi(options?: {
+    role?: 'auxiliary' | 'main';     // default: 'auxiliary'
+    ownConnection?: string;
+    ownPreset?: string;
+    pluginConnection?: string;
+    pluginPreset?: string;
+    fallbackConnection?: string;
+    fallbackPreset?: string;
+    defaultBuiltin?: string;
+}): {
+    apiPresetName: string;
+    llmPresetName: string;
+    connectionSource: 'own' | 'plugin' | 'fallback' | 'global' | 'main';
+    presetSource: 'own' | 'plugin' | 'fallback' | 'global' | 'builtin' | 'main';
+}
+```
+
+- **`role: 'auxiliary'` (default)** — for background tasks (memory extraction, search, AI iteration, etc.):
+  - Connection resolves in order: `ownConnection` → `pluginConnection` → `fallbackConnection` → global background auxiliary model (`connectionManager.auxiliaryProfile`) → current main chat connection (`''`, `connectionSource: 'main'`).
+  - Preset resolves in order: `ownPreset` → `pluginPreset` → `fallbackPreset` → global background preset override (`connectionManager.auxiliaryPreset`) → built-in clean template (`defaultBuiltin` or `plugin-only`), preventing background tasks from accidentally inheriting the user's main RP preset.
+- **`role: 'main'`** — for primary writing/director tasks:
+  - Connection resolves in order: `ownConnection` → `pluginConnection` → current main chat connection (never inherits the global background auxiliary model).
+  - Preset resolves in order: `ownPreset` → `pluginPreset` → `defaultBuiltin` (if supplied) or current main chat preset (`''`).
+
+```js
+const ctx = Luker.getContext();
+const { apiPresetName, llmPresetName } = ctx.resolveTaskAi({
+    role: 'auxiliary',
+    ownConnection: settings.recallApiPresetName,
+    ownPreset: settings.recallPresetName,
+    pluginConnection: settings.defaultApiPresetName,
+    pluginPreset: settings.defaultPresetName,
+});
+const result = await ctx.generateTask({ apiPresetName, llmPresetName, taskMessages });
+```
+
+### Background Activity Guard
+
+Both `generateTask` and `generateTaskStream` accept `activity` (default `true`):
+
+- **`true` (default)** — acquires an ambient global activity lease (`source: 'core:generate-task'`, `scope: 'global'`, `ambient: true`, `guardUnload: true`, `keepAlive: true`) so `beforeunload` warnings and mobile background keep-alive protect the request without prompting on in-app chat switches.
+- **`false`** — opts out of creating an automatic lease for this call.
+- **Plain object** — merges over the default lease options (`source`, `label`, `scope`, `guardUnload`, `guardChatSwitch`, `keepAlive`, `ambient`, `onCancel`). Passing `scope: 'chat'` also enables in-app chat-switch confirmation.
+
+For `generateTaskStream`, the lease remains held from invocation until the terminal `result` promise settles. See [Plugin Integration → Background Activity Guard](/development/extension-api/plugin-integration#background-activity-guard).
 
 ## Message Takeover
 
@@ -456,7 +508,7 @@ Utility methods:
 
 ## Low-Level Reference
 
-These primitives back `generateTask`. Use them directly only when `generateTask` doesn't fit — for example, when you need streaming responses, custom retry logic that mutates the request between attempts, or integration with a non-standard pipeline.
+These primitives back `generateTask`. Use them directly only when `generateTask` doesn't fit — for example, when you need custom retry logic that mutates the request between attempts, or integration with a non-standard pipeline.
 
 ### Connection Profile Resolution
 
@@ -494,7 +546,8 @@ The first argument `'quiet'` means this is a background request that won't appea
 
 | Parameter | Purpose |
 |-----------|---------|
-| `llmPresetName` | Load a chat completion preset to override **generation parameters** (temperature, top_p, frequency_penalty, max_tokens, etc.). Does not affect connection fields. |
+| `llmPresetName` | Load a chat completion preset to override **generation parameters** (temperature, top_p, frequency_penalty, max_tokens, etc.). Accepts a user preset name, a built-in ref (`context.presets.builtins.REFS.*`), or `context.presets.builtins.CURRENT_PRESET_SENTINEL`. Does not affect connection fields. |
+| `llmPresetOverride` | Inline chat completion preset body object applied read-only for this request. Takes precedence over `llmPresetName`; connection fields are ignored. |
 | `apiPresetName` | Connection profile name. Resolved internally. If both this and `apiSettingsOverride` are provided, the explicit override wins. |
 | `apiSettingsOverride` | Directly override connection settings with an object (typically from `connectionProfiles.resolve`). Takes precedence over `apiPresetName`. |
 | `requestScope` | Set to `'extension_internal'` to skip main chat CHAT_COMPLETION hooks. |
@@ -537,14 +590,15 @@ generateRaw(params: {
     llmPresetName?: string,
     apiPresetName?: string,
     apiSettingsOverride?: object | null,
+    activity?: boolean | object,
 }): Promise<string>
 ```
 
-Sends a literal `prompt` to the active backend without involving chat history, world info, character card, or extension prompts. Returns the post-processed response text. Use this for utility calls — titling, classification, rewrites — where you want full control over the input.
+Sends a literal `prompt` to the active backend without involving chat history, world info, character card, or extension prompts. Returns the post-processed response text. Use this for utility calls — titling, classification, rewrites — where you want full control over the input. Defaults `activity` to `true` (an ambient global lease with `source: 'core:generate-raw'`); pass `false` to opt out or a lease options object to override.
 
 ### generateRawData
 
-Same parameters as `generateRaw` but returns the raw API response object instead of a post-processed string. Use when you need fields like `reasoning` that `generateRaw` collapses away.
+Same parameters as `generateRaw` (including `activity`) but returns the raw API response object instead of a post-processed string. Use when you need fields like `reasoning` that `generateRaw` collapses away.
 
 ### generateQuietPrompt
 
@@ -560,6 +614,8 @@ generateQuietPrompt(params: {
     jsonSchema?: object | null,
     removeReasoning?: boolean,
     trimToSentence?: boolean,
+    llmPresetName?: string,
+    llmPresetOverride?: object | null,
 }): Promise<string>
 ```
 
@@ -577,6 +633,10 @@ Runs a "quiet" generation that reuses the live chat context (history, persona, w
 | `jsonSchema` | Structured-output schema; result becomes serialized JSON |
 | `removeReasoning` | Strip reasoning block per current template |
 | `trimToSentence` | Clip to last full sentence |
+| `llmPresetName` | Per-call read-only Chat Completion preset name or built-in ref applied to prompt assembly and dispatch without changing global settings |
+| `llmPresetOverride` | Per-call inline Chat Completion preset body applied read-only without changing global settings; takes precedence over `llmPresetName` |
+
+`context.generate(type, options, dryRun)` accepts the same `llmPresetName` and `llmPresetOverride` fields on `options`, and `GENERATION_AFTER_COMMANDS` listeners can assign them on the `params` object for the current turn. Both paths leave global `oai_settings`, `#settings_preset_openai`, and preset-change events untouched.
 
 ### generateRaw vs generateQuietPrompt
 
@@ -627,24 +687,36 @@ Class-as-namespace helpers expose request lifecycles without going through `Gene
 
 ```ts
 ChatCompletionService.createRequestData(custom: object): object
-ChatCompletionService.sendRequest(data: object, extractData?: boolean, signal?: AbortSignal): Promise<{ content, reasoning } | object | AsyncGenerator>
-ChatCompletionService.processRequest(requestData: object, options: object, extractData?: boolean, signal?: AbortSignal): Promise<...>
+ChatCompletionService.sendRequest(
+    data: object,
+    extractData?: boolean,
+    signal?: AbortSignal,
+    requestOptions?: { activity?: boolean | object },
+): Promise<{ content, reasoning } | object | (() => AsyncGenerator)>
+ChatCompletionService.processRequest(
+    requestData: object,
+    options: { presetName?: string, activity?: boolean | object },
+    extractData?: boolean,
+    signal?: AbortSignal,
+): Promise<...>
 ```
 
 Wraps the `/api/backends/chat-completions/generate` endpoint. `processRequest` adds named-preset application via `getPresetManager('openai')`.
 
 Non-stream returns `{ content, reasoning }` (or raw JSON when `extractData: false`). Stream returns an async-generator factory yielding `{ text, swipes, state }`.
 
+Both `sendRequest` (via the 4th `requestOptions` parameter, never serialized into the request body) and `processRequest` (via `options.activity`) default to an ambient global activity lease (`source: 'core:custom-request'`). Pass `false` to opt out or a lease options object to override. Streaming requests use a two-stage lease: the first stage guards opening the SSE connection inside `sendRequest`, and the second stage acquires a lease only when the returned generator factory is invoked and iterated and releases it in `finally`, so an un-invoked stream factory cannot leak a lease.
+
 ### TextCompletionService
 
 ```ts
 TextCompletionService.createRequestData({ stream, prompt, ... }): object
-TextCompletionService.sendRequest(data, extractData?, signal?): Promise<...>
+TextCompletionService.sendRequest(data, extractData?, signal?, requestOptions?): Promise<...>
 TextCompletionService.constructPrompt(prompt: ChatMessage[], instructPreset, instructSettings): string
 TextCompletionService.processRequest(requestData, options, extractData?, signal?): Promise<...>
 ```
 
-Mirror of `ChatCompletionService` for text-completion backends. `constructPrompt` formats a chat-message array into a single instruct-formatted string.
+Mirror of `ChatCompletionService` for text-completion backends, with the same `requestOptions.activity` (4th argument to `sendRequest`, never serialized in the request body), `options.activity` on `processRequest`, and two-stage streaming lease semantics. `constructPrompt` formats a chat-message array into a single instruct-formatted string.
 
 ### ConnectionManagerRequestService
 

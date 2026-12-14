@@ -2,17 +2,40 @@
 
 import { extension_prompt_types, name1, name2, online_status, saveSettingsDebounced, substituteParams } from '../script.js';
 import { selected_group } from './group-chats.js';
+import { t } from './i18n.js';
 import { parseExampleIntoIndividual } from './openai.js';
 import {
     power_user,
     context_presets,
 } from './power-user.js';
 import { onlyUnique, regexFromString, resetScrollHeight } from './utils.js';
+import {
+    isSummaryResourceEntry,
+    readPresetDocument,
+} from './named-resource-read.js';
+import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
 
 /**
  * @type {InstructSettings[]} Instruct mode presets.
  */
 export let instruct_presets = [];
+let instructPresetSelectionToken = 0;
+let allInstructPresetsHydratePromise = null;
+
+export async function ensureAllInstructPresetsHydrated({ concurrency } = {}) {
+    if (!instruct_presets.some(isSummaryResourceEntry)) {
+        return;
+    }
+    if (!allInstructPresetsHydratePromise) {
+        allInstructPresetsHydratePromise = hydrateSummaryTemplateList(instruct_presets, {
+            readDocument: (name, opts) => readPresetDocument('instruct', name, opts),
+            concurrency,
+        }).finally(() => {
+            allInstructPresetsHydratePromise = null;
+        });
+    }
+    await allInstructPresetsHydratePromise;
+}
 
 export const names_behavior_types = {
     NONE: 'none',
@@ -231,9 +254,9 @@ export function selectInstructPreset(preset, { quiet = false, isAuto = false } =
  * Automatically select instruct preset based on model id.
  * Otherwise, if default instruct preset is set, selects it.
  * @param {string} modelId Model name reported by the API.
- * @returns {boolean} True if instruct preset was activated by model id, false otherwise.
+ * @returns {Promise<boolean>} True if instruct preset was activated by model id, false otherwise.
  */
-export function autoSelectInstructPreset(modelId) {
+export async function autoSelectInstructPreset(modelId) {
     const modelTemplatesMap = power_user.model_templates_mappings[modelId];
 
     if (modelTemplatesMap) {
@@ -253,6 +276,8 @@ export function autoSelectInstructPreset(modelId) {
     if (!power_user.instruct.enabled) {
         return false;
     }
+
+    await ensureAllInstructPresetsHydrated();
 
     // Select matching instruct preset
     let foundMatch = false;
@@ -508,8 +533,8 @@ export function formatInstructModeStoryString(storyString, { customContext = nul
  * @param {string} name2 Character name.
  * @returns {string[]} Formatted example messages string.
  */
-export function formatInstructModeExamples(mesExamplesArray, name1, name2) {
-    const blockHeading = power_user.context.example_separator ? `${substituteParams(power_user.context.example_separator)}\n` : '';
+export function formatInstructModeExamples(mesExamplesArray, name1, name2, { substitute = substituteParams } = {}) {
+    const blockHeading = power_user.context.example_separator ? `${substitute(power_user.context.example_separator)}\n` : '';
 
     if (power_user.instruct.skip_examples) {
         return mesExamplesArray.map(x => x.replace(/<START>\n/i, blockHeading));
@@ -524,10 +549,10 @@ export function formatInstructModeExamples(mesExamplesArray, name1, name2) {
     let outputSuffix = power_user.instruct.output_suffix || '';
 
     if (power_user.instruct.macro) {
-        inputPrefix = substituteParams(inputPrefix, { name1Override: name1, name2Override: name2 });
-        outputPrefix = substituteParams(outputPrefix, { name1Override: name1, name2Override: name2 });
-        inputSuffix = substituteParams(inputSuffix, { name1Override: name1, name2Override: name2 });
-        outputSuffix = substituteParams(outputSuffix, { name1Override: name1, name2Override: name2 });
+        inputPrefix = substitute(inputPrefix, { name1Override: name1, name2Override: name2 });
+        outputPrefix = substitute(outputPrefix, { name1Override: name1, name2Override: name2 });
+        inputSuffix = substitute(inputSuffix, { name1Override: name1, name2Override: name2 });
+        outputSuffix = substitute(outputSuffix, { name1Override: name1, name2Override: name2 });
 
         inputPrefix = inputPrefix.replace(/{{name}}/gi, name1);
         outputPrefix = outputPrefix.replace(/{{name}}/gi, name2);
@@ -824,40 +849,67 @@ jQuery(() => {
     });
 
     $('#instruct_presets').on('change', function () {
+        const selectionToken = ++instructPresetSelectionToken;
         const name = String($(this).find(':selected').val());
-        const preset = instruct_presets.find(x => x.name === name);
+        return trackPresetApplication('instruct', (async () => {
+            let preset = instruct_presets.find(x => x.name === name);
 
-        if (!preset) {
-            return;
-        }
+            if (!preset) {
+                return;
+            }
 
-        migrateInstructModeSettings(preset);
-
-        power_user.instruct.preset = String(name);
-        controls.forEach(control => {
-            if (preset[control.property] !== undefined) {
-                power_user.instruct[control.property] = preset[control.property];
-                const $element = $(`#${control.id}`);
-
-                if (control.isCheckbox) {
-                    $element.prop('checked', power_user.instruct[control.property]).trigger('input');
-                } else if ($element.is('select')) {
-                    const value = power_user.instruct[control.property];
-                    $element.val(value);
-                    $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
-                } else {
-                    $element.val(power_user.instruct[control.property]);
-                    $element.trigger('input');
+            if (isSummaryResourceEntry(preset)) {
+                try {
+                    const fetched = await readPresetDocument('instruct', name);
+                    if (selectionToken !== instructPresetSelectionToken) {
+                        return;
+                    }
+                    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+                        throw new Error(`Instruct template "${name}" payload is not a JSON object`);
+                    }
+                    const stamped = typeof fetched.name === 'string' && fetched.name
+                        ? fetched
+                        : { ...fetched, name };
+                    const idx = instruct_presets.findIndex(x => x.name === name);
+                    if (idx !== -1) {
+                        instruct_presets[idx] = stamped;
+                    }
+                    preset = stamped;
+                } catch (error) {
+                    console.error(`Failed to load instruct template "${name}"`, error);
+                    toastr.error(t`Failed to load template.`);
+                    return;
                 }
             }
-        });
 
-        if (power_user.instruct.bind_to_context) {
-            // Select matching context template
-            selectMatchingContextTemplate(name);
-        }
+            migrateInstructModeSettings(preset);
 
-        updateBindModelTemplatesState();
+            power_user.instruct.preset = String(name);
+            controls.forEach(control => {
+                if (preset[control.property] !== undefined) {
+                    power_user.instruct[control.property] = preset[control.property];
+                    const $element = $(`#${control.id}`);
+
+                    if (control.isCheckbox) {
+                        $element.prop('checked', power_user.instruct[control.property]).trigger('input');
+                    } else if ($element.is('select')) {
+                        const value = power_user.instruct[control.property];
+                        $element.val(value);
+                        $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
+                    } else {
+                        $element.val(power_user.instruct[control.property]);
+                        $element.trigger('input');
+                    }
+                }
+            });
+
+            if (power_user.instruct.bind_to_context) {
+                // Select matching context template
+                selectMatchingContextTemplate(name);
+            }
+
+            updateBindModelTemplatesState();
+        })());
     });
 
     if (!CSS.supports('field-sizing', 'content')) {

@@ -6,11 +6,13 @@ import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BackendManager } from '../BackendManager';
 import { ImmersiveManager } from '../ImmersiveManager';
+import { SafeAreaManager } from '../SafeAreaManager';
 import { KeepAliveManager } from '../KeepAliveManager';
 import { launchInProcessEarly, prepareDataDir } from '../BackendLauncher';
 import { LastExit, recordLastExit } from '../crash/LastExit';
 import { AppConfig } from '../AppConfig';
 import { HttpAuthStore } from '../HttpAuthStore';
+import { shouldStartLocalBackend } from '../LitePolicy';
 import { RuntimeNotification } from '../RuntimeNotification';
 import {
   ACTION_OPEN_ENDPOINT_SETTINGS,
@@ -29,6 +31,7 @@ export default class EntryAbility extends UIAbility {
     AppConfig.attach(this.context);
     HttpAuthStore.attach(this.context);
     RuntimeNotification.attach(this.context);
+    const isLite: boolean = AppConfig.isLiteBuild();
     const customEndpoint: boolean = AppConfig.usesCustomEndpoint();
     AppStorage.setOrCreate(STORAGE_SERVER_URL, AppConfig.resolveBaseUrl());
     AppStorage.setOrCreate(STORAGE_CUSTOM_ENDPOINT, customEndpoint);
@@ -53,11 +56,15 @@ export default class EntryAbility extends UIAbility {
       hilog.warn(DOMAIN, TAG, 'previous exit abnormal (%{public}d); backend deferred',
         launchParam.lastExitReason);
       LastExit.deferBackend = true;
-      prepareDataDir(this.context);
+      if (!isLite) {
+        prepareDataDir(this.context);
+      }
       return;
     }
-    if (customEndpoint) {
-      hilog.info(DOMAIN, TAG, 'custom endpoint configured; local backend skipped');
+    if (!shouldStartLocalBackend(isLite, customEndpoint)) {
+      hilog.info(DOMAIN, TAG, isLite
+        ? 'lite build; local backend disabled'
+        : 'custom endpoint configured; local backend skipped');
       return;
     }
     launchInProcessEarly(this.context as common.UIAbilityContext);
@@ -76,20 +83,32 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     try {
-      ImmersiveManager.attach(windowStage.getMainWindowSync());
+      const mainWindow: window.Window = windowStage.getMainWindowSync();
+      ImmersiveManager.attach(mainWindow);
+      // Edge to edge layout: the page paints the theme colour behind the system
+      // bars so the strips above and below the web view stop being system white.
+      SafeAreaManager.attach(mainWindow);
     } catch (e) {
-      hilog.error(DOMAIN, TAG, 'attach immersive window failed: %{public}s', JSON.stringify(e));
+      hilog.error(DOMAIN, TAG, 'attach window managers failed: %{public}s', JSON.stringify(e));
     }
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
+        return;
       }
+      SafeAreaManager.refresh();
     });
+  }
+
+  onWindowStageDestroy(): void {
+    SafeAreaManager.detach();
+    ImmersiveManager.detach();
   }
 
   onForeground(): void {
     KeepAliveManager.setInBackground(false);
     RuntimeNotification.setForeground(true);
+    SafeAreaManager.refresh();
   }
 
   onBackground(): void {
@@ -100,6 +119,8 @@ export default class EntryAbility extends UIAbility {
   onDestroy(): void {
     RuntimeNotification.exit();
     KeepAliveManager.release();
-    BackendManager.killBackend();
+    if (!AppConfig.isLiteBuild()) {
+      BackendManager.killBackend();
+    }
   }
 }

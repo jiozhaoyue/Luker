@@ -6,21 +6,20 @@
 // inside the viewport rather than being clipped by the settings scroll
 // container.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI } from '../_lib/page.js';
 
 let server;
 
-test.beforeAll(async () => {
-    server = await startServer({ batchKey: 'diagnostics', scenarioId: 'menu-shell' });
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope, batchKey: 'diagnostics', scenarioId: 'menu-shell' });
     markOnboarded({ dataRoot: server.dataRoot });
 });
 
-test.afterAll(async () => {
-    await tearDownServer(server);
-});
+
 
 /** Load the UI and open the User Settings drawer, where the trigger lives. */
 async function openSettings(page) {
@@ -92,4 +91,25 @@ test('every visible menu entry is hit-testable, not clipped by the scroll contai
     });
 
     await expect.poll(unreachable).toEqual([]);
+});
+
+test('the menu stays within viewport bounds on a narrow mobile screen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openSettings(page);
+
+    await page.locator('#debug-export-btn').click();
+    await expect(page.locator('#debug-menu-list')).toBeVisible();
+
+    const bounds = await page.evaluate(() => {
+        const list = document.getElementById('debug-menu-list');
+        const rect = list.getBoundingClientRect();
+        return {
+            left: rect.left,
+            right: rect.right,
+            viewportWidth: window.innerWidth,
+        };
+    });
+
+    expect(bounds.left).toBeGreaterThanOrEqual(0);
+    expect(bounds.right).toBeLessThanOrEqual(bounds.viewportWidth);
 });

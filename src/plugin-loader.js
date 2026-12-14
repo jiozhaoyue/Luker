@@ -4,10 +4,18 @@ import url from 'node:url';
 
 import express from 'express';
 import * as isomorphicGit from 'isomorphic-git';
-import http from 'isomorphic-git/http/node';
 import { default as git, CheckRepoActions } from 'simple-git';
-import { sync as commandExistsSync } from 'command-exists';
+import { canFallbackToBuiltinGit, shouldUseSystemGit } from './git/client.js';
+import {
+    buildCloneUrlCandidates,
+    gitHttpClient as http,
+    shouldRetryWithoutDepth,
+    shouldTryNextRemoteCandidate,
+} from './git/http-client.js';
+import { createHostDescriptor, createPluginContext } from './plugin-context.js';
 import { getConfigValue, color } from './util.js';
+
+const getConfiguredGitBackend = () => getConfigValue('git.backend', 'auto');
 
 const enableServerPlugins = !!getConfigValue('enableServerPlugins', false, 'boolean');
 const enableServerPluginsAutoUpdate = !!getConfigValue('enableServerPluginsAutoUpdate', true, 'boolean');
@@ -60,83 +68,6 @@ export function resolveServerPluginPath(pluginsPath, folderName) {
     }
 
     return target;
-}
-
-function getErrorCode(error) {
-    if (!error) {
-        return '';
-    }
-
-    return String(error.code || error?.cause?.code || '').toUpperCase();
-}
-
-function isGitUnavailableError(error) {
-    const code = getErrorCode(error);
-    if (code === 'EACCES' || code === 'ENOENT') {
-        return true;
-    }
-
-    const message = String(error?.message || error || '').toLowerCase();
-    return message.includes('spawn git eacces')
-        || message.includes('spawn git enoent')
-        || message.includes('git is not installed');
-}
-
-function isUnprocessableHttpError(error) {
-    const code = String(error?.code || error?.data?.statusCode || '');
-    if (code === '422') {
-        return true;
-    }
-
-    const message = String(error?.message || error || '').toLowerCase();
-    return message.includes('422') || message.includes('unprocessable entity');
-}
-
-function normalizeRepoUrl(remoteUrl) {
-    const raw = String(remoteUrl || '').trim();
-    const parsed = new URL(raw);
-    const normalized = new URL(parsed.toString());
-    normalized.search = '';
-    normalized.hash = '';
-
-    const segments = normalized.pathname.split('/').filter(Boolean);
-    const markerIndex = segments.findIndex(segment =>
-        ['-', 'tree', 'blob', 'commit', 'releases', 'tags', 'branches', 'compare', 'merge_requests'].includes(segment));
-    const keepSegments = markerIndex >= 0 ? segments.slice(0, markerIndex) : segments;
-    normalized.pathname = `/${keepSegments.join('/')}`.replace(/\/{2,}/g, '/');
-    normalized.pathname = normalized.pathname.replace(/\/+$/, '');
-
-    return normalized.toString();
-}
-
-function buildCloneUrlCandidates(remoteUrl) {
-    const raw = String(remoteUrl || '').trim();
-    const candidates = [];
-    const pushCandidate = (candidate) => {
-        if (candidate && !candidates.includes(candidate)) {
-            candidates.push(candidate);
-        }
-    };
-
-    pushCandidate(raw);
-
-    try {
-        const normalized = normalizeRepoUrl(raw);
-        pushCandidate(normalized);
-
-        const normalizedUrl = new URL(normalized);
-        if (!normalizedUrl.pathname.toLowerCase().endsWith('.git')) {
-            const withGit = new URL(normalizedUrl.toString());
-            withGit.pathname = `${normalizedUrl.pathname}.git`;
-            pushCandidate(withGit.toString());
-        }
-    } catch {
-        if (!raw.toLowerCase().endsWith('.git')) {
-            pushCandidate(`${raw.replace(/\/+$/, '')}.git`);
-        }
-    }
-
-    return candidates;
 }
 
 async function getIsomorphicGitAuthor(pluginPath) {
@@ -192,9 +123,36 @@ async function cloneWithIsomorphic({ pluginUrl, pluginPath }) {
                 return candidate;
             } catch (error) {
                 lastError = error;
-                if (attempt.depth === 1 && !isUnprocessableHttpError(error)) {
+                if (attempt.depth === 1 && !shouldRetryWithoutDepth(error)) {
                     break;
                 }
+            }
+        }
+
+        if (!shouldTryNextRemoteCandidate(lastError)) {
+            break;
+        }
+    }
+
+    throw lastError;
+}
+
+async function listServerRefsWithCandidates({ remoteUrl, prefix }) {
+    const candidates = buildCloneUrlCandidates(remoteUrl);
+    let lastError;
+
+    for (const candidate of candidates) {
+        try {
+            const refs = await isomorphicGit.listServerRefs({
+                http,
+                url: candidate,
+                prefix,
+            });
+            return { refs, resolvedUrl: candidate };
+        } catch (error) {
+            lastError = error;
+            if (!shouldTryNextRemoteCandidate(error)) {
+                break;
             }
         }
     }
@@ -216,35 +174,30 @@ async function getPluginUpdateStatusWithIsomorphic(pluginPath) {
         ref: 'HEAD',
     }).catch(() => '');
 
-    if (!currentBranchName) {
+    if (!currentBranchName || !remoteUrl) {
         return {
             isUpToDate: true,
-            currentBranchName: '',
+            currentBranchName: currentBranchName || '',
             currentCommitHash,
             remoteUrl,
+            resolvedRemoteUrl: remoteUrl,
         };
     }
 
-    await isomorphicGit.fetch({
-        fs,
-        http,
-        dir: pluginPath,
-        remote: 'origin',
-        ref: currentBranchName,
-        singleBranch: true,
+    const targetRef = `refs/heads/${currentBranchName}`;
+    const { refs, resolvedUrl } = await listServerRefsWithCandidates({
+        remoteUrl,
+        prefix: targetRef,
     });
-
-    const remoteCommitHash = await isomorphicGit.resolveRef({
-        fs,
-        dir: pluginPath,
-        ref: `refs/remotes/origin/${currentBranchName}`,
-    }).catch(() => '');
+    const match = refs.find(ref => ref.ref === targetRef);
+    const remoteCommitHash = match ? match.oid : '';
 
     return {
         isUpToDate: !remoteCommitHash || currentCommitHash === remoteCommitHash,
         currentBranchName,
         currentCommitHash,
         remoteUrl,
+        resolvedRemoteUrl: resolvedUrl || remoteUrl,
     };
 }
 
@@ -270,11 +223,13 @@ async function updateServerPluginWithIsomorphic(pluginPath) {
     }
 
     const author = await getIsomorphicGitAuthor(pluginPath);
+    const pullUrl = status.resolvedRemoteUrl || status.remoteUrl;
     await isomorphicGit.pull({
         fs,
         http,
         dir: pluginPath,
         remote: 'origin',
+        ...(pullUrl ? { url: pullUrl } : {}),
         ref: status.currentBranchName,
         remoteRef: status.currentBranchName,
         singleBranch: true,
@@ -301,14 +256,23 @@ async function updateServerPluginWithIsomorphic(pluginPath) {
  */
 async function getPluginRemoteUrl(pluginPath) {
     try {
-        if (commandExistsSync('git')) {
-            const pluginRepo = git(pluginPath);
-            const isRepo = await pluginRepo.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
+        const configuredBackend = getConfiguredGitBackend();
+        if (shouldUseSystemGit(configuredBackend)) {
+            try {
+                const pluginRepo = git(pluginPath);
+                const isRepo = await pluginRepo.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
 
-            if (isRepo) {
-                const remotes = await pluginRepo.getRemotes(true);
-                const origin = remotes.find(remote => remote.name === 'origin');
-                return origin?.refs?.fetch || origin?.refs?.push || '';
+                if (isRepo) {
+                    const remotes = await pluginRepo.getRemotes(true);
+                    const origin = remotes.find(remote => remote.name === 'origin');
+                    return origin?.refs?.fetch || origin?.refs?.push || '';
+                }
+
+                return '';
+            } catch (error) {
+                if (!canFallbackToBuiltinGit(configuredBackend, error)) {
+                    return '';
+                }
             }
         }
 
@@ -401,21 +365,25 @@ export async function installServerPlugin(pluginsPath, pluginUrl) {
     }
 
     try {
-        try {
-            if (!commandExistsSync('git')) {
-                throw new Error('Git is not installed on the server');
-            }
-
-            await git().clone(remoteUrl, targetPath, { '--depth': 1 });
-        } catch (error) {
-            if (!isGitUnavailableError(error)) {
-                throw error;
-            }
-
+        const configuredBackend = getConfiguredGitBackend();
+        if (!shouldUseSystemGit(configuredBackend)) {
             await cloneWithIsomorphic({
                 pluginUrl: remoteUrl,
                 pluginPath: targetPath,
             });
+        } else {
+            try {
+                await git().clone(remoteUrl, targetPath, { '--depth': 1 });
+            } catch (error) {
+                if (!canFallbackToBuiltinGit(configuredBackend, error)) {
+                    throw error;
+                }
+
+                await cloneWithIsomorphic({
+                    pluginUrl: remoteUrl,
+                    pluginPath: targetPath,
+                });
+            }
         }
 
         const metadata = getPluginPackageMetadata(targetPath);
@@ -460,62 +428,67 @@ export async function updateServerPlugin(pluginsPath, directory) {
     let currentCommitHash = '';
     let isUpToDate = true;
 
-    try {
-        if (!commandExistsSync('git')) {
-            throw new Error('Git is not installed on the server');
-        }
-
-        const pluginRepo = git(targetPath);
-        const isRepo = await pluginRepo.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
-        if (!isRepo) {
-            const error = new Error(`Directory is not a Git repository at ${folderName}`);
-            // @ts-ignore
-            error.statusCode = 409;
-            throw error;
-        }
-
-        remoteUrl = await getPluginRemoteUrl(targetPath);
-        if (!remoteUrl) {
-            const error = new Error(`No git remote detected for ${folderName}`);
-            // @ts-ignore
-            error.statusCode = 409;
-            throw error;
-        }
-
-        await pluginRepo.fetch();
-        const previousCommitHash = await pluginRepo.revparse(['HEAD']);
-
-        let trackingBranch = '';
-        try {
-            trackingBranch = await pluginRepo.revparse(['--abbrev-ref', '@{u}']);
-        } catch {
-            const error = new Error(`Plugin repository does not track an upstream branch at ${folderName}`);
-            // @ts-ignore
-            error.statusCode = 409;
-            throw error;
-        }
-
-        const log = await pluginRepo.log({
-            from: previousCommitHash,
-            to: trackingBranch,
-        });
-
-        isUpToDate = log.total === 0;
-        if (!isUpToDate) {
-            const currentBranch = await pluginRepo.branch();
-            await pluginRepo.pull('origin', currentBranch.current);
-        }
-
-        currentCommitHash = await pluginRepo.revparse(['HEAD']);
-    } catch (error) {
-        if (!isGitUnavailableError(error)) {
-            throw error;
-        }
-
+    const configuredBackend = getConfiguredGitBackend();
+    const runIsomorphicPluginUpdate = async () => {
         const result = await updateServerPluginWithIsomorphic(targetPath);
         remoteUrl = String(result.remoteUrl || '').trim();
         currentCommitHash = String(result.currentCommitHash || '').trim();
         isUpToDate = result.isUpToDate;
+    };
+
+    if (!shouldUseSystemGit(configuredBackend)) {
+        await runIsomorphicPluginUpdate();
+    } else {
+        try {
+            const pluginRepo = git(targetPath);
+            const isRepo = await pluginRepo.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
+            if (!isRepo) {
+                const error = new Error(`Directory is not a Git repository at ${folderName}`);
+                // @ts-ignore
+                error.statusCode = 409;
+                throw error;
+            }
+
+            remoteUrl = await getPluginRemoteUrl(targetPath);
+            if (!remoteUrl) {
+                const error = new Error(`No git remote detected for ${folderName}`);
+                // @ts-ignore
+                error.statusCode = 409;
+                throw error;
+            }
+
+            await pluginRepo.fetch();
+            const previousCommitHash = await pluginRepo.revparse(['HEAD']);
+
+            let trackingBranch = '';
+            try {
+                trackingBranch = await pluginRepo.revparse(['--abbrev-ref', '@{u}']);
+            } catch {
+                const error = new Error(`Plugin repository does not track an upstream branch at ${folderName}`);
+                // @ts-ignore
+                error.statusCode = 409;
+                throw error;
+            }
+
+            const log = await pluginRepo.log({
+                from: previousCommitHash,
+                to: trackingBranch,
+            });
+
+            isUpToDate = log.total === 0;
+            if (!isUpToDate) {
+                const currentBranch = await pluginRepo.branch();
+                await pluginRepo.pull('origin', currentBranch.current);
+            }
+
+            currentCommitHash = await pluginRepo.revparse(['HEAD']);
+        } catch (error) {
+            if (!canFallbackToBuiltinGit(configuredBackend, error)) {
+                throw error;
+            }
+
+            await runIsomorphicPluginUpdate();
+        }
     }
 
     const metadata = getPluginPackageMetadata(targetPath);
@@ -590,18 +563,48 @@ const isESModule = (file) => path.extname(file) === '.mjs';
  * be called before the server shuts down.
  */
 export async function loadPlugins(app, pluginsPath) {
-    try {
-        const exitHooks = [];
-        const emptyFn = () => { };
+    /** @type {Array<{ id: string, fn: Function }>} */
+    const exitEntries = [];
+    /** @type {string[]} */
+    const batchPluginIds = [];
+    let cleanupStarted = false;
+    /** @type {Promise<void> | null} */
+    let cleanupPromise = null;
+    const isCleanupStarted = () => cleanupStarted;
 
+    // Call all plugin exit hooks independently and isolate failures
+    const cleanup = () => {
+        if (!cleanupPromise) {
+            cleanupStarted = true;
+            cleanupPromise = (async () => {
+                try {
+                    const outcomes = await Promise.allSettled(
+                        exitEntries.map(async ({ fn }) => await fn()),
+                    );
+                    outcomes.forEach((outcome, index) => {
+                        if (outcome.status === 'rejected') {
+                            console.error(`Failed to clean up server plugin '${exitEntries[index].id}':`, outcome.reason);
+                        }
+                    });
+                } finally {
+                    for (const id of batchPluginIds) {
+                        loadedPlugins.delete(id);
+                    }
+                }
+            })();
+        }
+        return cleanupPromise;
+    };
+
+    try {
         // Server plugins are disabled.
         if (!enableServerPlugins) {
-            return emptyFn;
+            return cleanup;
         }
 
         // Plugins directory does not exist.
         if (!fs.existsSync(pluginsPath)) {
-            return emptyFn;
+            return cleanup;
         }
 
         // Android stores plugins outside the runtime. Import through its prepared
@@ -615,40 +618,73 @@ export async function loadPlugins(app, pluginsPath) {
 
         // No plugins to load.
         if (files.length === 0) {
-            return emptyFn;
+            return cleanup;
         }
 
         await updatePlugins(pluginsPath);
 
+        const host = await createHostDescriptor();
+        const persistentPluginsRoot = path.resolve(pluginsPath);
+
         for (const file of files) {
             const pluginFilePath = path.join(loadPath, file);
 
-            if (fs.statSync(pluginFilePath).isDirectory()) {
-                await loadFromDirectory(app, pluginFilePath, exitHooks);
-                continue;
-            }
+            try {
+                if (fs.statSync(pluginFilePath).isDirectory()) {
+                    await loadFromDirectory(
+                        app,
+                        pluginFilePath,
+                        exitEntries,
+                        host,
+                        batchPluginIds,
+                        path.resolve(persistentPluginsRoot, file),
+                        isCleanupStarted,
+                    );
+                    continue;
+                }
 
-            // Not a JavaScript file.
-            if (!isCommonJS(file) && !isESModule(file)) {
-                continue;
-            }
+                // Not a JavaScript file.
+                if (!isCommonJS(file) && !isESModule(file)) {
+                    continue;
+                }
 
-            await loadFromFile(app, pluginFilePath, exitHooks);
+                await loadFromFile(
+                    app,
+                    pluginFilePath,
+                    exitEntries,
+                    host,
+                    batchPluginIds,
+                    persistentPluginsRoot,
+                    isCleanupStarted,
+                );
+            } catch (entryError) {
+                console.error(`Failed to inspect plugin entry ${pluginFilePath}:`, entryError);
+            }
         }
 
         if (loadedPlugins.size > 0) {
             console.log(`${loadedPlugins.size} server plugin(s) are currently loaded. Make sure you know exactly what they do, and only install plugins from trusted sources!`);
         }
 
-        // Call all plugin "exit" functions at once and wait for them to finish
-        return () => Promise.all(exitHooks.map(exitFn => exitFn()));
+        return cleanup;
     } catch (error) {
         console.error('Plugin loading failed.', error);
-        return () => { };
+        return cleanup;
     }
 }
 
-async function loadFromDirectory(app, pluginDirectoryPath, exitHooks) {
+/**
+ * Loads and initializes a plugin from a directory.
+ * @param {import('express').Express} app Express app
+ * @param {string} pluginDirectoryPath Path to plugin directory
+ * @param {Array<{ id: string, fn: Function }>} exitEntries Collected exit entries for this load batch
+ * @param {object} host Shared host descriptor
+ * @param {string[]} batchPluginIds Plugin IDs registered in this load batch
+ * @param {string} pluginDir Persistent physical plugin directory path
+ * @param {Function} isCleanupStarted Batch cleanup state predicate
+ * @returns {Promise<void>}
+ */
+async function loadFromDirectory(app, pluginDirectoryPath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted) {
     const files = fs.readdirSync(pluginDirectoryPath);
 
     // No plugins to load.
@@ -657,11 +693,14 @@ async function loadFromDirectory(app, pluginDirectoryPath, exitHooks) {
     }
 
     // Plugin is an npm package.
+    let attemptedPackageMain = null;
     const packageJsonFilePath = path.join(pluginDirectoryPath, 'package.json');
     if (fs.existsSync(packageJsonFilePath)) {
-        if (await loadFromPackage(app, packageJsonFilePath, exitHooks)) {
+        const result = await loadFromPackage(app, packageJsonFilePath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted);
+        if (result.loaded) {
             return;
         }
+        attemptedPackageMain = result.attemptedPath;
     }
 
     // Plugin is a module file.
@@ -669,8 +708,11 @@ async function loadFromDirectory(app, pluginDirectoryPath, exitHooks) {
 
     for (const fileType of fileTypes) {
         const filePath = path.join(pluginDirectoryPath, fileType);
+        if (attemptedPackageMain && path.resolve(filePath) === attemptedPackageMain) {
+            continue;
+        }
         if (fs.existsSync(filePath)) {
-            if (await loadFromFile(app, filePath, exitHooks)) {
+            if (await loadFromFile(app, filePath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted)) {
                 return;
             }
         }
@@ -681,37 +723,46 @@ async function loadFromDirectory(app, pluginDirectoryPath, exitHooks) {
  * Loads and initializes a plugin from an npm package.
  * @param {import('express').Express} app Express app
  * @param {string} packageJsonPath Path to package.json file
- * @param {Array<Function>} exitHooks Array of functions to be run on plugin exit. Will be pushed to if the plugin has
- * an "exit" function.
- * @returns {Promise<boolean>} Promise that resolves to true if plugin was loaded successfully
+ * @param {Array<{ id: string, fn: Function }>} exitEntries Collected exit entries for this load batch
+ * @param {object} host Shared host descriptor
+ * @param {string[]} batchPluginIds Plugin IDs registered in this load batch
+ * @param {string} pluginDir Persistent physical plugin directory path
+ * @param {Function} isCleanupStarted Batch cleanup state predicate
+ * @returns {Promise<{ loaded: boolean, attemptedPath: string | null }>} Load result and resolved main entry path
  */
-async function loadFromPackage(app, packageJsonPath, exitHooks) {
+async function loadFromPackage(app, packageJsonPath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted) {
+    let attemptedPath = null;
     try {
         const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
         if (packageJson.main) {
             const pluginFilePath = path.join(path.dirname(packageJsonPath), packageJson.main);
-            return await loadFromFile(app, pluginFilePath, exitHooks);
+            attemptedPath = path.resolve(pluginFilePath);
+            const loaded = await loadFromFile(app, pluginFilePath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted);
+            return { loaded, attemptedPath };
         }
     } catch (error) {
         console.error(`Failed to load plugin from ${packageJsonPath}: ${error}`);
     }
-    return false;
+    return { loaded: false, attemptedPath };
 }
 
 /**
  * Loads and initializes a plugin from a file.
  * @param {import('express').Express} app Express app
- * @param {string} pluginFilePath Path to plugin directory
- * @param {Array.<Function>} exitHooks Array of functions to be run on plugin exit. Will be pushed to if the plugin has
- * an "exit" function.
+ * @param {string} pluginFilePath Path to plugin entry file
+ * @param {Array<{ id: string, fn: Function }>} exitEntries Collected exit entries for this load batch
+ * @param {object} host Shared host descriptor
+ * @param {string[]} batchPluginIds Plugin IDs registered in this load batch
+ * @param {string} pluginDir Persistent physical plugin directory path
+ * @param {Function} isCleanupStarted Batch cleanup state predicate
  * @returns {Promise<boolean>} Promise that resolves to true if plugin was loaded successfully
  */
-async function loadFromFile(app, pluginFilePath, exitHooks) {
+async function loadFromFile(app, pluginFilePath, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted) {
     try {
         const fileUrl = url.pathToFileURL(pluginFilePath).toString();
         const plugin = await import(fileUrl);
         console.log(`Initializing plugin from ${pluginFilePath}`);
-        return await initPlugin(app, plugin, exitHooks);
+        return await initPlugin(app, plugin, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted);
     } catch (error) {
         console.error(`Failed to load plugin from ${pluginFilePath}: ${error}`);
         return false;
@@ -731,13 +782,16 @@ function isValidPluginID(id) {
  * Initializes a plugin module.
  * @param {import('express').Express} app Express app
  * @param {any} plugin Plugin module
- * @param {Array.<Function>} exitHooks Array of functions to be run on plugin exit. Will be pushed to if the plugin has
- * an "exit" function.
+ * @param {Array<{ id: string, fn: Function }>} exitEntries Collected exit entries for this load batch
+ * @param {object} host Shared host descriptor
+ * @param {string[]} batchPluginIds Plugin IDs registered in this load batch
+ * @param {string} pluginDir Persistent physical plugin directory path
+ * @param {Function} isCleanupStarted Batch cleanup state predicate
  * @returns {Promise<boolean>} Promise that resolves to true if plugin was initialized successfully
  */
-async function initPlugin(app, plugin, exitHooks) {
+async function initPlugin(app, plugin, exitEntries, host, batchPluginIds, pluginDir, isCleanupStarted) {
     const info = plugin.info || plugin.default?.info;
-    if (typeof info !== 'object') {
+    if (!info || typeof info !== 'object') {
         console.error('Failed to load plugin module; plugin info not found');
         return false;
     }
@@ -771,10 +825,40 @@ async function initPlugin(app, plugin, exitHooks) {
 
     // Allow the plugin to register API routes under /api/plugins/[plugin ID] via a router
     const router = express.Router();
+    /** @type {Function[]} */
+    const pluginExitHooks = [];
+    let initCompleted = false;
+    const context = createPluginContext({
+        host,
+        pluginInfo: info,
+        pluginDir,
+        registerExitHook: (fn) => {
+            if (!initCompleted) {
+                pluginExitHooks.push(fn);
+                return;
+            }
+            if (isCleanupStarted()) {
+                throw new Error(`Cannot register onExit hook for server plugin '${id}' after cleanup has started`);
+            }
+            exitEntries.push({ id, fn });
+        },
+    });
 
-    await init(router);
+    try {
+        await init(router, context);
+    } catch (error) {
+        for (const fn of [...pluginExitHooks].reverse()) {
+            try {
+                await fn();
+            } catch (rollbackError) {
+                console.error(`Failed to roll back server plugin '${id}':`, rollbackError);
+            }
+        }
+        throw error;
+    }
 
     loadedPlugins.set(id, plugin);
+    batchPluginIds.push(id);
 
     // Add API routes to the app if the plugin registered any
     if (router.stack.length > 0) {
@@ -783,8 +867,12 @@ async function initPlugin(app, plugin, exitHooks) {
 
     const exit = plugin.exit || plugin.default?.exit;
     if (typeof exit === 'function') {
-        exitHooks.push(exit);
+        exitEntries.push({ id, fn: exit });
     }
+    for (const fn of pluginExitHooks) {
+        exitEntries.push({ id, fn });
+    }
+    initCompleted = true;
 
     return true;
 }
@@ -809,15 +897,32 @@ async function updatePlugins(pluginsPath) {
     console.log(color.blue('Auto-updating server plugins... Set'), color.yellow('enableServerPluginsAutoUpdate: false'), color.blue('in config.yaml to disable this feature.'));
 
     let pluginsToUpdate = 0;
+    const configuredBackend = getConfiguredGitBackend();
+    const useSystemGit = shouldUseSystemGit(configuredBackend);
 
     for (const directory of directories) {
         try {
             const pluginPath = path.join(pluginsPath, directory);
-            try {
-                if (!commandExistsSync('git')) {
-                    throw new Error('Git is not installed on the server');
+            const runIsomorphicAutoUpdate = async () => {
+                if (!fs.existsSync(path.join(pluginPath, '.git'))) {
+                    return;
                 }
 
+                const result = await updateServerPluginWithIsomorphic(pluginPath);
+                if (result.isUpToDate) {
+                    return;
+                }
+
+                pluginsToUpdate++;
+                console.log(`Plugin ${color.green(directory)} updated with isomorphic-git to commit ${color.cyan(result.currentCommitHash)}`);
+            };
+
+            if (!useSystemGit) {
+                await runIsomorphicAutoUpdate();
+                continue;
+            }
+
+            try {
                 const pluginRepo = git(pluginPath);
                 const isRepo = await pluginRepo.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
                 if (!isRepo) {
@@ -841,17 +946,11 @@ async function updatePlugins(pluginsPath) {
                 const latestCommit = await pluginRepo.revparse(['HEAD']);
                 console.log(`Plugin ${color.green(directory)} updated to commit ${color.cyan(latestCommit)}`);
             } catch (error) {
-                if (!isGitUnavailableError(error)) {
+                if (!canFallbackToBuiltinGit(configuredBackend, error)) {
                     throw error;
                 }
 
-                const result = await updateServerPluginWithIsomorphic(pluginPath);
-                if (result.isUpToDate) {
-                    continue;
-                }
-
-                pluginsToUpdate++;
-                console.log(`Plugin ${color.green(directory)} updated with isomorphic-git to commit ${color.cyan(result.currentCommitHash)}`);
+                await runIsomorphicAutoUpdate();
             }
         } catch (error) {
             console.error(color.red(`Failed to update plugin ${directory}: ${error.message}`));

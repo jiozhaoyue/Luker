@@ -1,51 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
-// Client for the server-side renderer capture endpoints. On HarmonyOS the
-// capture cannot run inside the WebView bridge, so it lives in the bundled
-// node backend and reaches the page as ordinary same-origin HTTP.
+// Client for the backend diagnostics endpoints (status, Node memory stats,
+// Node heap snapshots, and capture artifact downloads).
 import { getRequestHeaders } from '../script.js';
 
 const STATUS_URL = '/api/debug/capture/status';
-const HEAP_URL = '/api/debug/capture/heap';
-const TRACE_START_URL = '/api/debug/capture/trace/start';
-const TRACE_STOP_URL = '/api/debug/capture/trace/stop';
+const MEMORY_URL = '/api/debug/capture/memory';
+const NODE_HEAP_URL = '/api/debug/capture/node-heap';
 const ARTIFACT_URL = '/api/debug/capture/artifact/';
 
 async function readEnvelope(response) {
     const body = await response.json();
     if (!response.ok) {
-        throw new Error(body.error || `renderer capture request failed: ${response.status}`);
+        throw new Error(body.error || `backend capture request failed: ${response.status}`);
     }
     return body;
 }
 
 /**
- * @returns {Promise<{available: boolean, recording: boolean, reason: string|null}>}
+ * @returns {Promise<{nodeHeapAvailable?: boolean}>}
  */
 export async function readCaptureStatus() {
     return await readEnvelope(await fetch(STATUS_URL, { headers: getRequestHeaders({ omitContentType: true }) }));
 }
 
 /**
- * @returns {Promise<{name: string, bytes: number}>}
+ * @returns {Promise<object>}
  */
-export async function requestHeapSnapshot() {
-    return await readEnvelope(await fetch(HEAP_URL, { method: 'POST', headers: getRequestHeaders() }));
-}
-
-/**
- * @returns {Promise<{name: string}>}
- */
-export async function requestTraceStart() {
-    return await readEnvelope(await fetch(TRACE_START_URL, { method: 'POST', headers: getRequestHeaders() }));
+export async function readNodeMemoryStats() {
+    return await readEnvelope(await fetch(MEMORY_URL, { headers: getRequestHeaders({ omitContentType: true }) }));
 }
 
 /**
  * @returns {Promise<{name: string, bytes: number}>}
  */
-export async function requestTraceStop() {
-    return await readEnvelope(await fetch(TRACE_STOP_URL, { method: 'POST', headers: getRequestHeaders() }));
+export async function requestNodeHeapSnapshot() {
+    return await readEnvelope(await fetch(NODE_HEAP_URL, { method: 'POST', headers: getRequestHeaders() }));
 }
 
 /**

@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { jest, describe, test, expect, beforeEach } from '@jest/globals';
+import {
+    CC_PROFILE_DEFAULTS,
+    normalizeConnectionProfile,
+    resolveChatProfileKnobs,
+    resolveProfileCommandExecution,
+} from '../../public/scripts/extensions/connection-manager/profile-normalization.js';
+
+const settings = { connectionManager: { profiles: [] } };
+jest.unstable_mockModule('../../public/script.js', () => ({ CONNECT_API_MAP: {} }));
+jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({ extension_settings: settings }));
+jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
+    chat_completion_sources: {
+        CUSTOM: 'custom',
+        MAKERSUITE: 'makersuite',
+        OPENAI: 'openai',
+    },
+    proxies: [],
+}));
+
+const { resolveChatCompletionRequestProfile } = await import(
+    '../../public/scripts/extensions/connection-manager/profile-resolver.js'
+);
+
+describe('CC profile normalization backfills canonical defaults and removes legacy exclude', () => {
+    test('backfills all canonical CC_PROFILE_DEFAULTS on minimal cc profiles so switching clears stale values', () => {
+        const legacyGeminiProfile = {
+            id: 'legacy-gemini',
+            name: 'Legacy Gemini',
+            mode: 'cc',
+            api: 'makersuite',
+            model: 'gemini-3.1-pro-preview',
+        };
+
+        const mutated = normalizeConnectionProfile(legacyGeminiProfile);
+
+        expect(mutated).toBe(true);
+        for (const [field, expectedDefault] of Object.entries(CC_PROFILE_DEFAULTS)) {
+            expect(legacyGeminiProfile[field]).toBe(expectedDefault);
+        }
+        expect(legacyGeminiProfile['function-calling-plain-text']).toBe('false');
+        expect(legacyGeminiProfile['prompt-post-processing']).toBe('none');
+        expect(legacyGeminiProfile['openrouter-middleout']).toBe('on');
+        expect(Object.hasOwn(legacyGeminiProfile, 'exclude')).toBe(false);
+
+        for (const command of ['custom-include-body', 'custom-exclude-body', 'custom-include-headers']) {
+            expect(resolveProfileCommandExecution(legacyGeminiProfile, command)).toEqual({
+                skip: false,
+                argument: '',
+                forceEmpty: true,
+            });
+        }
+        expect(resolveProfileCommandExecution(legacyGeminiProfile, 'function-calling-plain-text')).toEqual({
+            skip: false,
+            argument: 'false',
+            forceEmpty: false,
+        });
+        expect(resolveProfileCommandExecution(legacyGeminiProfile, 'prompt-post-processing')).toEqual({
+            skip: false,
+            argument: 'none',
+            forceEmpty: false,
+        });
+    });
+
+    test('backfills nullish fields while preserving explicit values', () => {
+        const profile = {
+            id: 'partial-cc',
+            name: 'Partial CC',
+            mode: 'cc',
+            api: 'custom',
+            'custom-models': '[]',
+            'custom-include-body': 'top_k: 20',
+            'custom-exclude-body': null,
+            'custom-include-headers': undefined,
+            'function-calling-plain-text': 'true',
+            'prompt-post-processing': 'merge',
+        };
+
+        const mutated = normalizeConnectionProfile(profile);
+
+        expect(mutated).toBe(true);
+        expect(profile['custom-include-body']).toBe('top_k: 20');
+        expect(profile['custom-exclude-body']).toBe('');
+        expect(profile['custom-include-headers']).toBe('');
+        expect(profile['function-calling-plain-text']).toBe('true');
+        expect(profile['prompt-post-processing']).toBe('merge');
+    });
+
+    test('strips legacy profile.exclude and backfills omitted fields instead of preserving exclusions', () => {
+        const legacyExcludedProfile = {
+            id: 'legacy-excluded-cc',
+            name: 'Legacy Excluded',
+            mode: 'cc',
+            api: 'makersuite',
+            'custom-models': '[]',
+            exclude: ['custom-include-body', 'function-calling-plain-text'],
+        };
+
+        const mutated = normalizeConnectionProfile(legacyExcludedProfile);
+
+        expect(mutated).toBe(true);
+        expect(Object.hasOwn(legacyExcludedProfile, 'exclude')).toBe(false);
+        expect(legacyExcludedProfile['custom-include-body']).toBe('');
+        expect(legacyExcludedProfile['function-calling-plain-text']).toBe('false');
+        expect(resolveProfileCommandExecution(legacyExcludedProfile, 'custom-include-body')).toEqual({
+            skip: false,
+            argument: '',
+            forceEmpty: true,
+        });
+        expect(resolveProfileCommandExecution(legacyExcludedProfile, 'function-calling-plain-text')).toEqual({
+            skip: false,
+            argument: 'false',
+            forceEmpty: false,
+        });
+    });
+
+    test('resolveProfileCommandExecution executes stored field even if an unnormalized object still carries exclude', () => {
+        const unnormalized = {
+            id: 'stale-excluded',
+            name: 'Stale Excluded',
+            mode: 'cc',
+            api: 'makersuite',
+            'custom-include-body': 'reasoning_effort: high',
+            exclude: ['custom-include-body'],
+        };
+
+        expect(resolveProfileCommandExecution(unnormalized, 'custom-include-body')).toEqual({
+            skip: false,
+            argument: 'reasoning_effort: high',
+            forceEmpty: true,
+        });
+    });
+
+    test('does not backfill cc fields on non-cc profiles and strips legacy exclude', () => {
+        const tcProfile = {
+            id: 'tc-1',
+            name: 'Legacy TC',
+            mode: 'tc',
+            api: 'kobold',
+            exclude: ['model'],
+        };
+
+        const mutated = normalizeConnectionProfile(tcProfile);
+
+        expect(mutated).toBe(true);
+        expect(Object.hasOwn(tcProfile, 'exclude')).toBe(false);
+        expect(Object.hasOwn(tcProfile, 'custom-include-body')).toBe(false);
+        expect(Object.hasOwn(tcProfile, 'function-calling-plain-text')).toBe(false);
+    });
+});
+
+describe('resolveChatProfileKnobs and profile-resolver isolation against main-API bleed', () => {
+    beforeEach(() => {
+        settings.connectionManager.profiles = [];
+    });
+
+    test('emits explicit safe defaults for all cc knobs when a profile omits those keys', () => {
+        settings.connectionManager.profiles = [
+            {
+                name: 'Legacy Gemini',
+                mode: 'cc',
+                api: 'makersuite',
+                model: 'gemini-3.1-pro-preview',
+            },
+        ];
+
+        const { apiSettingsOverride } = resolveChatCompletionRequestProfile({
+            profileName: 'Legacy Gemini',
+            defaultSource: 'custom',
+        });
+
+        expect(apiSettingsOverride).toMatchObject({
+            chat_completion_source: 'makersuite',
+            google_model: 'gemini-3.1-pro-preview',
+            base_url: '',
+            custom_prompt_post_processing: '',
+            function_calling_plain_text: false,
+            function_calling_plain_text_error_retry: false,
+            function_calling_plain_text_error_retry_max_attempts: 3,
+            claude_enable_system_prompt_cache: false,
+            claude_extended_ttl: false,
+            claude_caching_at_depth: -1,
+            gemini_enable_system_prompt_cache: false,
+            gemini_enable_history_cache: false,
+            gemini_cache_keep_recent_turns: 2,
+            openrouter_providers: [],
+            openrouter_quantizations: [],
+            openrouter_allow_fallbacks: true,
+            openrouter_use_fallback: false,
+            openrouter_middleout: 'on',
+            custom_include_body: '',
+            custom_exclude_body: '',
+            custom_include_headers: '',
+            reverse_proxy: '',
+            proxy_password: '',
+        });
+    });
+
+    test('normalizes prompt-post-processing "none" to empty string and preserves explicit knob values', () => {
+        const noneKnobs = resolveChatProfileKnobs({ 'prompt-post-processing': 'none' });
+        expect(noneKnobs.customPromptPostProcessing).toBe('');
+
+        settings.connectionManager.profiles = [
+            {
+                name: 'Custom With Params',
+                mode: 'cc',
+                api: 'custom',
+                model: 'gpt-5',
+                'prompt-post-processing': 'strict',
+                'function-calling-plain-text': 'true',
+                'function-calling-plain-text-error-retry': 'true',
+                'function-calling-plain-text-error-retry-max-attempts': '5',
+                'claude-enable-system-prompt-cache': 'true',
+                'claude-extended-ttl': 'true',
+                'claude-caching-at-depth': '2',
+                'gemini-enable-system-prompt-cache': 'true',
+                'gemini-enable-history-cache': 'true',
+                'gemini-cache-keep-recent-turns': '4',
+                'openrouter-providers': '["Anthropic"]',
+                'openrouter-quantizations': '["fp8"]',
+                'openrouter-allow-fallbacks': 'false',
+                'openrouter-use-fallback': 'true',
+                'openrouter-middleout': 'off',
+                'custom-include-body': 'reasoning_effort: high\n',
+                'custom-exclude-body': '- top_p\n',
+                'custom-include-headers': 'X-Test: 1\n',
+            },
+        ];
+
+        const { apiSettingsOverride } = resolveChatCompletionRequestProfile({
+            profileName: 'Custom With Params',
+            defaultSource: 'makersuite',
+        });
+
+        expect(apiSettingsOverride).toMatchObject({
+            chat_completion_source: 'custom',
+            custom_model: 'gpt-5',
+            custom_prompt_post_processing: 'strict',
+            function_calling_plain_text: true,
+            function_calling_plain_text_error_retry: true,
+            function_calling_plain_text_error_retry_max_attempts: 5,
+            claude_enable_system_prompt_cache: true,
+            claude_extended_ttl: true,
+            claude_caching_at_depth: 2,
+            gemini_enable_system_prompt_cache: true,
+            gemini_enable_history_cache: true,
+            gemini_cache_keep_recent_turns: 4,
+            openrouter_providers: ['Anthropic'],
+            openrouter_quantizations: ['fp8'],
+            openrouter_allow_fallbacks: false,
+            openrouter_use_fallback: true,
+            openrouter_middleout: 'off',
+            custom_include_body: 'reasoning_effort: high\n',
+            custom_exclude_body: '- top_p\n',
+            custom_include_headers: 'X-Test: 1\n',
+        });
+    });
+
+    test('coerces null or undefined additional-parameter fields on a profile to empty strings', () => {
+        settings.connectionManager.profiles = [
+            {
+                name: 'Nullish Params',
+                mode: 'cc',
+                api: 'makersuite',
+                'custom-include-body': null,
+                'custom-exclude-body': undefined,
+                'custom-include-headers': null,
+            },
+        ];
+
+        const { apiSettingsOverride } = resolveChatCompletionRequestProfile({
+            profileName: 'Nullish Params',
+            defaultSource: 'custom',
+        });
+
+        expect(apiSettingsOverride.custom_include_body).toBe('');
+        expect(apiSettingsOverride.custom_exclude_body).toBe('');
+        expect(apiSettingsOverride.custom_include_headers).toBe('');
+    });
+});

@@ -6,9 +6,12 @@ import FormData from 'form-data';
 import express from 'express';
 
 import { getConfigValue, mergeObjectWithYaml, excludeKeysByYaml, trimV1, delay } from '../util.js';
+import { redactError, redactText, sanitizeUrl } from '../util/redact.js';
 import { setAdditionalHeaders } from '../additional-headers.js';
 import { readSecret, SECRET_KEYS, readProviderSecret } from './secrets.js';
 import { AIMLAPI_HEADERS, OPENROUTER_HEADERS, SILICONFLOW_ENDPOINT, ZAI_ENDPOINT, POLLINATIONS_ENDPOINT } from '../constants.js';
+import { runLukerDispatch } from '../luker-dispatch/runner.js';
+import { dispatchSdOpenaiImage } from '../luker-dispatch/providers/sd/openai-image.js';
 
 export const router = express.Router();
 
@@ -616,39 +619,10 @@ router.post('/workers-ai/models/embedding', async (request, response) => {
     }
 });
 
-router.post('/generate-image', async (request, response) => {
-    try {
-        const key = readSecret(request.user.directories, SECRET_KEYS.OPENAI);
-
-        if (!key) {
-            console.warn('No OpenAI key found');
-            return response.sendStatus(400);
-        }
-
-        console.debug('OpenAI request', request.body);
-
-        const result = await fetch('https://api.openai.com/v1/images/generations', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${key}`,
-            },
-            body: JSON.stringify(request.body),
-        });
-
-        if (!result.ok) {
-            const text = await result.text();
-            console.warn('OpenAI request failed', result.statusText, text);
-            return response.status(500).send(text);
-        }
-
-        const data = await result.json();
-        return response.json(data);
-    } catch (error) {
-        console.error(error);
-        response.status(500).send('Internal server error');
-    }
-});
+router.post('/generate-image', (request, response) => runLukerDispatch(request, response, {
+    endpoint: 'sd/openai',
+    select: () => dispatchSdOpenaiImage,
+}));
 
 router.post('/generate-video', async (request, response) => {
     try {
@@ -784,8 +758,9 @@ custom.post('/generate-voice', async (request, response) => {
             return response.sendStatus(400);
         }
 
+        const safeEndpoint = sanitizeUrl(provider_endpoint);
         console.debug('OpenAI-compatible TTS request', {
-            provider_endpoint,
+            provider_endpoint: safeEndpoint,
             requestBody,
         });
 
@@ -801,24 +776,25 @@ custom.post('/generate-voice', async (request, response) => {
 
         if (result.status >= 300 && result.status < 400) {
             const location = result.headers.get('location');
+            const safeLocation = location ? sanitizeUrl(location) : location;
             console.warn('OpenAI-compatible TTS provider returned redirect', {
-                provider_endpoint,
-                location,
+                provider_endpoint: safeEndpoint,
+                location: safeLocation,
                 status: result.status,
                 statusText: result.statusText,
                 requestBody,
             });
 
-            const redirectMessage = location
-                ? `TTS provider returned redirect ${result.status} to ${location}. Use the final /audio/speech endpoint URL.`
+            const redirectMessage = safeLocation
+                ? `TTS provider returned redirect ${result.status} to ${safeLocation}. Use the final /audio/speech endpoint URL.`
                 : `TTS provider returned redirect ${result.status}. Use the final /audio/speech endpoint URL.`;
             return response.status(502).send(redirectMessage);
         }
 
         if (!result.ok) {
-            const text = await readResponseTextSafely(result, 'OpenAI-compatible TTS');
+            const text = redactText(await readResponseTextSafely(result, 'OpenAI-compatible TTS'));
             console.warn('OpenAI-compatible TTS request failed', {
-                provider_endpoint,
+                provider_endpoint: safeEndpoint,
                 status: result.status,
                 statusText: result.statusText,
                 requestBody,
@@ -832,12 +808,13 @@ custom.post('/generate-voice', async (request, response) => {
         response.setHeader('Content-Type', result.headers.get('content-type') || 'audio/mpeg');
         return response.send(Buffer.from(buffer));
     } catch (error) {
+        const safeError = redactError(error);
         console.error('OpenAI-compatible TTS generation failed', {
-            provider_endpoint,
+            provider_endpoint: sanitizeUrl(provider_endpoint),
             requestBody,
-            error,
+            error: safeError,
         });
-        response.status(500).send(`TTS Generation Failed: ${error.message || 'Internal server error'}`);
+        response.status(500).send(`TTS Generation Failed: ${safeError?.message || 'Internal server error'}`);
     }
 });
 

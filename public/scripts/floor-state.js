@@ -31,6 +31,8 @@ import {
     buildSwipeMapFromChat,
     computeTargetState,
     shouldKeepCommit,
+    getActiveLogTailFloor,
+    pruneInactiveCommitsAboveFloor,
     truncateCommits,
     removeSwipeFromCommits,
     inferCommitTargetFromChat,
@@ -38,7 +40,7 @@ import {
     isTransientReason,
 } from './floor-state/core.js';
 import { applyPatch } from './util/fast-json-patch.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './lib/state-errors.js';
 
 const LOG_SUFFIX = '__floor_log';
 
@@ -67,6 +69,7 @@ async function makeDefaultDeps() {
         deleteChatState: script.deleteChatState,
         buildObjectPatchOperationsAsync: script.buildObjectPatchOperationsAsync,
         getChat: () => script.chat,
+        getCurrentChatId: script.getCurrentChatId,
     };
 }
 
@@ -84,19 +87,26 @@ async function makeDefaultDeps() {
 const allInstances = new Set();
 
 /**
- * Drive every live instance through a MESSAGE_DELETED settle.
- * Call BEFORE `eventSource.emit(MESSAGE_DELETED, ...)` from core.
+ * Drive every live instance through a floor-truncation settle (deleting,
+ * inserting, cloning, or moving messages from `fromFloor` onward).
+ * Call BEFORE `eventSource.emit(MESSAGE_DELETED, ...)` / `reloadCurrentChat()`
+ * from core.
+ *
+ * For tail truncations `fromFloor` equals the new `chat.length`; for mid-chat
+ * structural edits `fromFloor` is the earliest mutated message index so every
+ * commit at `floor >= fromFloor` is dropped while `floor < fromFloor` stays
+ * intact.
  *
  * Serial loop: instances live in independent namespaces and don't depend
  * on each other, but the underlying chat-state writer typically serializes
  * per-chat anyway, so a parallel `Promise.all` would not buy speed.
  *
- * @param {number} newChatLength
+ * @param {number} fromFloor
  * @returns {Promise<void>}
  */
-export async function settleMessageDeleted(newChatLength) {
+export async function settleMessageDeleted(fromFloor) {
     for (const inst of allInstances) {
-        await inst.__handleMessageDeleted(newChatLength);
+        await inst.__handleMessageDeleted(fromFloor);
     }
 }
 
@@ -114,7 +124,7 @@ export async function settleMessageSwiped() {
  * Drive every live instance through a MESSAGE_SWIPE_DELETED settle.
  * Call BEFORE `eventSource.emit(MESSAGE_SWIPE_DELETED, ...)` from core.
  *
- * @param {{messageId: number, swipeId: number}} payload
+ * @param {{messageId: number, swipeId: number, newSwipeId?: number, wasActive?: boolean}} payload
  */
 export async function settleMessageSwipeDeleted(payload) {
     for (const inst of allInstances) {
@@ -155,6 +165,88 @@ export async function settleBranchCreated(payload) {
 export async function createFloorState(options) {
     const deps = await makeDefaultDeps();
     return createFloorStateWithDeps(options, deps);
+}
+
+/**
+ * Pure read-only snapshot of a floor-state namespace.
+ *
+ * Unlike `createFloorState()`, this helper never registers into `allInstances`,
+ * never runs legacy migration, never writes `__orphans` backups or truncates
+ * broken logs, and never calls `updateChatState` / `deleteChatState`.
+ *
+ * @param {{ namespace: string }} options
+ * @param {object|null} [depsOverride=null]
+ * @returns {Promise<{ ok: boolean, state: object|null, reason?: string, hint?: string }>}
+ */
+export async function readFloorStateSnapshot(options, depsOverride = null) {
+    const namespace = String(options?.namespace ?? '').trim().toLowerCase();
+    if (!namespace || namespace.endsWith(LOG_SUFFIX)) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: !namespace
+                ? 'readFloorStateSnapshot requires a non-empty namespace'
+                : `namespace must not end with "${LOG_SUFFIX}"`,
+        };
+    }
+
+    const runtime = depsOverride || await makeDefaultDeps();
+    if (typeof runtime?.getChatState !== 'function') {
+        return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_ARGS };
+    }
+
+    if (typeof runtime.getCurrentChatId === 'function') {
+        const chatId = String(runtime.getCurrentChatId() || '').trim();
+        if (!chatId) {
+            return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_TARGET };
+        }
+    }
+
+    const chat = typeof runtime.getChat === 'function' ? runtime.getChat() : null;
+    if (!Array.isArray(chat) && typeof runtime.getCurrentChatId !== 'function') {
+        return { ok: false, state: null, reason: STATE_ERROR_REASONS.VALIDATION_TARGET };
+    }
+
+    const logNamespace = `${namespace}${LOG_SUFFIX}`;
+    let logResult;
+    try {
+        logResult = await runtime.getChatState(logNamespace);
+    } catch (error) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: String(error?.message || error).slice(0, 120),
+        };
+    }
+    if (logResult && logResult.ok === false) {
+        return {
+            ok: false,
+            state: null,
+            reason: logResult.reason || STATE_ERROR_REASONS.HTTP_ERROR,
+            ...(logResult.hint ? { hint: logResult.hint } : {}),
+        };
+    }
+
+    const rawLog = logResult?.ok ? logResult.state : logResult;
+    const log = normalizeLog(rawLog);
+    if (log.commits.length === 0) {
+        return { ok: true, state: null };
+    }
+
+    const swipeMap = buildSwipeMapFromChat(Array.isArray(chat) ? chat : []);
+    try {
+        const state = computeTargetState(log.commits, swipeMap);
+        return { ok: true, state: state === null ? null : structuredClone(state) };
+    } catch (error) {
+        return {
+            ok: false,
+            state: null,
+            reason: STATE_ERROR_REASONS.REPLAY_BROKEN,
+            hint: String(error?.message || error).slice(0, 120),
+        };
+    }
 }
 
 /**
@@ -282,23 +374,13 @@ export function createFloorStateWithDeps(options, deps) {
      * own retry semantics; commit log lives in its own namespace so this
      * does not contend with business writes.
      *
-     * Enforces the log-append-order monotonicity invariant: a commit whose
-     * floor is below the most recent commit's floor is clamped UP to that
-     * floor before being appended. Truncate-by-floor on MESSAGE_DELETED only
-     * preserves a valid replay chain when floors never go backwards in append
-     * order — a single out-of-order commit lets `truncateCommits` drop a
-     * mid-log slice and leave later commits dangling, which then crashes
-     * replay inside fast-json-patch. Clamping up preserves the user's data
-     * (the commit still lands; only its anchor is adjusted to the safest
-     * value that maintains the invariant) and keeps the commit visible until
-     * the chat shrinks past the prior commit's floor, which matches how a
-     * user thinks about "stuff I just did sticks around until I delete the
-     * thing that triggered it."
-     *
-     * The clamp branch is unreachable when the caller is fs.patch — the
-     * public API now rejects monotonicity violations up front (Task 3.3) —
-     * but the clamp is kept as a defensive recovery for direct internal
-     * callers that bypass the public API.
+     * Enforces active-timeline floor monotonicity against the live chat's
+     * swipeMap: refuses any commit whose floor sits below an active commit
+     * (including one written concurrently before this updateChatState turn),
+     * and prunes unreachable commits strictly above `commit.floor` (floors
+     * beyond `chat.length` or inactive swipes on higher floors) so the stored
+     * log remains strictly monotonic in append order while keeping sibling
+     * swipes on `commit.floor` intact.
      *
      * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
      */
@@ -309,21 +391,32 @@ export function createFloorStateWithDeps(options, deps) {
                 'commit failed isValidCommit (malformed shape)',
             );
         }
+        let monotonicityViolation = null;
         const result = await runtime.updateChatState(logNamespace, (current) => {
+            monotonicityViolation = null;
             const next = normalizeLog(current);
-            let toAppend = commit;
-            if (next.commits.length > 0) {
-                const lastFloor = next.commits[next.commits.length - 1].floor;
-                if (commit.floor < lastFloor) {
-                    console.warn(
-                        `[floor-state:${namespace}] commit floor ${commit.floor} below log tail ${lastFloor}; clamping up to preserve monotonicity`,
-                    );
-                    toAppend = { ...commit, floor: lastFloor };
-                }
+            const liveSwipeMap = buildSwipeMapFromChat(runtime.getChat());
+            const activeTailFloor = getActiveLogTailFloor(next.commits, liveSwipeMap);
+            if (activeTailFloor > commit.floor) {
+                monotonicityViolation = makeStateError(
+                    STATE_ERROR_REASONS.VALIDATION_COMMIT,
+                    `override floor=${commit.floor} below log tail=${activeTailFloor}, would violate monotonicity`,
+                );
+                return current;
             }
-            next.commits.push(toAppend);
+            const pruned = pruneInactiveCommitsAboveFloor(next.commits, commit.floor, liveSwipeMap);
+            if (pruned.length < next.commits.length) {
+                console.info(
+                    `[floor-state:${namespace}] pruned ${next.commits.length - pruned.length} inactive commit(s) above floor ${commit.floor} before append`,
+                );
+                next.commits = pruned;
+            }
+            next.commits.push(commit);
             return next;
         });
+        if (monotonicityViolation) {
+            return monotonicityViolation;
+        }
         if (!result || result.ok === false) {
             const hint = logWriteFailedHint(namespace, result?.hint);
             console.warn(`[floor-state:${namespace}] appendCommit failed`, result);
@@ -333,19 +426,19 @@ export function createFloorStateWithDeps(options, deps) {
     }
 
     /**
-     * Truncate commits at floor >= newChatLength, then invalidate the cache.
+     * Truncate commits at floor >= fromFloor, then invalidate the cache.
      *
      * Enqueued through `updateQueue` so it can't observe / clobber an
      * in-flight update/patch/reset — same contract as every other write.
      */
-    async function handleMessageDeleted(newChatLength) {
+    async function handleMessageDeleted(fromFloor) {
         if (destroyed) return;
         return enqueueWrite(async () => {
             if (destroyed) return;
             beginPending();
             try {
                 const log = await readLog();
-                const survivors = truncateCommits(log.commits, Number(newChatLength));
+                const survivors = truncateCommits(log.commits, Number(fromFloor));
                 if (survivors.length !== log.commits.length) {
                     const writeResult = await writeLog({ version: LOG_VERSION, commits: survivors });
                     if (!writeResult.ok) {
@@ -364,6 +457,8 @@ export function createFloorStateWithDeps(options, deps) {
 
     /**
      * Drop deleted swipe and shift higher swipeIds down on that floor.
+     * When the deleted swipe was active, also truncate commits at higher floors
+     * so deleting an active mid-chat swipe cannot leave a gap in the chain.
      *
      * Enqueued through `updateQueue`; see handleMessageDeleted note.
      */
@@ -371,13 +466,14 @@ export function createFloorStateWithDeps(options, deps) {
         if (destroyed) return;
         const messageId = Number(payload?.messageId);
         const swipeId = Number(payload?.swipeId);
+        const truncateAfter = Boolean(payload?.wasActive);
         if (!Number.isInteger(messageId) || !Number.isInteger(swipeId)) return;
         return enqueueWrite(async () => {
             if (destroyed) return;
             beginPending();
             try {
                 const log = await readLog();
-                const next = removeSwipeFromCommits(log.commits, messageId, swipeId);
+                const next = removeSwipeFromCommits(log.commits, messageId, swipeId, { truncateAfter });
                 if (next.length !== log.commits.length || next.some((c, i) => c !== log.commits[i])) {
                     const writeResult = await writeLog({ version: LOG_VERSION, commits: next });
                     if (!writeResult.ok) {
@@ -447,7 +543,7 @@ export function createFloorStateWithDeps(options, deps) {
         if (destroyed) return;
         invalidateCache();
     };
-    const __handleMessageDeleted = (newChatLength) => handleMessageDeleted(newChatLength);
+    const __handleMessageDeleted = (fromFloor) => handleMessageDeleted(fromFloor);
     const __handleSwipeDeleted = (payload) => handleSwipeDeleted(payload);
     const __handleBranchCreated = (payload) => handleBranchCreated(payload);
 
@@ -520,15 +616,15 @@ export function createFloorStateWithDeps(options, deps) {
      * the log tail written by an earlier queued op.
      */
     async function patchImpl(operations, options) {
+        const chat = runtime.getChat();
         const hasOverride = options !== null && options !== undefined
             && typeof options === 'object'
             && options.floor !== undefined && options.floor !== null;
         const target = hasOverride
-            ? resolveCommitTarget(runtime.getChat(), options)
-            : inferCommitTargetFromChat(runtime.getChat());
+            ? resolveCommitTarget(chat, options)
+            : inferCommitTargetFromChat(chat);
         if (!target) {
             if (hasOverride) {
-                const chat = runtime.getChat();
                 const len = Array.isArray(chat) ? chat.length : 0;
                 return makeStateError(STATE_ERROR_REASONS.VALIDATION_COMMIT,
                     `override floor=${options?.floor} out of range (chat.length=${len})`);
@@ -536,16 +632,17 @@ export function createFloorStateWithDeps(options, deps) {
             return makeStateOk({ updated: false });
         }
 
-        // Monotonicity check at the public API surface: refuse override that would
-        // violate the append-order invariant rather than silently clamping.
+        // Monotonicity check against the active replay timeline: refuse an
+        // override below the highest surviving commit on the live chat, while
+        // letting `appendCommit` prune unreachable commits (inactive swipes or
+        // out-of-range floors) strictly above `target.floor`.
         if (hasOverride) {
             const log = await readLog();
-            if (log.commits.length > 0) {
-                const lastFloor = log.commits[log.commits.length - 1].floor;
-                if (target.floor < lastFloor) {
-                    return makeStateError(STATE_ERROR_REASONS.VALIDATION_COMMIT,
-                        `override floor=${target.floor} below log tail=${lastFloor}, would violate monotonicity`);
-                }
+            const swipeMap = buildSwipeMapFromChat(chat);
+            const activeTailFloor = getActiveLogTailFloor(log.commits, swipeMap);
+            if (activeTailFloor > target.floor) {
+                return makeStateError(STATE_ERROR_REASONS.VALIDATION_COMMIT,
+                    `override floor=${target.floor} below log tail=${activeTailFloor}, would violate monotonicity`);
             }
         }
 
@@ -753,12 +850,12 @@ export function createFloorStateWithDeps(options, deps) {
      * anyway once they noticed the broken state.
      */
     async function recoverByTruncatingBrokenFloor(log, swipeMap, replayError) {
-        const probe = {};
+        let probe = {};
         let brokenIndex = -1;
         for (let i = 0; i < log.commits.length; i++) {
             const commit = log.commits[i];
             if (!shouldKeepCommit(commit, swipeMap)) continue;
-            try { applyPatch(probe, commit.patches, false, true); } catch (_) { brokenIndex = i; break; }
+            try { probe = applyPatch(probe, commit.patches, false, true).newDocument; } catch (_) { brokenIndex = i; break; }
         }
         if (brokenIndex < 0) {
             return { ok: false, state: null,

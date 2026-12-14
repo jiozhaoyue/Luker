@@ -6,7 +6,7 @@ Luker 可以執行在你自己的電腦或手機上。選擇適合你的方式�
 
 ## 獨立 App
 
-將完整的 Luker 服務與介面打包在單一 App 內，是一個獨立執行的應用。開啟即顯示完整介面，不需要終端與瀏覽器位址。
+在原生應用程式中執行 Luker 介面。Full 完整版在應用程式內打包本機 Luker 服務，行動端還提供用於連線既有遠端伺服器的 Lite 輕量版。
 
 | 平台 | 取得方式 | 所需依賴 |
 | --- | --- | --- |
@@ -16,6 +16,15 @@ Luker 可以執行在你自己的電腦或手機上。選擇適合你的方式�
 | HarmonyOS | [從原始碼建置](/zh-TW/guide/harmonyos) | Node.js >= 24.0、DevEco Studio |
 
 iPhone 與 iPad 透過自簽名 IPA 安裝，不經過 App Store。
+
+### 行動端 Full 與 Lite 版本
+
+Android、iOS 與 HarmonyOS 均提供兩個版本：
+
+- **Full 完整版**：內建本機 Luker 服務，可在裝置上獨立執行，也可連線遠端 Luker 伺服器。
+- **Lite 輕量版**：移除內建本機服務，安裝包更小，專門用於連線已部署的遠端 Luker 伺服器。Lite 使用獨立的應用程式識別碼，可與完整版同時安裝在同一台裝置上。
+
+桌面端應用程式始終內建本機服務。
 
 ## Docker
 
@@ -58,6 +67,58 @@ docker compose up -d
 ```bash
 docker compose pull
 docker compose up -d
+```
+
+## npm
+
+透過全域 CLI 命令安裝並啟動 Luker，需要 Node.js >= 24.0。
+
+### 1. 安裝
+
+```bash
+npm install -g @funnycups/luker
+```
+
+如需安裝預發布版或開發快照，可在套件名稱後指定頻道標籤：
+
+```bash
+# 預發布版
+npm install -g @funnycups/luker@rc
+
+# release 分支最新開發快照
+npm install -g @funnycups/luker@dev
+```
+
+::: tip SQLite 儲存引擎
+npm 11 預設跳過原生擴充套件的安裝指令碼。如需使用 SQLite 儲存引擎，安裝時附帶 `--allow-scripts=better-sqlite3`：
+
+```bash
+npm install -g --allow-scripts=better-sqlite3 @funnycups/luker
+```
+:::
+
+### 2. 啟動服務
+
+```bash
+luker
+```
+
+### 3. 資料目錄
+
+`luker` 命令將設定檔、使用者資料、伺服端外掛、備份與全域第三方擴充功能統一存放在應用程式資料目錄下：
+
+| 平台 | 路徑 |
+| --- | --- |
+| macOS | `~/Library/Application Support/Luker` |
+| Windows | `%LOCALAPPDATA%\Luker\Data` |
+| Linux | `~/.local/share/Luker` |
+
+### 4. 更新
+
+發現新版本時，確認應用內更新提示即可安裝目標版本，完成後重啟 `luker` 程序。也可透過命令列直接更新：
+
+```bash
+npm install -g @funnycups/luker
 ```
 
 ## Git Clone
@@ -118,7 +179,7 @@ http://localhost:8000
 ```
 
 ::: tip 獨立 App 使用者
-桌面端、Android、HarmonyOS 版本開啟後直接顯示完整介面，不需要另外使用瀏覽器存取地址。
+桌面端與行動端 Full 版本在開啟後直接顯示完整介面。行動端 Lite 版本首次啟動時提示輸入遠端 Luker 伺服器位址。
 :::
 
 ### 設定 API 連線
@@ -156,3 +217,4 @@ Luker 完全相容 SillyTavern 的資料。如果你是 SillyTavern 使用者，
 - [設定 API 連線](/zh-TW/basics/connections) —— 連接你的 LLM 服務
 - [了解角色卡](/zh-TW/basics/character-cards) —— 開始你的第一次角色扮演
 - [從 SillyTavern 遷移](/zh-TW/guide/migration) —— 如果你是 SillyTavern 使用者
+- [了解使用者設定新增功能](/zh-TW/features/user-settings-additions) —— 資料目錄、備份、同步與儲存工具

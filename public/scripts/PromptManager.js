@@ -14,6 +14,7 @@ import { t } from './i18n.js';
 import { showUndoToast } from './undo-toast.js';
 import { estimateTotalTokensFromCache } from './util/prompt-token-estimate.js';
 import { INJECTION_POSITION, getPromptInjectionPosition } from './prompt-injections.js';
+import { createSingleFlightCoalescer } from './lib/prompt-dry-run-coalescer.js';
 
 function debouncePromise(func, delay) {
     let timeoutId;
@@ -516,7 +517,11 @@ class PromptManager {
         /** Debounced version of render */
         this.renderDebounced = debounce(this.render.bind(this), debounce_timeout.relaxed);
         this.renderRequestId = 0;
+        this._listItemsPopulatedInShellRender = false;
         this.deferredTryGenerateRequestId = 0;
+        this._pendingDryRunOnVisible = false;
+        this._visibilityObserver = null;
+        this._tryGenerateCoalescer = createSingleFlightCoalescer(() => this.tryGenerate());
         /**
          * Schedules the dry-run Generate that powers token-count display.
          *
@@ -559,6 +564,31 @@ class PromptManager {
 
 
     /**
+     * Create an ephemeral, DOM-free PromptManager bound to an isolated
+     * serviceSettings snapshot for a single prompt assembly pass.
+     * Never registers DOM/event listeners, never renders, and never persists.
+     *
+     * @param {object} serviceSettings Isolated settings snapshot
+     * @param {object} [options]
+     * @param {import('./openai.js').TokenHandler | null} [options.tokenHandler] Dedicated token handler so global UI counts remain untouched
+     * @returns {PromptManager}
+     */
+    createEphemeralForSettings(serviceSettings, { tokenHandler = null } = {}) {
+        const scoped = new PromptManager();
+        scoped.configuration = {
+            ...this.configuration,
+            ...(this.configuration?.promptOrder ? { promptOrder: { ...this.configuration.promptOrder } } : {}),
+            ...(this.configuration?.defaultPrompts ? { defaultPrompts: { ...this.configuration.defaultPrompts } } : {}),
+            ...(Array.isArray(this.configuration?.toggleDisabled) ? { toggleDisabled: [...this.configuration.toggleDisabled] } : {}),
+        };
+        scoped.tokenHandler = tokenHandler || new TokenHandler(() => { throw new Error('Token handler not set'); });
+        scoped.serviceSettings = serviceSettings;
+        scoped.activeCharacter = this.activeCharacter;
+        scoped.sanitizeServiceSettings();
+        return scoped;
+    }
+
+    /**
      * Initializes the PromptManager with provided configuration and service settings.
      *
      * Sets up various handlers for user interactions, event listeners and initial rendering of prompts.
@@ -572,6 +602,7 @@ class PromptManager {
         this.tokenHandler = this.tokenHandler || new TokenHandler(() => { throw new Error('Token handler not set'); });
         this.serviceSettings = serviceSettings;
         this.containerElement = document.getElementById(this.configuration.containerIdentifier);
+        this.#observeContainerVisibility();
 
         if ('global' === this.configuration.promptOrder.strategy) this.activeCharacter = { id: this.configuration.promptOrder.dummyId };
 
@@ -1464,6 +1495,18 @@ class PromptManager {
     }
 
     /**
+     * Whether a third-party extension has replaced `renderPromptManagerListItems`
+     * on this instance or on the prototype. When overridden, the extension owns
+     * the list item DOM inside `#<prefix>prompt_manager_list`, so shell renders
+     * must invoke `renderPromptManagerListItems()` and in-place row mutators must
+     * fall back to a full render.
+     * @returns {boolean}
+     */
+    #hasCustomListItemRenderer() {
+        return this.renderPromptManagerListItems !== defaultRenderPromptManagerListItems;
+    }
+
+    /**
      * Main rendering function
      *
      * @param afterTryGenerate - Whether a dry run should be attempted before rendering
@@ -1472,10 +1515,12 @@ class PromptManager {
         if (main_api !== 'openai') return;
 
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
-        this.error = null;
+        if (afterTryGenerate) {
+            this.error = null;
+        }
         const requestId = ++this.renderRequestId;
 
-        waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).catch(() => {
+        waitUntilCondition(() => !is_send_press && !is_group_generating && !this._isDragging, 1024 * 1024, 100).catch(() => {
             console.log('Timeout while waiting for send press to be false');
             throw new Error('prompt-manager-render-skip');
         }).then(async () => {
@@ -1486,15 +1531,17 @@ class PromptManager {
             const renderProfileId = `prompt-manager-render-${requestId}`;
             this.profileStart(renderProfileId);
             const scrollPosition = this.#getScrollPosition();
-            await this.renderPromptManager();
-            if (requestId !== this.renderRequestId) {
+            const rendered = await this.renderPromptManager(requestId);
+            if (!rendered || requestId !== this.renderRequestId) {
                 this.profileEnd(renderProfileId);
                 return;
             }
-            await this.renderPromptManagerListItems();
-            if (requestId !== this.renderRequestId) {
-                this.profileEnd(renderProfileId);
-                return;
+            if (!this._listItemsPopulatedInShellRender || this.#hasCustomListItemRenderer()) {
+                await this.renderPromptManagerListItems();
+                if (requestId !== this.renderRequestId) {
+                    this.profileEnd(renderProfileId);
+                    return;
+                }
             }
             this.makeDraggable();
             this.#setScrollPosition(scrollPosition);
@@ -1510,16 +1557,50 @@ class PromptManager {
         });
     }
 
+    #isContainerHidden() {
+        return typeof ResizeObserver === 'function'
+            && this.containerElement instanceof HTMLElement
+            && this.containerElement.isConnected
+            && this.containerElement.offsetParent === null;
+    }
+
+    #observeContainerVisibility() {
+        if (this._visibilityObserver) {
+            this._visibilityObserver.disconnect();
+            this._visibilityObserver = null;
+        }
+        if (typeof ResizeObserver !== 'function' || !(this.containerElement instanceof HTMLElement)) {
+            return;
+        }
+        this._visibilityObserver = new ResizeObserver((entries) => {
+            if (!this._pendingDryRunOnVisible) {
+                return;
+            }
+            const isVisible = entries.some((entry) => entry.contentRect.width > 0 && entry.contentRect.height > 0);
+            if (!isVisible) {
+                return;
+            }
+            this._pendingDryRunOnVisible = false;
+            this.scheduleDeferredTryGenerate(this.renderRequestId);
+        });
+        this._visibilityObserver.observe(this.containerElement);
+    }
+
     async runDeferredTryGenerate(requestId) {
         if (requestId !== this.renderRequestId) {
             return;
         }
+        if (this.#isContainerHidden()) {
+            this._pendingDryRunOnVisible = true;
+            return;
+        }
+        this._pendingDryRunOnVisible = false;
 
         const dryRunRequestId = ++this.deferredTryGenerateRequestId;
         const fillingProfileId = `prompt-manager-filling-context-${dryRunRequestId}`;
         this.profileStart(fillingProfileId);
         try {
-            await this.tryGenerate();
+            await this._tryGenerateCoalescer.trigger();
         } finally {
             this.profileEnd(fillingProfileId);
         }
@@ -1542,10 +1623,15 @@ class PromptManager {
     async scheduleTokenUpdate() {
         if (main_api !== 'openai') return;
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
+        if (this.#isContainerHidden()) {
+            this._pendingDryRunOnVisible = true;
+            return;
+        }
+        this._pendingDryRunOnVisible = false;
 
         const tokenUpdateId = ++this.deferredTryGenerateRequestId;
         try {
-            await this.tryGenerate();
+            await this._tryGenerateCoalescer.trigger();
         } catch {
             // Ignore errors from dry run
         }
@@ -1564,6 +1650,7 @@ class PromptManager {
      * @returns {boolean} True if the element was found and updated
      */
     updateToggleInPlace(promptID, enabled) {
+        if (this.#hasCustomListItemRenderer()) return false;
         const { prefix } = this.configuration;
         const li = this.listElement?.querySelector(`[data-pm-identifier="${CSS.escape(promptID)}"]`);
         if (!li) return false;
@@ -1606,6 +1693,7 @@ class PromptManager {
      * @returns {boolean} True if the element was found and updated
      */
     updatePluginExtraInPlace(promptID, isExtra) {
+        if (this.#hasCustomListItemRenderer()) return false;
         const li = this.listElement?.querySelector(`[data-pm-identifier="${CSS.escape(promptID)}"]`);
         if (!li) return false;
 
@@ -1648,6 +1736,7 @@ class PromptManager {
      * @returns {boolean} True if the element was found and removed
      */
     removePromptItemInPlace(promptID) {
+        if (this.#hasCustomListItemRenderer()) return false;
         const li = this.listElement?.querySelector(`[data-pm-identifier="${CSS.escape(promptID)}"]`);
         if (!li) return false;
         li.remove();
@@ -1775,6 +1864,7 @@ class PromptManager {
      * @returns {boolean} True if the element was found and replaced
      */
     replacePromptItemInPlace(promptID) {
+        if (this.#hasCustomListItemRenderer()) return false;
         const prompt = this.getPromptById(promptID);
         const listEntry = this.getPromptOrderEntry(this.activeCharacter, promptID);
         if (!prompt || !listEntry) return false;
@@ -1798,6 +1888,7 @@ class PromptManager {
      * @returns {boolean} True if the element was successfully inserted
      */
     insertPromptItemInPlace(promptID) {
+        if (this.#hasCustomListItemRenderer()) return false;
         const prompt = this.getPromptById(promptID);
         const listEntry = this.getPromptOrderEntry(this.activeCharacter, promptID);
         if (!prompt || !listEntry || !this.listElement) return false;
@@ -2052,15 +2143,14 @@ class PromptManager {
         this.serviceSettings.extensions = this.serviceSettings.extensions && typeof this.serviceSettings.extensions === 'object'
             ? this.serviceSettings.extensions
             : {};
-        this.serviceSettings.extensions.luker = this.serviceSettings.extensions.luker && typeof this.serviceSettings.extensions.luker === 'object'
-            ? this.serviceSettings.extensions.luker
-            : {};
-        this.serviceSettings.extensions.luker.prompt_layout = Array.isArray(this.serviceSettings.extensions.luker.prompt_layout)
-            ? this.serviceSettings.extensions.luker.prompt_layout
-            : [];
-        this.serviceSettings.extensions.luker.prompt_groups = Array.isArray(this.serviceSettings.extensions.luker.prompt_groups)
-            ? this.serviceSettings.extensions.luker.prompt_groups
-            : [];
+        if (this.serviceSettings.extensions.luker && typeof this.serviceSettings.extensions.luker === 'object') {
+            if (Object.hasOwn(this.serviceSettings.extensions.luker, 'prompt_layout') && !Array.isArray(this.serviceSettings.extensions.luker.prompt_layout)) {
+                this.serviceSettings.extensions.luker.prompt_layout = [];
+            }
+            if (Object.hasOwn(this.serviceSettings.extensions.luker, 'prompt_groups') && !Array.isArray(this.serviceSettings.extensions.luker.prompt_groups)) {
+                this.serviceSettings.extensions.luker.prompt_groups = [];
+            }
+        }
 
         if ('global' === this.configuration.promptOrder.strategy) {
             const dummyCharacter = { id: this.configuration.promptOrder.dummyId };
@@ -2071,7 +2161,7 @@ class PromptManager {
 
         // Check whether the referenced prompts are present.
         this.serviceSettings.prompts.length === 0
-            ? this.setPrompts(chatCompletionDefaultPrompts.prompts)
+            ? this.setPrompts(structuredClone(chatCompletionDefaultPrompts.prompts))
             : this.checkForMissingPrompts(this.serviceSettings.prompts);
 
         // Add identifiers if there are none assigned to a prompt
@@ -2081,7 +2171,9 @@ class PromptManager {
             }
             prompt.identifier = prompt.identifier ?? this.getUuidv4();
             if (typeof prompt.name !== 'string') prompt.name = prompt.identifier;
-            prompt.plugin_extra = Boolean(prompt.plugin_extra);
+            if (Object.hasOwn(prompt, 'plugin_extra')) {
+                prompt.plugin_extra = Boolean(prompt.plugin_extra);
+            }
         });
 
         if (this.activeCharacter) {
@@ -2112,7 +2204,7 @@ class PromptManager {
         missingIdentifiers.forEach(identifier => {
             const defaultPrompt = chatCompletionDefaultPrompts.prompts.find(prompt => prompt?.identifier === identifier);
             if (defaultPrompt) {
-                prompts.push(defaultPrompt);
+                prompts.push(structuredClone(defaultPrompt));
                 this.log(`Missing system prompt: ${defaultPrompt.identifier}. Added default.`);
             }
         });
@@ -2324,6 +2416,23 @@ class PromptManager {
     }
 
     /**
+     * Ensure `serviceSettings.extensions.luker.prompt_groups` exists as a writable array.
+     * @returns {Array<{id: string, name: string, collapsed: boolean, identifiers: string[]}>}
+     */
+    ensurePromptGroups() {
+        if (!this.serviceSettings.extensions || typeof this.serviceSettings.extensions !== 'object') {
+            this.serviceSettings.extensions = {};
+        }
+        if (!this.serviceSettings.extensions.luker || typeof this.serviceSettings.extensions.luker !== 'object') {
+            this.serviceSettings.extensions.luker = {};
+        }
+        if (!Array.isArray(this.serviceSettings.extensions.luker.prompt_groups)) {
+            this.serviceSettings.extensions.luker.prompt_groups = [];
+        }
+        return this.serviceSettings.extensions.luker.prompt_groups;
+    }
+
+    /**
      * Get the nesting depth of a group (0 = top-level).
      * @param {string} groupId
      * @returns {number}
@@ -2472,7 +2581,7 @@ class PromptManager {
             parentId: parentId,
         };
 
-        this.getPromptGroups().push(newGroup);
+        this.ensurePromptGroups().push(newGroup);
         return newGroup;
     }
 
@@ -2549,6 +2658,32 @@ class PromptManager {
     toggleGroupCollapse(groupId) {
         const group = this.getPromptGroups().find(g => g.id === groupId);
         if (group) group.collapsed = !group.collapsed;
+    }
+
+    /**
+     * Apply collapse state to the existing rows so a group click keeps the sortable items intact.
+     * @param {HTMLElement} listElement - The prompt list element.
+     */
+    updateGroupCollapseInPlace(listElement) {
+        const states = new Map(this.getPromptGroups().map(group => [group.id, {
+            collapsed: Boolean(group.collapsed),
+            ancestorCollapsed: this._isAncestorCollapsed(group.id),
+        }]));
+
+        for (const row of listElement.children) {
+            const endGroupId = row.getAttribute('data-pm-group-end');
+            const groupId = row.getAttribute('data-pm-group-id') ?? endGroupId;
+            const state = groupId ? states.get(groupId) : undefined;
+            if (!state) continue;
+
+            if (row.classList.contains('prompt-manager-group')) {
+                row.classList.toggle('expanded', !state.collapsed);
+                row.classList.toggle('prompt-manager-group-hidden', state.ancestorCollapsed);
+            } else {
+                const hiddenClass = endGroupId === null ? 'prompt-manager-group-child-hidden' : 'prompt-manager-group-end-hidden';
+                row.classList.toggle(hiddenClass, state.collapsed || state.ancestorCollapsed);
+            }
+        }
     }
 
     /**
@@ -3554,20 +3689,73 @@ class PromptManager {
 
     /**
      * Empties, then re-assembles the container containing the prompt list.
+     * Preloads all templates before clearing the DOM so concurrent observers
+     * never witness an empty prompt list or missing group-edit UI mid-render.
+     * @param {number|null} [requestId]
+     * @returns {Promise<boolean>}
      */
-    async renderPromptManager() {
+    async renderPromptManager(requestId = null) {
+        const { prefix } = this.configuration;
         let selectedPromptIndex = 0;
-        const existingAppendSelect = document.getElementById(`${this.configuration.prefix}prompt_manager_footer_append_prompt`);
+        const existingAppendSelect = document.getElementById(`${prefix}prompt_manager_footer_append_prompt`);
         if (existingAppendSelect instanceof HTMLSelectElement) {
             selectedPromptIndex = existingAppendSelect.selectedIndex;
         }
+
+        const errorDiv = this.error ? `
+                <div class="${prefix}prompt_manager_error">
+                    <span class="fa-solid tooltip fa-triangle-exclamation text_danger"></span> ${DOMPurify.sanitize(this.error)}
+                </div>
+        ` : '';
+
+        const totalActiveTokens = this.tokenUsage;
+
+        const headerHtml = await renderTemplateAsync('promptManagerHeader', { error: this.error, errorDiv, prefix, totalActiveTokens });
+
+        let footerHtml = null;
+        if (null !== this.activeCharacter) {
+            const prompts = [...this.serviceSettings.prompts]
+                .filter(prompt => prompt && !prompt?.system_prompt)
+                .sort((promptA, promptB) => promptA.name.localeCompare(promptB.name));
+            const promptsHtml = prompts.reduce((acc, prompt) => acc + `<option value="${prompt.identifier}">${escapeHtml(prompt.name)}</option>`, '');
+
+            if (selectedPromptIndex > 0) {
+                selectedPromptIndex = Math.min(selectedPromptIndex, prompts.length - 1);
+            }
+
+            if (selectedPromptIndex === -1 && prompts.length) {
+                selectedPromptIndex = 0;
+            }
+
+            footerHtml = await renderTemplateAsync('promptManagerFooter', { promptsHtml, prefix });
+        }
+
+        const listHeaderHtml = this.serviceSettings.prompts && !this.#hasCustomListItemRenderer()
+            ? await renderTemplateAsync('promptManagerListHeader', { prefix })
+            : null;
+
+        if (requestId !== null && requestId !== this.renderRequestId) {
+            return false;
+        }
+
+        if (this._rlrafId) {
+            cancelAnimationFrame(this._rlrafId);
+            this._rlrafId = null;
+            if (this._rlrafResolve) {
+                const prev = this._rlrafResolve;
+                this._rlrafResolve = null;
+                prev();
+            }
+        }
+
         // Drop any prior Sortable instance before wiping the container —
         // jQuery UI Sortable stashes refs to the old <li> nodes inside its
         // own instance, so a bare innerHTML='' (followed by makeDraggable()
         // on the freshly-built list) leaves the previous render's DOM alive
         // as detached nodes. Heap snapshots showed 228 stale drag handles.
         // Must run while the old list is still attached so jQuery can find it.
-        const $existingList = $(`#${this.configuration.prefix}prompt_manager_list`);
+        this._teardownDeferredDraggable();
+        const $existingList = $(`#${prefix}prompt_manager_list`);
         // @ts-ignore
         if ($existingList.length && $existingList.sortable('instance') !== undefined) {
             // @ts-ignore
@@ -3575,19 +3763,8 @@ class PromptManager {
         }
         const promptManagerDiv = this.containerElement;
         promptManagerDiv.innerHTML = '';
-
-        const errorDiv = this.error ? `
-                <div class="${this.configuration.prefix}prompt_manager_error">
-                    <span class="fa-solid tooltip fa-triangle-exclamation text_danger"></span> ${DOMPurify.sanitize(this.error)}
-                </div>
-        ` : '';
-
-        const totalActiveTokens = this.tokenUsage;
-
-        const headerHtml = await renderTemplateAsync('promptManagerHeader', { error: this.error, errorDiv, prefix: this.configuration.prefix, totalActiveTokens });
         promptManagerDiv.insertAdjacentHTML('beforeend', headerHtml);
 
-        const { prefix } = this.configuration;
         const searchInput = /** @type {HTMLInputElement|null} */(promptManagerDiv.querySelector(`#${prefix}prompt_manager_search`));
         const searchHelpButton = /** @type {HTMLButtonElement|null} */(promptManagerDiv.querySelector(`#${prefix}prompt_manager_search_help`));
         const searchAdvancedInput = /** @type {HTMLInputElement|null} */(promptManagerDiv.querySelector(`#${prefix}prompt_manager_search_advanced`));
@@ -3621,27 +3798,13 @@ class PromptManager {
 
         this.listElement = promptManagerDiv.querySelector(`#${prefix}prompt_manager_list`);
 
-        if (null !== this.activeCharacter) {
-            const prompts = [...this.serviceSettings.prompts]
-                .filter(prompt => prompt && !prompt?.system_prompt)
-                .sort((promptA, promptB) => promptA.name.localeCompare(promptB.name));
-            const promptsHtml = prompts.reduce((acc, prompt) => acc + `<option value="${prompt.identifier}">${escapeHtml(prompt.name)}</option>`, '');
-
-            if (selectedPromptIndex > 0) {
-                selectedPromptIndex = Math.min(selectedPromptIndex, prompts.length - 1);
-            }
-
-            if (selectedPromptIndex === -1 && prompts.length) {
-                selectedPromptIndex = 0;
-            }
-
+        if (footerHtml !== null && null !== this.activeCharacter) {
             const rangeBlockDiv = promptManagerDiv.querySelector('.range-block');
             const headerDiv = promptManagerDiv.querySelector('.completion_prompt_manager_header');
-            const footerHtml = await renderTemplateAsync('promptManagerFooter', { promptsHtml, prefix: this.configuration.prefix });
             headerDiv.insertAdjacentHTML('afterend', footerHtml);
             rangeBlockDiv.querySelector('#prompt-manager-reset-character').addEventListener('click', this.handleCharacterReset);
 
-            const footerDiv = rangeBlockDiv.querySelector(`.${this.configuration.prefix}prompt_manager_footer`);
+            const footerDiv = rangeBlockDiv.querySelector(`.${prefix}prompt_manager_footer`);
             footerDiv.querySelector('.menu_button:nth-child(2)').addEventListener('click', this.handleAppendPrompt);
             footerDiv.querySelector('.caution').addEventListener('click', this.handleDeletePrompt);
             footerDiv.querySelector('.menu_button:last-child').addEventListener('click', this.handleNewPrompt);
@@ -3663,6 +3826,21 @@ class PromptManager {
                 }
             });
         }
+
+        if (this._groupEditMode) {
+            this.renderGroupEditUI();
+        }
+
+        if (this.#hasCustomListItemRenderer()) {
+            this._listItemsPopulatedInShellRender = false;
+        } else if (listHeaderHtml !== null) {
+            this._populatePromptManagerListItemsSync(listHeaderHtml);
+            this._listItemsPopulatedInShellRender = true;
+        } else {
+            this._listItemsPopulatedInShellRender = false;
+        }
+
+        return true;
     }
 
     /**
@@ -3744,6 +3922,19 @@ class PromptManager {
     async _renderPromptManagerListItemsImpl() {
         if (!this.serviceSettings.prompts) return;
 
+        const { prefix } = this.configuration;
+        const listHeaderHtml = await renderTemplateAsync('promptManagerListHeader', { prefix });
+        this._populatePromptManagerListItemsSync(listHeaderHtml);
+    }
+
+    /**
+     * Synchronously rebuild the prompt list DOM with an already-rendered header
+     * template so there is no async gap where the list is empty.
+     * @param {string} listHeaderHtml
+     */
+    _populatePromptManagerListItemsSync(listHeaderHtml) {
+        if (!this.serviceSettings.prompts || !this.listElement) return;
+
         // Validate groups before rendering
         this.validateGroups();
 
@@ -3751,7 +3942,7 @@ class PromptManager {
         promptManagerList.innerHTML = '';
 
         const { prefix } = this.configuration;
-        let listItemHtml = await renderTemplateAsync('promptManagerListHeader', { prefix });
+        let listItemHtml = listHeaderHtml;
 
         const searchQuery = String(this.promptListSearchQuery || '').trim();
         const searchClauses = this.parsePromptSearchQuery(searchQuery, {
@@ -3918,6 +4109,11 @@ class PromptManager {
 
         // Set up event delegation on the list element (once per list rebuild)
         this.setupListEventDelegation(promptManagerList);
+        // @ts-ignore
+        if ($(promptManagerList).sortable('instance') !== undefined) {
+            // @ts-ignore
+            $(promptManagerList).sortable('refresh');
+        }
     }
 
     /**
@@ -4141,7 +4337,7 @@ class PromptManager {
 
                 // Click anywhere else on group header = toggle collapse
                 this.toggleGroupCollapse(groupId);
-                this.renderPromptManagerListItems();
+                this.updateGroupCollapseInPlace(listElement);
                 // Don't save collapse state to settings (it's UI-only)
                 return;
             }
@@ -4189,6 +4385,7 @@ class PromptManager {
      * Enter group edit mode.
      */
     enterGroupEditMode() {
+        this._teardownDeferredDraggable();
         this._groupEditMode = true;
         this._groupEditSelection = new Set();
         this.renderGroupEditUI();
@@ -4651,6 +4848,7 @@ class PromptManager {
                     groupMap.set(importedGroup.id, structuredClone(importedGroup));
                 }
             }
+            this.ensurePromptGroups();
             this.serviceSettings.extensions.luker.prompt_groups = Array.from(groupMap.values());
             this.validateGroups();
             this.log('Prompt groups import succeeded');
@@ -4815,11 +5013,30 @@ class PromptManager {
      * @property {string} identifier
      * @returns {void}
      */
+    _teardownDeferredDraggable() {
+        if (this._draggableVisibilityObserver) {
+            this._draggableVisibilityObserver.disconnect();
+            this._draggableVisibilityObserver = null;
+        }
+        if (this._deferredDraggableAbort) {
+            this._deferredDraggableAbort.abort();
+            this._deferredDraggableAbort = null;
+        }
+        this._draggableDeferred = false;
+        this._isDragging = false;
+    }
+
     makeDraggable() {
+        this._teardownDeferredDraggable();
+
         // Don't enable drag in group edit mode
         if (this._groupEditMode) return;
 
-        const listSelector = `#${this.configuration.prefix}prompt_manager_list`;
+        const listId = `${this.configuration.prefix}prompt_manager_list`;
+        const listNode = document.getElementById(listId);
+        if (!listNode) return;
+
+        const listSelector = `#${listId}`;
 
         // Destroy any prior Sortable instance attached to this list before
         // re-initialising — re-init alone does not release the previous
@@ -4831,6 +5048,38 @@ class PromptManager {
             $(listSelector).sortable('destroy');
         }
 
+        // Defer Sortable initialization while the list is inside a closed
+        // drawer (`display: none` -> zero client rects) to avoid synchronous
+        // layout and O(n^2) document-position scans during hidden renders.
+        if (listNode.getClientRects().length === 0) {
+            this._draggableDeferred = true;
+            const activateIfVisible = () => {
+                if (!this._draggableDeferred || this._groupEditMode) return;
+                if (!listNode.isConnected || listNode.getClientRects().length === 0) return;
+                this.makeDraggable();
+            };
+
+            if (typeof ResizeObserver === 'function') {
+                this._draggableVisibilityObserver = new ResizeObserver(() => {
+                    if (listNode.getClientRects().length > 0) {
+                        activateIfVisible();
+                    }
+                });
+                this._draggableVisibilityObserver.observe(listNode);
+            }
+
+            const abortController = new AbortController();
+            this._deferredDraggableAbort = abortController;
+            for (const eventName of ['pointerenter', 'mousedown', 'touchstart']) {
+                listNode.addEventListener(eventName, activateIfVisible, {
+                    capture: true,
+                    passive: true,
+                    signal: abortController.signal,
+                });
+            }
+            return;
+        }
+
         // Track which groups we auto-expanded during a drag so the drag can
         // hit-test into their (previously display:none) children. Restored
         // on stop unless the user actually dropped into that group.
@@ -4839,7 +5088,8 @@ class PromptManager {
         $(listSelector).sortable({
             delay: this.configuration.sortableDelay,
             handle: '.prompt-manager-marker-handle',
-            items: `.${this.configuration.prefix}prompt_manager_prompt_draggable`,
+            // Measuring display:none rows makes jQuery temporarily change their styles.
+            items: `.${this.configuration.prefix}prompt_manager_prompt_draggable:not(.prompt-manager-group-child-hidden)`,
             helper: (_event, ui) => buildPromptManagerDragHelper(ui),
             appendTo: document.body,
             tolerance: 'pointer',
@@ -4850,6 +5100,7 @@ class PromptManager {
             scrollSensitivity: 60,
             scrollSpeed: 18,
             start: (_event, ui) => {
+                this._isDragging = true;
                 stylePromptManagerDragPlaceholder(ui);
 
                 // Auto-expand every collapsed group so the sortable can
@@ -4867,14 +5118,10 @@ class PromptManager {
                     }
                 }
                 if (dragAutoExpandedGroupIds.size > 0) {
-                    // Expand visually without triggering a full re-render
-                    // (which would destroy the in-flight Sortable state).
-                    const $list = $(listSelector);
-                    for (const gid of dragAutoExpandedGroupIds) {
-                        const safeId = String(gid).replace(/"/g, '\\"');
-                        $list.find(`li.prompt-manager-group[data-pm-group-id="${safeId}"]`).addClass('expanded');
-                        $list.find(`li[data-pm-group-id="${safeId}"]`).removeClass('prompt-manager-group-child-hidden prompt-manager-group-hidden');
-                    }
+                    this.updateGroupCollapseInPlace(listNode);
+                    // Collect and measure the newly visible rows before the first drag hit test.
+                    // @ts-ignore
+                    $(listNode).sortable('refresh');
                 }
             },
             over: (_event, ui) => {
@@ -4908,19 +5155,29 @@ class PromptManager {
                 this._lastDragDropGroupId = this._resolvePlaceholderGroupId(ui.placeholder);
             },
             stop: () => {
+                this._isDragging = false;
                 const $list = $(listSelector);
                 $list.find('li.prompt-manager-group.is-drop-target').removeClass('is-drop-target');
 
                 const shouldRerender = Boolean(this._dragDidMutate);
 
-                // Re-collapse any groups we auto-expanded that were not
-                // the actual drop target. The drop-target group stays
-                // open so the user can see where their item landed.
+                // Re-collapse any groups we auto-expanded that are neither
+                // the drop target nor an ancestor of it. The drop-target
+                // chain stays open so the user can see where their item landed.
                 if (dragAutoExpandedGroupIds && dragAutoExpandedGroupIds.size > 0) {
-                    const droppedInto = this._lastDragDropGroupId;
-                    for (const group of this.getPromptGroups()) {
+                    const groups = this.getPromptGroups();
+                    const keepOpenGroupIds = new Set();
+                    if (this._lastDragDropGroupId) {
+                        const groupMap = new Map(groups.map(group => [group.id, group]));
+                        let current = groupMap.get(this._lastDragDropGroupId);
+                        while (current && !keepOpenGroupIds.has(current.id)) {
+                            keepOpenGroupIds.add(current.id);
+                            current = current.parentId ? groupMap.get(current.parentId) : null;
+                        }
+                    }
+                    for (const group of groups) {
                         if (!dragAutoExpandedGroupIds.has(group.id)) continue;
-                        if (group.id === droppedInto) continue;
+                        if (keepOpenGroupIds.has(group.id)) continue;
                         group.collapsed = true;
                     }
                     this.saveServiceSettings();
@@ -5049,6 +5306,8 @@ class PromptManager {
         }
     }
 }
+
+const defaultRenderPromptManagerListItems = PromptManager.prototype.renderPromptManagerListItems;
 
 const chatCompletionDefaultPrompts = {
     'prompts': [

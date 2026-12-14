@@ -5,9 +5,14 @@ import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { fileUri } from '@kit.CoreFileKit';
 import { common, bundleManager } from '@kit.AbilityKit';
+import BuildProfile from 'BuildProfile';
 import { getBackendStatus } from 'libnode_ctl.so';
 import { readAll, StoredReport } from './CrashReportStore';
+import { readStartupDiagnostics, STARTUP_DIAGNOSTICS_FILE } from './StartupDiagnosticsStore';
+import { AppConfig } from '../AppConfig';
 import { BackendManager } from '../BackendManager';
+import { originOf } from '../ExternalLinkPolicy';
+import { flavorName, formatDiagnosticsEndpoint } from '../LitePolicy';
 
 const TAIL_BYTES: number = 512 * 1024;
 
@@ -23,6 +28,60 @@ function writeText(path: string, text: string): void {
   const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   fs.writeSync(file.fd, text);
   fs.closeSync(file);
+}
+
+function clearDirFiles(dir: string): void {
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(dir);
+  } catch {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    try {
+      fs.unlinkSync(dir + '/' + names[i]);
+    } catch {
+      // ignore non-file or missing
+    }
+  }
+}
+
+function copyNewestTrace(captureDir: string, tracesStagingDir: string): void {
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(captureDir);
+  } catch {
+    return;
+  }
+  let bestName: string = '';
+  let bestMtime: number = -1;
+  for (let i = 0; i < names.length; i++) {
+    const name: string = names[i];
+    if (!name.startsWith('luker-trace-') || !name.endsWith('.json')) {
+      continue;
+    }
+    try {
+      const stat = fs.statSync(captureDir + '/' + name);
+      if (stat.size <= 0) {
+        continue;
+      }
+      if (stat.mtime > bestMtime || (stat.mtime === bestMtime && name > bestName)) {
+        bestMtime = stat.mtime;
+        bestName = name;
+      }
+    } catch {
+      // skip unreadable entry
+    }
+  }
+  if (bestName === '') {
+    return;
+  }
+  ensureDir(tracesStagingDir);
+  try {
+    fs.copyFileSync(captureDir + '/' + bestName, tracesStagingDir + '/' + bestName);
+  } catch {
+    // ignore copy error so crash logs still export
+  }
 }
 
 function copyTail(src: string, dst: string): void {
@@ -45,47 +104,82 @@ function copyTail(src: string, dst: string): void {
 }
 
 function buildSummary(filesDir: string): string {
+  const isLite: boolean = AppConfig.isLiteBuild();
   const lines: string[] = [];
-  lines.push('Luker diagnostics bundle');
+  lines.push(isLite ? 'Luker Lite diagnostics bundle' : 'Luker diagnostics bundle');
   lines.push('generatedAt=' + new Date().toISOString());
   lines.push('device=' + deviceInfo.brand + ' ' + deviceInfo.productModel);
   lines.push('os=' + deviceInfo.osFullName);
+  let resolvedBundleName: string = BuildProfile.BUNDLE_NAME;
   try {
     const info = bundleManager.getBundleInfoForSelfSync(
       bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    if (info.name && info.name.length > 0) {
+      resolvedBundleName = info.name;
+    }
+    lines.push('bundleName=' + resolvedBundleName);
     lines.push('versionName=' + info.versionName + ', versionCode=' + info.versionCode);
   } catch {
+    lines.push('bundleName=' + resolvedBundleName);
     lines.push('versionName=<unknown>');
   }
-  let backend: string = '<unavailable>';
-  try {
-    backend = getBackendStatus();
-  } catch {
-    // keep default
+  lines.push('flavor=' + flavorName(isLite));
+  const resolvedUrl: string = AppConfig.resolveBaseUrl();
+  const endpointOrigin: string = originOf(resolvedUrl);
+  lines.push('endpoint=' + formatDiagnosticsEndpoint(endpointOrigin.length > 0 ? endpointOrigin : resolvedUrl));
+  if (!isLite) {
+    let backend: string = '<unavailable>';
+    try {
+      backend = getBackendStatus();
+    } catch {
+      // keep default
+    }
+    lines.push('backendStatus=' + backend);
   }
-  lines.push('backendStatus=' + backend);
   lines.push('filesDir=' + filesDir);
   return lines.join('\n');
 }
 
 export async function exportTo(context: common.UIAbilityContext): Promise<string> {
+  const isLite: boolean = AppConfig.isLiteBuild();
   const filesDir: string = context.filesDir;
   const nodeLogDir: string = BackendManager.dataDir !== '' ? BackendManager.dataDir : filesDir;
   const staging: string = context.cacheDir + '/diagnostics';
   ensureDir(staging);
   ensureDir(staging + '/crashes');
-  ensureDir(staging + '/node');
+  if (!isLite) {
+    ensureDir(staging + '/node');
+  } else {
+    clearDirFiles(staging + '/node');
+  }
 
   writeText(staging + '/summary.txt', buildSummary(filesDir));
+
+  const startupSnapshot: string | null = readStartupDiagnostics(filesDir);
+  const stagedStartupPath: string = staging + '/' + STARTUP_DIAGNOSTICS_FILE;
+  if (startupSnapshot !== null) {
+    writeText(stagedStartupPath, startupSnapshot);
+  } else {
+    try {
+      fs.unlinkSync(stagedStartupPath);
+    } catch {
+      // absent
+    }
+  }
 
   const reports: StoredReport[] = readAll(filesDir);
   for (let i = 0; i < reports.length; i++) {
     writeText(staging + '/crashes/' + reports[i].name, reports[i].body);
   }
 
-  copyTail(nodeLogDir + '/node-boot.log', staging + '/node/node-boot.log');
-  copyTail(nodeLogDir + '/node-boot.prev.log', staging + '/node/node-boot.prev.log');
-  copyTail(nodeLogDir + '/bootstrap.log', staging + '/node/bootstrap.log');
+  if (!isLite) {
+    copyTail(nodeLogDir + '/node-boot.log', staging + '/node/node-boot.log');
+    copyTail(nodeLogDir + '/node-boot.prev.log', staging + '/node/node-boot.prev.log');
+    copyTail(nodeLogDir + '/bootstrap.log', staging + '/node/bootstrap.log');
+  }
+
+  clearDirFiles(staging + '/traces');
+  copyNewestTrace(filesDir + '/cdp', staging + '/traces');
 
   const zipPath: string = context.cacheDir + '/luker-diagnostics-' + Date.now() + '.zip';
   await zlib.compressFile(staging, zipPath, {
@@ -97,7 +191,8 @@ export async function exportTo(context: common.UIAbilityContext): Promise<string
   const record: systemShare.SharedRecord = {
     utd: utd.UniformDataType.ARCHIVE,
     uri: fileUri.getUriFromPath(zipPath),
-    title: context.resourceManager.getStringSync($r('app.string.export_share_title').id)
+    title: context.resourceManager.getStringSync(
+      isLite ? $r('app.string.export_share_title_lite').id : $r('app.string.export_share_title').id)
   };
   const data: systemShare.SharedData = new systemShare.SharedData(record);
   const controller: systemShare.ShareController = new systemShare.ShareController(data);

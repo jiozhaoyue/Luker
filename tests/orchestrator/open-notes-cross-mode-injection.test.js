@@ -86,21 +86,24 @@ jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/pro
 //     prompt carries the Open Notes block ────────────────────────────────
 const capturedCalls = [];
 
+const realToolCalling = await import('../../public/scripts/lib/iter-tool-calling.js');
+
 jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/tool-calling.js', () => ({
-    appendStandardToolRoundMessages: () => {},
-    requestToolCallsWithRetry: async (_ctx, _settings, opts) => {
-        capturedCalls.push({ path: 'multi', taskMessages: opts?.taskMessages || [] });
-        // Return the next queued response.
-        if (llmResponses.length === 0) throw new Error('requestToolCallsWithRetry stub exhausted');
-        return llmResponses.shift();
+    ...realToolCalling,
+    requestToolTurn: async (_ctx, _settings, opts) => {
+        const isSingle = Boolean(opts?.requiredFunctionName);
+        capturedCalls.push({ path: isSingle ? 'single' : 'multi', taskMessages: opts?.taskMessages || [] });
+        if (llmResponses.length === 0) throw new Error('requestToolTurn stub exhausted');
+        const next = llmResponses.shift();
+        if (isSingle && !Array.isArray(next?.toolCalls)) {
+            return {
+                assistantText: '',
+                reasoning: '',
+                toolCalls: [{ id: 'tc_single', name: opts.requiredFunctionName, args: next }],
+            };
+        }
+        return next;
     },
-    requestToolCallWithRetry: async (_ctx, _settings, opts) => {
-        capturedCalls.push({ path: 'single', taskMessages: opts?.taskMessages || [] });
-        if (llmResponses.length === 0) throw new Error('requestToolCallWithRetry stub exhausted');
-        return llmResponses.shift();
-    },
-    serializeToolResultContent: (r) => JSON.stringify(r),
-    makeRuntimeToolCallId: () => `tc_${Math.random().toString(36).slice(2, 10)}`,
 }));
 
 // Skip real skill resolution (irrelevant to this contract; loading it
@@ -188,6 +191,7 @@ describe('agenda mode: Open Notes reach planner + agent (single-round path)', ()
         expect(userMsg.content).toContain('[note_alpha] planted foreshadowing about the storm');
         expect(userMsg.content).toContain('[note_beta] promise: reunion by chapter 5');
         expect(userMsg.content).not.toContain('already-paid-off');
+        expect(userMsg.content).not.toContain('## planner_contract');
     });
 
     test('agenda single-round agent receives the ## Open Notes block inlined at the tail of userText (cache-aligned)', async () => {

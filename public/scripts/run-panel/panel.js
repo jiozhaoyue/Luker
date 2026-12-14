@@ -10,7 +10,44 @@ import * as EV from './events.js';
 import { createActivityPill } from '../activity-pill.js';
 
 const DEFAULT_STYLESHEET_URL = '/scripts/run-panel/panel.css';
-const DEFAULT_EMPTY_STATE = 'No active run yet. Start a conversation to see orchestration progress here.';
+const DEFAULT_EMPTY_STATE = 'No active run yet. Start a conversation to see run progress here.';
+
+// Below this viewport width the mobile layout makes the chat column
+// full-width, so no gutter is left for a sidebar (see panel.css).
+const SIDEBAR_MIN_VIEWPORT_PX = 1024;
+// Narrowest sidebar the panel rows fit in; must match the clamp() lower
+// bound of the sidebar width in panel.css.
+const SIDEBAR_MIN_WIDTH_PX = 255;
+
+/**
+ * Width of the chat column in px, from the `--sheldWidth` var the Chat
+ * Width setting writes (`${n}vw`). Null when the value is not a plain vw
+ * or px length.
+ * @returns {number|null}
+ */
+function getChatColumnWidthPx() {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--sheldWidth').trim();
+    const match = /^(\d+(?:\.\d+)?)(vw|px)$/.exec(raw);
+    if (!match) return null;
+    const value = Number(match[1]);
+    return match[2] === 'vw' ? value * window.innerWidth / 100 : value;
+}
+
+/**
+ * Pick the panel layout. The sidebar docks into the gutter right of the
+ * centred chat column, so it is used only on desktop viewports whose
+ * gutter fits the narrowest sidebar; otherwise the panel is a drawer.
+ * @returns {{ layout: 'sidebar'|'drawer', desktop: boolean }}
+ */
+function computeLayout() {
+    const desktop = window.innerWidth >= SIDEBAR_MIN_VIEWPORT_PX;
+    if (!desktop) return { layout: 'drawer', desktop };
+    const columnWidth = getChatColumnWidthPx();
+    if (columnWidth === null) return { layout: 'sidebar', desktop };
+    // Same gutter expression as the sidebar width in panel.css.
+    const gutter = (window.innerWidth - columnWidth) / 2 - 1;
+    return { layout: gutter >= SIDEBAR_MIN_WIDTH_PX ? 'sidebar' : 'drawer', desktop };
+}
 
 export function createRunPanel(options = {}) {
     const store = options.store;
@@ -21,13 +58,19 @@ export function createRunPanel(options = {}) {
     const idPrefix = String(options.idPrefix || 'luker-run-panel');
     const stylesheetUrl = String(options.stylesheetUrl || DEFAULT_STYLESHEET_URL);
     const autoOpen = options.autoOpen !== false;
+    const pillOnStart = options.pillOnStart === true;
+    const pillFormatter = typeof options.pillFormatter === 'function' ? options.pillFormatter : null;
+    const onOpen = typeof options.onOpen === 'function' ? options.onOpen : null;
     const emptyStateText = options.emptyStateText || DEFAULT_EMPTY_STATE;
     const rendererOptions = {
         store,
         t,
         kindIcons: options.kindIcons || DEFAULT_KIND_ICONS,
         defaultCollapsedKinds: options.defaultCollapsedKinds || [],
+        keepOpenKinds: options.keepOpenKinds || [],
+        autoCollapseRounds: options.autoCollapseRounds !== false,
         modeLabels: options.modeLabels || {},
+        summaryFormatter: options.summaryFormatter,
         exportFilename: options.exportFilename,
         onStop: options.onStop,
     };
@@ -41,8 +84,7 @@ export function createRunPanel(options = {}) {
     let pill = null;
     let unsubscribe = null;
     let pillTimer = null;
-    let layoutMql = null;
-    let layoutHandler = null;
+    let layoutObserver = null;
 
     function buildShellHtml() {
         return `
@@ -94,7 +136,7 @@ export function createRunPanel(options = {}) {
         root.id = rootId;
         root.className = 'luker-run-panel';
         root.dataset.state = 'closed';
-        root.dataset.layout = matchMedia('(min-width: 1024px)').matches ? 'sidebar' : 'drawer';
+        root.dataset.layout = computeLayout().layout;
         root.innerHTML = buildShellHtml();
         document.body.appendChild(root);
 
@@ -107,48 +149,73 @@ export function createRunPanel(options = {}) {
 
         renderer = new PanelRenderer(root, rendererOptions);
 
-        layoutMql = matchMedia('(min-width: 1024px)');
-        layoutHandler = (e) => {
-            root.dataset.layout = e.matches ? 'sidebar' : 'drawer';
-        };
-        layoutMql.addEventListener('change', layoutHandler);
+        window.addEventListener('resize', updateLayout);
+        // The Chat Width setting writes --sheldWidth on <html>.
+        layoutObserver = new MutationObserver(updateLayout);
+        layoutObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
 
         root.querySelector('[data-action="close"]').addEventListener('click', () => {
-            const run = store.getCurrentRun();
             setState('closed');
-            if (run && run.status === 'running') showPill();
+            showPill();
         });
         root.querySelector('[data-action="stop"]').addEventListener('click', () => renderer.stop());
         root.querySelector('[data-action="export"]').addEventListener('click', () => renderer.exportTrace());
         root.querySelector('[data-action="collapse-all"]').addEventListener('click', () => renderer.collapseAll());
         root.querySelector('.panel-backdrop').addEventListener('click', () => {
-            const run = store.getCurrentRun();
             setState('closed');
-            if (run && run.status === 'running') showPill();
+            showPill();
         });
 
         mounted = true;
     }
 
-    function showPill() {
+    function updateLayout() {
+        const root = document.getElementById(rootId);
+        if (root) root.dataset.layout = computeLayout().layout;
+    }
+
+    function panelIsOpen() {
+        return document.getElementById(rootId)?.dataset.state === 'open';
+    }
+
+    function idlePillView() {
+        return { visible: false, text: '', tone: 'running', loading: false, detail: '' };
+    }
+
+    function currentPillView() {
+        const run = store.getCurrentRun();
+        if (!run) return idlePillView();
+        if (pillFormatter) {
+            return { ...idlePillView(), ...(pillFormatter(run, t) || { visible: false }) };
+        }
+        if (run.status !== 'running') return idlePillView();
+        const sec = ((performance.now() - run.startedAt) / 1000).toFixed(0);
+        return { visible: true, text: `● ${t('running')} · ${sec}s · ${t('Click to reopen')}`, tone: 'running', loading: true, detail: '' };
+    }
+
+    function renderPill() {
         if (!pill) return;
-        if (pillTimer) clearInterval(pillTimer);
-        const tick = () => {
-            const r = store.getCurrentRun();
-            if (!r || r.status !== 'running') { hidePill(); return; }
-            const sec = ((performance.now() - r.startedAt) / 1000).toFixed(0);
-            pill.update({ visible: true, text: `● ${t('running')} · ${sec}s · ${t('Click to reopen')}`, tone: 'running', loading: true });
-        };
-        tick();
-        pillTimer = setInterval(tick, 1000);
+        const view = currentPillView();
+        pill.update(view);
+        const run = store.getCurrentRun();
+        const ticking = view.visible && run?.status === 'running';
+        if (ticking && !pillTimer) pillTimer = setInterval(renderPill, 1000);
+        else if (!ticking && pillTimer) { clearInterval(pillTimer); pillTimer = null; }
+    }
+
+    function showPill() {
+        renderPill();
     }
 
     function hidePill() {
-        if (pill) pill.update({ visible: false, text: t('Click to reopen'), tone: 'running', loading: false });
+        if (pill) pill.update(idlePillView());
         if (pillTimer) { clearInterval(pillTimer); pillTimer = null; }
     }
 
     function open() {
+        if (onOpen) {
+            try { onOpen(); } catch (error) { console.error('[run-panel] onOpen threw', error); }
+        }
         mountOnce();
         hidePill();
         const run = store.getCurrentRun();
@@ -174,27 +241,46 @@ export function createRunPanel(options = {}) {
         unsubscribe = store.subscribe((event) => {
             if (event.type === EV.RUN_STARTED) {
                 if (event.quiet) return;
-                if (!autoOpen) return;
+                if (!autoOpen && !pillOnStart) return;
+                const wasOpen = mounted && panelIsOpen();
                 mountOnce();
                 renderer.handle(event);
-                setState('open');
-                hidePill();
+                if (autoOpen) {
+                    // On desktop with a gutter too narrow for the sidebar, the
+                    // drawer would cover the composer; offer the reopen pill
+                    // instead and let the user open the panel on demand.
+                    // A panel the user already has open stays open.
+                    const { layout, desktop } = computeLayout();
+                    if (desktop && layout === 'drawer' && !wasOpen) {
+                        showPill();
+                    } else {
+                        setState('open');
+                        hidePill();
+                    }
+                    return;
+                }
+                setState(wasOpen ? 'open' : 'closed');
+                if (wasOpen) hidePill();
+                else showPill();
                 return;
             }
             if (!mounted) return;
             renderer.handle(event);
             if (event.type === EV.RUN_FINISHED || event.type === EV.RUN_CLEARED) {
-                hidePill();
+                if (panelIsOpen()) hidePill();
+                else showPill();
+                return;
             }
+            if (pillOnStart && !panelIsOpen()) renderPill();
         });
     }
 
     function destroy() {
         if (unsubscribe) { unsubscribe(); unsubscribe = null; }
-        if (layoutMql && layoutHandler) {
-            layoutMql.removeEventListener('change', layoutHandler);
-            layoutMql = null;
-            layoutHandler = null;
+        window.removeEventListener('resize', updateLayout);
+        if (layoutObserver) {
+            layoutObserver.disconnect();
+            layoutObserver = null;
         }
         if (renderer && typeof renderer.destroy === 'function') renderer.destroy();
         hidePill();
@@ -207,5 +293,12 @@ export function createRunPanel(options = {}) {
         renderer = null;
     }
 
-    return { init, open, destroy };
+    return {
+        init,
+        open,
+        destroy,
+        refreshPill: () => {
+            if (!panelIsOpen()) renderPill();
+        },
+    };
 }

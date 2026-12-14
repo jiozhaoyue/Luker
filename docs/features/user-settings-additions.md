@@ -11,14 +11,19 @@ The top row adds three troubleshooting controls:
 - **Logs** — opens the log viewer. Select a source: **Server** (shown when you are allowed to read server logs) or **Frontend**. You can filter by time range and maximum entries, search, copy, clear, refresh manually, and leave auto-refresh enabled. Server logs are held in memory and are cleared when the server restarts.
 - **Inspector** — opens the [Request Inspector](/improvements/request-inspector): the lifecycle and token usage of every generation request, including image generation and embedding / rerank calls.
 - **Diagnostics** — opens a menu of troubleshooting actions:
-  - **Export Debug Logs** — downloads one bundled report for troubleshooting: `luker-debug-<timestamp>.json`, containing frontend logs, performance marks, device and viewport details, server logs, the [Request Inspector](/improvements/request-inspector) buffer, and runtime information. In the Android app, this entry invokes the app's native diagnostics export instead.
-  - **Download Performance Profile** — saves a profile snapshot from the browser's JS Self-Profiling API. The entry is shown in browsers only; Chrome and Edge currently implement the API.
-  - **Enable JS Self-Profiling (Experimental)** — shown in browsers only. Starts the browser's JS Self-Profiling API as early as possible and keeps sampling until you turn it off. While the switch stays on, sampling continues after a profile download.
+  - **Export Debug Logs** — downloads one bundled report for troubleshooting: `luker-debug-<timestamp>.json`, containing frontend logs, performance marks, device and viewport details, server logs, the [Request Inspector](/improvements/request-inspector) buffer, and runtime information. In the Android and iOS apps, this entry invokes the app's native diagnostics export instead.
+  - **Download Performance Profile** — saves a profile snapshot from the browser's JS Self-Profiling API. Shown in browsers that support the JS Self-Profiling API.
+  - **Enable JS Self-Profiling (Experimental)** — shown in browsers that support the JS Self-Profiling API. Starts the browser's JS Self-Profiling API as early as possible and keeps sampling until you turn it off. While the switch stays on, sampling continues after a profile download.
   - **Frontend debug logs** — lets all console levels reach the browser console. Console output is written to the in-memory buffer regardless of this switch.
   - **Android debug recording** — Android app only. Records extra diagnostics (console output, heap samples, render markers, web view crashes) into the native debug trail used by crash reports. It takes effect after the next app restart.
-  - **Capture Memory Snapshot** and **Start Performance Recording** — shown to administrators in apps that support capture. The first saves a heap snapshot; the second starts a performance trace and turns into **Stop Performance Recording**, which saves the trace when stopped.
+  - **Capture Memory Snapshot** and **Start Performance Recording** — available in the Android and HarmonyOS apps for both local and custom endpoints. The first saves a heap snapshot; the second starts a performance trace and turns into **Stop Performance Recording**, which saves the trace when stopped.
+  - **Capture Backend Memory Snapshot** — available to administrators. Captures and downloads a memory snapshot of the backend.
 
 The Logs viewer and the frontend log buffer are described in more detail under [Logging](/features/logging).
+
+## UI Theme
+
+Under **UI Theme**, Luker adds read-only built-in theme hosting with **Create editable copy**, a **Theme palette** selector row for multi-palette themes, a collapsible **Reading & Appearance** panel for per-theme interface font, reading font, and reading typography overrides, and explicit **Custom CSS** draft management. See [Themes](/features/themes) for details.
 
 ## Immersive mode
 
@@ -42,29 +47,47 @@ The **Account** button in the top row opens a popup with the following Luker add
 
 - **Storage Inspector** and **Browser Storage** — two views of where your data resides. The [Storage Inspector](/features/storage-inspector) breaks down your server-side data directory by category with a quota bar, size-only entries for sensitive blobs and no delete actions; **Browser Storage** inspects this browser's `localStorage`, `sessionStorage`, IndexedDB and Cache Storage, and can delete individual keys, stores, databases and caches.
 
+- **Data directory** — desktop app only. Shows where Luker keeps chats, backups, plugins and extensions. **Change** moves them to another folder and restarts Luker, or switches to an existing Luker data folder; the folder must be writable and have enough free space. If it is unavailable at startup, Luker offers retry, another folder, or quit. See [Changing the Data Directory](/guide/desktop#changing-the-data-directory).
+
 ## Background generation and notifications
 
 Two settings matter when generation leaves the foreground.
 
-- **Background keep-alive on mobile** (under **UI Theme**) — maintains AI requests when the app or the browser is in the background. On Android and HarmonyOS it is a single switch that asks the native layer to keep requests alive. In a mobile browser, enabling it opens a popup where you choose:
+- **Background keep-alive on mobile** under **UI Theme** — maintains AI requests when the app or browser is in the background:
 
-  - **Picture-in-Picture** — a small floating window stays on screen and shows the character, the generation status and the reply as it streams. It does not interrupt music. Tapping the window to return to Luker closes it; while a generation is running, **Restore Picture-in-Picture** reopens it. iPhone Home Screen web apps do not offer this option.
-  - **Audio** — a silent media session that engages only while a message is generating and disengages shortly after it finishes; other music or video apps are paused while it runs.
+  - **Android and HarmonyOS** — asks the native shell to keep AI requests active in the background for both local and remote server connections.
+  - **iOS** — keeps AI requests active in the background using silent audio that mixes alongside other audio playback. On iOS 16.2 and later, active generations also display a Live Activity on the Lock Screen and Dynamic Island showing the character name, elapsed time, character count, and a live preview, then show the completion, stopped, or failure status briefly before closing automatically.
+  - **Mobile browsers** — opens a popup where you choose between two modes:
+    - **Picture-in-Picture** — a small floating window stays on screen, shows the character, the generation status, and the streaming reply, and plays alongside other music playback. Tapping the window returns to Luker and closes it; while a generation is running, **Restore Picture-in-Picture** reopens it. Omitted on iPhone Home Screen web apps.
+    - **Audio** — a silent media session that engages while an AI request or background task is running and disengages shortly after it finishes; other music or video apps pause while it runs.
 
-  Both choices are remembered. On desktop the row is hidden entirely, because the issue does not arise there.
+  Both browser choices are remembered. On desktop the row is hidden.
 
-- **Generation Complete Notification** and **Notification Detail** (under **Miscellaneous**) — display system notifications while Luker is in the background. A progress notification appears when generation starts, then gives way to the result; a failed generation produces a failure notification as well. **Notification Detail** chooses between **Status only** and **Include message content**, so a notification can convey the reply content without switching back to the app. Notifications are suppressed when the page is focused.
+- **Generation Complete Notification** and **Notification Detail** under **Miscellaneous** — display system notifications while Luker is in the background. A progress notification appears when generation starts, then gives way to the result; a failed generation produces a failure notification as well. **Notification Detail** chooses between **Status only** and **Include message content**, so a notification can convey the reply content without switching back to the app. Notifications are suppressed when the page is focused.
+
+## Server address
+
+- **Server Address** under **UI Theme** and **Endpoint** in the top row appear in the **Android**, **HarmonyOS**, and **iOS** apps, and are hidden in browsers and the desktop app:
+  - **Full** — switches between the built-in local service and a custom remote `http://` or `https://` Luker server.
+  - **Lite** — enters, updates, or clears the saved remote Luker server address.
 
 ## External links
 
 - **Open external links in the system browser** (under **UI Theme**) — shown in the desktop, Android and HarmonyOS apps, and enabled by default. When turned off, ordinary third-party links open inside the Luker window. Links that request a separate window still open as an in-app floating window, so authorization flows keep working. In a browser the row is hidden; the iOS app always opens external links in the system browser.
 
-## Chat rendering and leaving the page
+## Input bar
+
+- **Expand input bar on long drafts** — located under **UI Theme** and enabled by default. When a draft contains line breaks or exceeds the single-row input width, the text box expands onto its own full-width row above the action buttons and stays expanded after losing focus or shortening the text until the draft is cleared.
+
+![Auto-expanding input bar in Lens Night palette](/images/user-settings/composer-expand-lens-night.gif)
+
+![Auto-expanding input bar in Lens Mist palette](/images/user-settings/composer-expand-lens-mist.gif)
+
+## Chat rendering
 
 - **Lazy-load Message Media** — enabled by default. Chat images and videos load only as they approach the viewport, which keeps the rendering cost of long chats with extensive media low. Extensions that need a specific element loaded immediately can opt out per element.
 - **Arrow key swipes** — enabled by default, shown on desktop only. When turned off, the left and right arrow keys no longer swipe the last reply.
-- **Leave-page confirmation** — warns before you close or reload the page. **Only when risky** (the default) warns when a generation is running, a message edit is open, or you have unsent text in the input box; **Never** and **Always** override that judgement.
 
 ::: tip Related pages
-[Logging](/features/logging) · [Request Inspector](/improvements/request-inspector) · [Storage Inspector](/features/storage-inspector) · [Sync](/improvements/sync) · [LAN Sync](/improvements/lan-sync) · [S3 Sync](/improvements/s3-sync) · [Other Features](/features/other-features)
+[Themes](/features/themes) · [Logging](/features/logging) · [Request Inspector](/improvements/request-inspector) · [Storage Inspector](/features/storage-inspector) · [Sync](/improvements/sync) · [LAN Sync](/improvements/lan-sync) · [S3 Sync](/improvements/s3-sync) · [Other Features](/features/other-features)
 :::

@@ -53,16 +53,16 @@ describe('planConfigCommit — settings diff against the inherited baseline', ()
     });
 
     test('keys that differ from the baseline on BOTH sides are not part of the plan', () => {
-        // recentRawTurns was overridden before the turn started and the
+        // extractBatchTurns was overridden before the turn started and the
         // proposal leaves it alone — only recallMaxIterations moved.
         const external = planConfigCommit({
-            before: { schema: [], settings: { ...defaults, recentRawTurns: 9, recallMaxIterations: 3 } },
-            next: { schema: [], settings: { ...defaults, recentRawTurns: 9, recallMaxIterations: 5 } },
+            before: { schema: [], settings: { ...defaults, extractBatchTurns: 4, recallMaxIterations: 3 } },
+            next: { schema: [], settings: { ...defaults, extractBatchTurns: 4, recallMaxIterations: 5 } },
             scope: 'global',
             inheritedSettings: defaults,
         });
         expect(external.set).toEqual({ recallMaxIterations: 5 });
-        expect(external.set).not.toHaveProperty('recentRawTurns');
+        expect(external.set).not.toHaveProperty('extractBatchTurns');
         expect(external.changedKeys).toEqual(['recallMaxIterations']);
     });
 
@@ -93,10 +93,10 @@ describe('planConfigCommit — settings diff against the inherited baseline', ()
         expect(plan.schema).toEqual([{ id: 'event', label: 'Event' }]);
     });
 
-    test('only the 24 registered keys participate — foreign keys never enter the plan', () => {
+    test('only the 26 registered keys participate — foreign keys never enter the plan', () => {
         const plan = planConfigCommit({
-            before: { schema: [], settings: { ...defaults, someForeignKey: 1 } },
-            next: { schema: [], settings: { ...defaults, someForeignKey: 2 } },
+            before: { schema: [], settings: { ...defaults, someForeignKey: 1, includeWorldInfoWithPreset: true } },
+            next: { schema: [], settings: { ...defaults, someForeignKey: 2, includeWorldInfoWithPreset: false } },
             scope: 'character',
             inheritedSettings: defaults,
         });
@@ -208,8 +208,35 @@ describe('applyConfigPlan — character scope is fail-closed', () => {
 });
 
 describe('applyConfigPlan — global scope', () => {
+    test.each([
+        { ok: false, status: 'failed', error: 'storage refused the write' },
+        { ok: false, status: 'deferred', reason: 'data_import' },
+    ])('an unacknowledged global save preserves the prior configuration: $status', async outcome => {
+        const originalSchema = [{ id: 'old' }];
+        const globalSettings = { nodeTypeSchema: originalSchema, recallMaxIterations: 3, rpmLimit: 30 };
+        await expect(applyConfigPlan(
+            { schemaChanged: true, schema: [{ id: 'event' }], set: { recallMaxIterations: 5 }, unset: ['rpmLimit'] },
+            { scope: 'global', globalSettings, saveGlobalSettings: async () => outcome },
+        )).rejects.toThrow(/global settings/);
+        expect(globalSettings).toEqual({ nodeTypeSchema: originalSchema, recallMaxIterations: 3, rpmLimit: 30 });
+        expect(globalSettings.nodeTypeSchema).toBe(originalSchema);
+    });
+
+    test('an unacknowledged global save cannot undo a later settings edit', async () => {
+        const globalSettings = { recallMaxIterations: 3, rpmLimit: 30 };
+        await expect(applyConfigPlan(
+            { schemaChanged: false, set: { recallMaxIterations: 5 }, unset: ['rpmLimit'] },
+            { scope: 'global', globalSettings, saveGlobalSettings: async () => {
+                globalSettings.recallMaxIterations = 8;
+                globalSettings.sibling = 'later edit';
+                return { ok: false, status: 'failed', error: 'storage refused the write' };
+            } },
+        )).rejects.toThrow(/global settings/);
+        expect(globalSettings).toEqual({ recallMaxIterations: 8, rpmLimit: 30, sibling: 'later edit' });
+    });
+
     test('writes the schema, applies set, deletes unset, and saves exactly once', async () => {
-        const saveGlobalSettings = jest.fn(async () => {});
+        const saveGlobalSettings = jest.fn(async () => ({ ok: true, status: 'saved' }));
         const globalSettings = {
             nodeTypeSchema: [{ id: 'old' }],
             recallMaxIterations: 3,
@@ -239,7 +266,7 @@ describe('applyConfigPlan — global scope', () => {
     });
 
     test('an unchanged schema leaves globalSettings.nodeTypeSchema untouched', async () => {
-        const saveGlobalSettings = jest.fn(async () => {});
+        const saveGlobalSettings = jest.fn(async () => ({ ok: true, status: 'saved' }));
         const originalSchema = [{ id: 'old' }];
         const globalSettings = { nodeTypeSchema: originalSchema, recallMaxIterations: 3 };
         await applyConfigPlan(

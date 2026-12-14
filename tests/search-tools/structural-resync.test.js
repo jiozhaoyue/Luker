@@ -15,8 +15,12 @@
  * `tests/search-tools/entries-store.test.js`.
  */
 
-import { describe, test, expect, beforeAll, beforeEach } from '@jest/globals';
-import { jest } from '@jest/globals';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, jest } from '@jest/globals';
+import {
+    installBrowserModuleContext,
+    installDomReadyJQuery,
+    loadStateErrorsApi,
+} from '../util/browser-module-context.js';
 
 import { createFloorStateWithDeps } from '../../public/scripts/floor-state.js';
 import {
@@ -28,9 +32,6 @@ import {
 // load time. Stub those edges so the module graph loads under node.
 jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/profile-resolver.js', () => ({
     getChatCompletionConnectionProfiles: async () => [],
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/preset-help.js', () => ({
-    renderPresetHelpButton: () => '',
 }));
 
 const event_types = {
@@ -152,6 +153,7 @@ function makeMainContext(chatRef) {
         saveSettings: () => {},
         saveSettingsDebounced: () => {},
         extensionSettings: { search_tools: { enabled: true, preRequestEnabled: false } },
+        stateErrors: defaultStateErrors,
         secrets: { KEYS: {}, state: {} },
         escapeHtml: (s) => String(s ?? ''),
         getStringHash: (s) => String(s).length,
@@ -219,13 +221,20 @@ async function flush() {
     await new Promise((r) => setTimeout(r, 0));
 }
 
+const defaultStateErrors = await loadStateErrorsApi();
 const chatRef = { value: [] };
 const harness = makeMainContext(chatRef);
-globalThis.Luker = { getContext: () => harness.context };
+const jqueryEnv = installDomReadyJQuery();
+const browserEnv = installBrowserModuleContext(() => harness.context);
 
 let mod;
 beforeAll(async () => {
     mod = await import('../../public/scripts/extensions/search-tools/main.js');
+});
+
+afterAll(() => {
+    browserEnv.restore();
+    jqueryEnv.restore();
 });
 
 beforeEach(() => {
@@ -244,8 +253,8 @@ async function primeLorebook() {
 describe('shared lorebook follows the stored entry set', () => {
     test('deleting the owning user turn rolls the lorebook back to the earlier set', async () => {
         chatRef.value = [userMsg('u1'), asstMsg('a1'), userMsg('u2'), asstMsg('a2')];
-        await commitManagedEntries(harness.context, { playableFloor: 1 }, [entrySpec('first', 'first body')]);
-        await commitManagedEntries(harness.context, { playableFloor: 3 }, [entrySpec('second', 'second body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 0 }, [entrySpec('first', 'first body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 2 }, [entrySpec('second', 'second body')]);
 
         await primeLorebook();
         expect(managedEntryIds(harness.books)).toEqual(['second']);
@@ -260,7 +269,7 @@ describe('shared lorebook follows the stored entry set', () => {
 
     test('clears the managed entries when the only owning turn is deleted', async () => {
         chatRef.value = [userMsg('u1'), asstMsg('a1')];
-        await commitManagedEntries(harness.context, { playableFloor: 1 }, [entrySpec('only', 'only body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 0 }, [entrySpec('only', 'only body')]);
 
         await primeLorebook();
         expect(managedEntryIds(harness.books)).toEqual(['only']);
@@ -274,8 +283,8 @@ describe('shared lorebook follows the stored entry set', () => {
 
     test('editing a message leaves the lorebook untouched', async () => {
         chatRef.value = [userMsg('u1'), asstMsg('a1'), userMsg('u2'), asstMsg('a2')];
-        await commitManagedEntries(harness.context, { playableFloor: 1 }, [entrySpec('first', 'first body')]);
-        await commitManagedEntries(harness.context, { playableFloor: 3 }, [entrySpec('second', 'second body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 0 }, [entrySpec('first', 'first body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 2 }, [entrySpec('second', 'second body')]);
 
         await primeLorebook();
         expect(managedEntryIds(harness.books)).toEqual(['second']);
@@ -293,7 +302,7 @@ describe('shared lorebook follows the stored entry set', () => {
 
     test('swiping an assistant reply leaves the lorebook untouched', async () => {
         chatRef.value = [userMsg('u1'), asstMsg('a1'), userMsg('u2'), asstMsg('a2')];
-        await commitManagedEntries(harness.context, { playableFloor: 3 }, [entrySpec('second', 'second body')]);
+        await commitManagedEntries(harness.context, { chatIndex: 2 }, [entrySpec('second', 'second body')]);
 
         await primeLorebook();
         expect(managedEntryIds(harness.books)).toEqual(['second']);

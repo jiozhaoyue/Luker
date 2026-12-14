@@ -17,9 +17,12 @@ import { slashCommandReturnHelper } from '../../slash-commands/SlashCommandRetur
 import { generateWebLlmChatPrompt, isWebLlmSupported } from '../shared.js';
 import { Popup, POPUP_RESULT } from '../../popup.js';
 import { t } from '../../i18n.js';
+import { initializePromptDefaults, requireStoredPrompt } from '../../lib/prompt-values.js';
 import { removeReasoningFromString } from '../../reasoning.js';
 import { macros } from '../../macros/macro-system.js';
 import { MacrosParser } from '/scripts/macros.js';
+import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
+import { buildExpressionsSummaryModel } from './behavior-summary-model.js';
 export { MODULE_NAME };
 
 /**
@@ -39,6 +42,62 @@ export { MODULE_NAME };
  */
 
 const MODULE_NAME = 'expressions';
+
+let expressionsSummaryHandle = null;
+
+function translateSummary(text, key = null) {
+    const fn = getContext()?.translate ?? globalThis.__i18n?.translate;
+    return typeof fn === 'function' ? fn(String(text ?? ''), key) : String(text ?? '');
+}
+
+function refreshExpressionsBehaviorSummary() {
+    expressionsSummaryHandle?.refresh();
+}
+
+function mountExpressionsBehaviorSummary() {
+    expressionsSummaryHandle?.destroy();
+    expressionsSummaryHandle = null;
+
+    const container = document.getElementById('expressions_container') || document;
+    const drawerContent = container.querySelector('.expression_settings .inline-drawer-content');
+    if (!drawerContent) {
+        return null;
+    }
+
+    expressionsSummaryHandle = mountBehaviorSummary({
+        id: 'expressions-settings',
+        root: drawerContent,
+        anchor: drawerContent,
+        position: 'prepend',
+        ariaLabel: translateSummary('Character expressions behavior summary'),
+        fields: {
+            translate: { selector: '#expression_translate', highlight: '.checkbox_label' },
+            allowMultiple: { selector: '#expressions_allow_multiple', highlight: '.checkbox_label' },
+            rerollIfSame: { selector: '#expressions_reroll_if_same', highlight: '.checkbox_label' },
+            api: { selector: '#expression_api', highlight: '.expression_api_block' },
+            filterAvailable: { selector: '#expressions_filter_available', highlight: '.checkbox_label' },
+            llmPrompt: '#expression_llm_prompt',
+            promptType: { selector: 'input[name="expression_prompt_type"]', highlight: '.expression_prompt_type_block' },
+            fallback: { selector: '#expression_fallback', highlight: '.expression_fallback_block' },
+        },
+        readState: (rootEl) => ({
+            api: rootEl.querySelector('#expression_api')?.value ?? extension_settings.expressions?.api ?? EXPRESSION_API.none,
+            promptType: rootEl.querySelector('input[name="expression_prompt_type"]:checked')?.value
+                || extension_settings.expressions?.promptType
+                || PROMPT_TYPE.raw,
+            translate: Boolean(rootEl.querySelector('#expression_translate')?.checked),
+            allowMultiple: Boolean(rootEl.querySelector('#expressions_allow_multiple')?.checked),
+            rerollIfSame: Boolean(rootEl.querySelector('#expressions_reroll_if_same')?.checked),
+            filterAvailable: Boolean(rootEl.querySelector('#expressions_filter_available')?.checked),
+            llmPrompt: String(rootEl.querySelector('#expression_llm_prompt')?.value ?? ''),
+            fallback: String(rootEl.querySelector('#expression_fallback')?.value ?? ''),
+            i18n: translateSummary,
+        }),
+        build: buildExpressionsSummaryModel,
+    });
+
+    return expressionsSummaryHandle;
+}
 const UPDATE_INTERVAL = 2000;
 const STREAMING_UPDATE_INTERVAL = 10000;
 const DEFAULT_FALLBACK_EXPRESSION = 'joy';
@@ -222,7 +281,8 @@ async function visualNovelSetCharacterSprites(vnContainer, spriteFolderName, exp
         /** @type {JQuery<HTMLElement>} */
         let img;
 
-        const memberSpriteFolderName = getSpriteFolderName({ original_avatar: character.avatar }, character.name);
+        const characterName = character?.data?.name ?? character?.name ?? '';
+        const memberSpriteFolderName = getSpriteFolderName({ original_avatar: character.avatar }, characterName);
 
         // download images if not downloaded yet
         if (spriteCache[memberSpriteFolderName] === undefined) {
@@ -270,9 +330,9 @@ async function visualNovelSetCharacterSprites(vnContainer, spriteFolderName, exp
         img.attr('data-sprite-filename', spriteFile?.fileName || null);
         img.attr('title', expression);
 
-        if (spriteFile) console.info(`Expression set for group member ${character.name}`, { expression: spriteFile.expression, file: spriteFile.fileName });
-        else if (expressionImage.length) console.info(`Expression unset for group member ${character.name} - No sprite found`, { expression: expression });
-        else console.info(`Expression not available for group member ${character.name}`, { expression: expression });
+        if (spriteFile) console.info(`Expression set for group member ${characterName}`, { expression: spriteFile.expression, file: spriteFile.fileName });
+        else if (expressionImage.length) console.info(`Expression unset for group member ${characterName} - No sprite found`, { expression: expression });
+        else console.info(`Expression not available for group member ${characterName}`, { expression: expression });
     }
 
     return setSpritePromises;
@@ -992,7 +1052,8 @@ function sampleClassifyText(text) {
  */
 async function getLlmPrompt(labels) {
     const labelsString = labels.map(x => `"${x}"`).join(', ');
-    const prompt = substituteParamsExtended(String(extension_settings.expressions.llmPrompt), { labels: labelsString });
+    const storedPrompt = requireStoredPrompt(extension_settings.expressions.llmPrompt, t`Fill in the prompt or reset it to the default.`);
+    const prompt = substituteParamsExtended(storedPrompt, { labels: labelsString });
     return prompt;
 }
 
@@ -1371,6 +1432,7 @@ async function getSpritesList(name) {
 async function renderAdditionalExpressionSettings() {
     renderCustomExpressions();
     await renderFallbackExpressionPicker();
+    refreshExpressionsBehaviorSummary();
 }
 
 function renderCustomExpressions() {
@@ -1798,6 +1860,7 @@ function onExpressionApiChanged() {
         spriteCache = {};
         moduleWorker();
         saveSettingsDebounced();
+        refreshExpressionsBehaviorSummary();
     }
 }
 
@@ -1830,6 +1893,7 @@ async function onExpressionFallbackChanged() {
     }
 
     saveSettingsDebounced();
+    refreshExpressionsBehaviorSummary();
 }
 
 /**
@@ -2075,7 +2139,7 @@ async function onClickExpressionUploadPackButton() {
         formData.append('name', name);
         formData.append('avatar', file);
 
-        const uploadToast = toastr.info('Please wait...', 'Upload is processing', { timeOut: 0, extendedTimeOut: 0 });
+        const uploadToast = toastr.info('Please wait...', 'Upload is processing', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
         const { count } = await handleFileUpload('/api/sprites/upload-zip', formData);
         toastr.clear(uploadToast);
 
@@ -2197,8 +2261,7 @@ function migrateSettings() {
         saveSettingsDebounced();
     }
 
-    if (extension_settings.expressions.llmPrompt === undefined) {
-        extension_settings.expressions.llmPrompt = DEFAULT_LLM_PROMPT;
+    if (initializePromptDefaults(extension_settings.expressions, { llmPrompt: DEFAULT_LLM_PROMPT })) {
         saveSettingsDebounced();
     }
 
@@ -2282,6 +2345,7 @@ export async function init() {
             $('#expression_llm_prompt').val(DEFAULT_LLM_PROMPT);
             extension_settings.expressions.llmPrompt = DEFAULT_LLM_PROMPT;
             saveSettingsDebounced();
+            refreshExpressionsBehaviorSummary();
         });
         $('#expression_prompt_raw').on('input', function () {
             extension_settings.expressions.promptType = PROMPT_TYPE.raw;
@@ -2298,12 +2362,16 @@ export async function init() {
         $('#expression_custom_remove').on('click', onClickExpressionRemoveCustom);
         $('#expression_fallback').on('change', onExpressionFallbackChanged);
         $('#expression_api').on('change', onExpressionApiChanged);
+        mountExpressionsBehaviorSummary();
     }
 
     addExpressionImage();
     addVisualNovelMode();
     migrateSettings();
     await addSettings();
+    if (event_types?.APP_READY) {
+        eventSource.on(event_types.APP_READY, refreshExpressionsBehaviorSummary);
+    }
     const wrapper = new ModuleWorkerWrapper(moduleWorker);
     const updateFunction = wrapper.update.bind(wrapper);
     setInterval(updateFunction, UPDATE_INTERVAL);

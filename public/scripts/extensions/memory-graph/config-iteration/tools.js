@@ -12,16 +12,8 @@
  *                               structure tools (set / remove / reorder),
  *                               one discovery tool, one read tool, and three
  *                               configuration write tools.
- *   - TOOL_DISPLAY:             friendly UI labels keyed by tool name. The
- *                               labels are raw English strings; callers that
- *                               want i18n must wrap them at the call site
- *                               (this module is pure and has no i18n binding).
  *   - CONTROL_TOOL_NAMES:       names of the runner-side control tools used
  *                               for schema resets.
- *   - SESSIONS_BUCKET_KEY:      the legacy schema session bucket under
- *                               `extension_settings.memory_graph`. Exposed so
- *                               the session-store migrator can derive the old
- *                               bucket location from a single source.
  *   - applyToolCallToSandbox:   mutates `sandboxSession.workingProfile`
  *                               (`{ schema, settings }`) per the executor
  *                               logic. Returns true if the document changed,
@@ -47,8 +39,6 @@
 import { applyStringPatch } from '../../../iteration-library/system-prompt-patch.js';
 import { diagnoseAnchorMiss } from '../../../iteration-library/anchor-diagnostic.js';
 import { getFieldDef, validateFieldValue } from './fields.js';
-
-export const SESSIONS_BUCKET_KEY = 'iterStudioV2Schema';
 
 const TOOL_SET_NODE_TYPE = 'mg_schema_set_node_type';
 const TOOL_REMOVE_NODE_TYPE = 'mg_schema_remove_node_type';
@@ -109,19 +99,6 @@ export function isMgConfigReadTool(toolCall) {
     return READ_TOOL_NAME_SET.has(String(toolCall?.name || ''));
 }
 
-export const TOOL_DISPLAY = Object.freeze({
-    [TOOL_CONFIG_LIST_FIELDS]: 'list config fields',
-    [TOOL_CONFIG_READ_FIELDS]: 'read config fields',
-    [TOOL_CONFIG_PATCH_PROMPT]: 'patch settings text',
-    [TOOL_CONFIG_SET_FIELDS]: 'set config fields',
-    [TOOL_SCHEMA_PATCH_TEXT]: 'patch node type text',
-    [TOOL_SET_NODE_TYPE]: 'set node type',
-    [TOOL_REMOVE_NODE_TYPE]: 'remove node type',
-    [TOOL_REORDER_NODE_TYPES]: 'reorder node types',
-    [CONTROL_TOOL_NAMES.resetToBlank]: '♻ Reset schema to blank',
-    [CONTROL_TOOL_NAMES.resetToGlobal]: '⬇ Reset schema to global',
-});
-
 function compressionParams() {
     return {
         type: 'object',
@@ -151,7 +128,7 @@ function nodeTypeSchemaParams() {
             requiredColumns: { type: 'array', items: { type: 'string' }, description: 'Columns the extractor must always fill.' },
             primaryKeyColumns: { type: 'array', items: { type: 'string' }, description: 'Columns that form the natural identity for upsert.' },
             forceUpdate: { type: 'boolean', description: 'If true, this node type must be emitted every extraction round; a round that omits it is treated as a failure. The per-type cadence does not apply to it. Default false.' },
-            editable: { type: 'boolean', description: 'Whether end-users may edit entries in the graph viewer.' },
+            editable: { type: 'boolean', description: 'If true, exposes edit and delete tools to the extraction LLM so existing nodes of this type can be updated across turns (required for stateful types like characters, locations, and threads; false for append-only types like events).' },
             level: { type: 'string', enum: ['semantic'], description: 'Storage tier identifier. Currently only "semantic" is supported; omit to use the default.' },
             extractHint: { type: 'string', description: 'Overall hint for the extraction LLM about when to emit this node type.' },
             extractionInstructions: { type: 'string', description: 'Per-type detailed instructions added to the extraction request when this type is active this round. Use for type-specific rules (e.g. "at most one event per batch"). Empty = no type-specific appendix.' },

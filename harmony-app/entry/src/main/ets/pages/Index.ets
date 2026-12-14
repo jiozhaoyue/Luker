@@ -4,7 +4,15 @@ import { picker, fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import http from '@ohos.net.http';
-import { getBackendStatus } from 'libnode_ctl.so';
+import {
+  captureHeapSnapshot,
+  finalizePerformanceTrace,
+  getBackendStatus,
+  isPerformanceTraceRecording,
+  setTraceStateListener,
+  startPerformanceTrace,
+  stopPerformanceTrace,
+} from 'libnode_ctl.so';
 import { BackendManager } from '../BackendManager';
 import { launchInProcessEarly } from '../BackendLauncher';
 import { promptAction } from '@kit.ArkUI';
@@ -14,13 +22,24 @@ import { exportTo } from '../crash/DiagnosticsExporter';
 import { writeArkWebExit } from '../crash/CrashCapture';
 import { LastExit } from '../crash/LastExit';
 import { KeepAliveManager, LukerHarmonyBridge } from '../KeepAliveManager';
+import { ImmersiveManager } from '../ImmersiveManager';
+import { DEFAULT_PAGE_BACKGROUND, PAGE_THEME_REPORTER, SafeAreaManager } from '../SafeAreaManager';
 import { ExternalLinkSettings, LinkRoute, originOf, routeNewWindow, routeTopLevelNavigation } from '../ExternalLinkPolicy';
 import { FileSelectionPlan, MediaKind, planFileSelection } from '../FileSelectionPlanner';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AppConfig } from '../AppConfig';
 import { HttpAuthCredentials, HttpAuthDecision, decideHttpAuth, httpAuthKey } from '../HttpAuth';
 import { HttpAuthStore } from '../HttpAuthStore';
-import { DEFAULT_LOCAL_BASE_URL, isLocalBaseUrl, normalizeCustomBaseUrl } from '../EndpointUrl';
+import { isLocalBaseUrl, normalizeCustomBaseUrl } from '../EndpointUrl';
+import {
+  BridgeEndpointInfo,
+  buildBridgeEndpointInfo,
+  clearedEndpointTargetUrl,
+  needsInitialEndpointSetup,
+  shouldAutoOpenEndpointDialog,
+  shouldStartLocalBackend,
+  treatsLoopbackAsLocalRuntime,
+} from '../LitePolicy';
 import {
   shouldShowEndpointFailureForError,
   shouldShowEndpointFailureForStatus,
@@ -30,6 +49,12 @@ import {
   ACTION_OPEN_ENDPOINT_SETTINGS,
   ACTION_RELOAD_WEBVIEW,
 } from '../AppActions';
+import {
+  WebRecoverySnapshot,
+  onPageBeginState,
+  onRendererExitedState,
+  planReload,
+} from '../WebRecoveryState';
 
 const TAG: string = 'luker.Index';
 const DOMAIN: number = 0xE1EC;
@@ -55,10 +80,21 @@ struct Index {
   controller: webview.WebviewController = new webview.WebviewController();
   private bridge: LukerHarmonyBridge = new LukerHarmonyBridge();
   @State serverReady: boolean = false;
+  @State startupFailed: boolean = false;
   @State statusMessage: string = '';
-  @StorageLink('luker.serverUrl') serverUrl: string = DEFAULT_LOCAL_BASE_URL;
-  @StorageLink('luker.customEndpoint') customEndpoint: boolean = false;
+  @State webInstanceKey: number = 0;
+  @State rendererExited: boolean = false;
+  @State rendererExitReason: number = -1;
+  @StorageLink('luker.serverUrl') serverUrl: string = AppConfig.resolveBaseUrl();
+  @StorageLink('luker.customEndpoint') customEndpoint: boolean = AppConfig.usesCustomEndpoint();
   @StorageLink('luker.pendingAction') @Watch('onPendingAction') pendingAction: string = '';
+  // Filled by SafeAreaManager with the system bar and cutout insets; the page
+  // paints the theme colour into them instead of letting the system show a white strip.
+  @StorageProp('luker.safeTop') safeTopVp: number = 0;
+  @StorageProp('luker.safeBottom') safeBottomVp: number = 0;
+  @StorageProp('luker.safeLeft') safeLeftVp: number = 0;
+  @StorageProp('luker.safeRight') safeRightVp: number = 0;
+  @StorageProp('luker.pageBackground') pageBackground: string = DEFAULT_PAGE_BACKGROUND;
   private exporting: boolean = false;
   private crashDialogDone: boolean = false;
   private saveTargets: Map<string, string> = new Map<string, string>();
@@ -80,15 +116,56 @@ struct Index {
   private endpointFailureShown: boolean = false;
   private pendingEndpointFailureUrl: string = '';
   private startToken: number = 0;
+  private heapCaptureInFlight: boolean = false;
+  private pendingTraceFinalize: Promise<string> | null = null;
+  private captureSequence: number = 0;
+  private pageDisappeared: boolean = false;
+
+  private isLite(): boolean {
+    return AppConfig.isLiteBuild();
+  }
+
+  private needsEndpointSetup(): boolean {
+    return needsInitialEndpointSetup(this.isLite(), this.customEndpoint);
+  }
+
+  private currentBridgeEndpointInfo(): BridgeEndpointInfo {
+    return buildBridgeEndpointInfo(
+      this.serverUrl,
+      !this.isLite() && !this.customEndpoint,
+      this.isLite(),
+    );
+  }
 
   aboutToAppear(): void {
+    this.pageDisappeared = false;
     this.bridge.onOpenEndpointSettings = () => this.requestEndpointDialog();
     this.bridge.onReloadWebView = () => this.reloadWeb();
+    this.bridge.onGetEndpoint = () => this.currentBridgeEndpointInfo();
+    this.bridge.onCaptureHeapSnapshot = () => this.handleCaptureHeapSnapshot();
+    this.bridge.onStartPerformanceTrace = () => this.handleStartPerformanceTrace();
+    this.bridge.onStopPerformanceTrace = () => this.handleStopPerformanceTrace();
+    this.bridge.onIsPerformanceTraceRecording = () => this.handleIsPerformanceTraceRecording();
+    setTraceStateListener((_savedPath: string) => {
+      if (this.isPageLive()) {
+        this.notifyDebugCapture('onCaptureStateChanged');
+      }
+    });
     if (AppConfig.warning().length > 0) {
-      promptAction.showToast({ message: this.res($r('app.string.endpoint_config_failed').id) });
+      promptAction.showToast({
+        message: this.res(this.isLite()
+          ? $r('app.string.endpoint_config_failed_lite').id
+          : $r('app.string.endpoint_config_failed').id)
+      });
     }
     const launchAction: string = this.pendingAction;
-    this.statusMessage = this.res($r('app.string.starting_engine').id, '0s');
+    if (this.needsEndpointSetup()) {
+      this.statusMessage = this.res($r('app.string.endpoint_lite_setup_message').id);
+    } else if (this.isLite()) {
+      this.statusMessage = this.res($r('app.string.connecting_endpoint').id, '0s');
+    } else {
+      this.statusMessage = this.res($r('app.string.starting_engine').id, '0s');
+    }
     let dialogShown: boolean = false;
     try {
       dialogShown = this.checkPendingCrash();
@@ -97,15 +174,21 @@ struct Index {
     }
     if (!dialogShown) {
       this.onPendingAction();
-      if (this.customEndpoint && launchAction.length === 0) {
+      if (shouldAutoOpenEndpointDialog(this.isLite(), this.customEndpoint, launchAction.length > 0)) {
         this.requestEndpointDialog();
       }
       this.start();
     }
   }
 
+  aboutToDisappear(): void {
+    this.pageDisappeared = true;
+    setTraceStateListener(null);
+  }
+
   onPageShow(): void {
     this.pageShown = true;
+    SafeAreaManager.refresh();
     this.openPendingEndpointDialog();
   }
 
@@ -118,8 +201,156 @@ struct Index {
     return arg === undefined ? mgr.getStringSync(id) : mgr.getStringSync(id, arg);
   }
 
+  /**
+   * Injects the reporter that tells the window which background the page is
+   * showing right now, and repeats that on every restyle (theme switch, chat
+   * background change), so the system bar strips and icon contrast follow it.
+   */
+  private reportPageTheme(): void {
+    try {
+      this.controller.runJavaScript(PAGE_THEME_REPORTER).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'theme reporter injection failed: %{public}s', JSON.stringify(err));
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'theme reporter injection threw: %{public}s', JSON.stringify(e));
+    }
+  }
+
   private crashFilesDir(): string {
     return (getContext(this) as common.UIAbilityContext).filesDir;
+  }
+
+  private captureDir(): string {
+    return `${this.crashFilesDir()}/cdp`;
+  }
+
+  private captureStamp(): string {
+    const now: Date = new Date();
+    const pad2 = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+    const pad3 = (n: number): string => (n < 10 ? `00${n}` : (n < 100 ? `0${n}` : `${n}`));
+    const datePart: string =
+      `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}` +
+      `-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}` +
+      `-${pad3(now.getMilliseconds())}`;
+    this.captureSequence += 1;
+    return `${datePart}-${this.captureSequence}`;
+  }
+
+  private baseNameOf(filePath: string): string {
+    const idx: number = filePath.lastIndexOf('/');
+    return idx >= 0 ? filePath.substring(idx + 1) : filePath;
+  }
+
+  private formatError(e: Object): string {
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  private isPageLive(): boolean {
+    return !this.pageDisappeared && this.serverReady && this.controllerAttached && !this.rendererExited;
+  }
+
+  private notifyDebugCapture(fn: string, kind?: string, message?: string): void {
+    if (!this.isPageLive()) {
+      return;
+    }
+    let args: string = '';
+    if (kind !== undefined) {
+      args = message !== undefined
+        ? `${JSON.stringify(kind)}, ${JSON.stringify(message)}`
+        : JSON.stringify(kind);
+    }
+    const fnLit: string = JSON.stringify(fn);
+    const script: string =
+      `(function(){try{if(window.LukerDebugCapture&&typeof window.LukerDebugCapture[${fnLit}]==='function'){window.LukerDebugCapture[${fnLit}](${args});}}catch(e){}})();`;
+    try {
+      this.controller.runJavaScript(script).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'notifyDebugCapture failed: %{public}s', JSON.stringify(err));
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'notifyDebugCapture threw: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  private finalizeActiveTrace(): Promise<string> {
+    const promise: Promise<string> = finalizePerformanceTrace().catch((e: Object) => {
+      hilog.warn(DOMAIN, TAG, 'finalizePerformanceTrace failed: %{public}s', this.formatError(e));
+      return '';
+    }).finally(() => {
+      if (this.pendingTraceFinalize === promise) {
+        this.pendingTraceFinalize = null;
+      }
+    });
+    this.pendingTraceFinalize = promise;
+    return promise;
+  }
+
+  private handleCaptureHeapSnapshot(): boolean {
+    if (this.heapCaptureInFlight) {
+      return false;
+    }
+    this.heapCaptureInFlight = true;
+    try {
+      const fileName: string = `luker-heap-${this.captureStamp()}.heapsnapshot`;
+      const targetPath: string = `${this.captureDir()}/${fileName}`;
+      const allowedOrigin: string = originOf(this.serverUrl);
+      captureHeapSnapshot(targetPath, allowedOrigin).then((savedPath: string) => {
+        this.heapCaptureInFlight = false;
+        this.notifyDebugCapture('onCaptureReady', 'heap');
+        this.saveLocalCaptureFile(savedPath, fileName, true);
+      }).catch((e: Object) => {
+        this.heapCaptureInFlight = false;
+        const msg: string = this.formatError(e);
+        hilog.error(DOMAIN, TAG, 'captureHeapSnapshot failed: %{public}s', msg);
+        this.notifyDebugCapture('onCaptureFailed', 'heap', msg);
+      });
+      return true;
+    } catch (e) {
+      this.heapCaptureInFlight = false;
+      const msg: string = this.formatError(e as Object);
+      hilog.error(DOMAIN, TAG, 'captureHeapSnapshot failed: %{public}s', msg);
+      this.notifyDebugCapture('onCaptureFailed', 'heap', msg);
+      return false;
+    }
+  }
+
+  private handleStartPerformanceTrace(): boolean {
+    if (isPerformanceTraceRecording()) {
+      return false;
+    }
+    const fileName: string = `luker-trace-${this.captureStamp()}.json`;
+    const targetPath: string = `${this.captureDir()}/${fileName}`;
+    const allowedOrigin: string = originOf(this.serverUrl);
+    startPerformanceTrace(targetPath, allowedOrigin).then((_savedPath: string) => {
+      this.notifyDebugCapture('onCaptureStateChanged');
+    }).catch((e: Object) => {
+      const msg: string = this.formatError(e);
+      hilog.error(DOMAIN, TAG, 'startPerformanceTrace failed: %{public}s', msg);
+      this.notifyDebugCapture('onCaptureFailed', 'trace', msg);
+    });
+    return true;
+  }
+
+  private handleStopPerformanceTrace(): boolean {
+    if (!isPerformanceTraceRecording()) {
+      return false;
+    }
+    stopPerformanceTrace().then((savedPath: string) => {
+      if (savedPath.length > 0) {
+        this.notifyDebugCapture('onCaptureReady', 'trace');
+        this.saveLocalCaptureFile(savedPath, this.baseNameOf(savedPath), false);
+      } else {
+        this.notifyDebugCapture('onCaptureStateChanged');
+      }
+    }).catch((e: Object) => {
+      const msg: string = this.formatError(e);
+      hilog.error(DOMAIN, TAG, 'stopPerformanceTrace failed: %{public}s', msg);
+      this.notifyDebugCapture('onCaptureFailed', 'trace', msg);
+    });
+    return true;
+  }
+
+  private handleIsPerformanceTraceRecording(): boolean {
+    return isPerformanceTraceRecording();
   }
 
   private async doExport(): Promise<void> {
@@ -128,6 +359,9 @@ struct Index {
     }
     this.exporting = true;
     try {
+      while (this.pendingTraceFinalize !== null) {
+        await this.pendingTraceFinalize;
+      }
       await exportTo(getContext(this) as common.UIAbilityContext);
     } catch (e) {
       promptAction.showToast({
@@ -186,21 +420,38 @@ struct Index {
     const launchAction: string = this.pendingAction;
     this.start();
     this.onPendingAction();
-    if (this.customEndpoint && launchAction.length === 0) {
+    if (shouldAutoOpenEndpointDialog(this.isLite(), this.customEndpoint, launchAction.length > 0)) {
       this.requestEndpointDialog();
     }
   }
 
   async start(): Promise<void> {
     const token: number = ++this.startToken;
+    const isLite: boolean = this.isLite();
     const serverUrl: string = this.serverUrl;
     const customEndpoint: boolean = this.customEndpoint;
-    const readyLimit: number = customEndpoint ? 400 : 500;
+    if (needsInitialEndpointSetup(isLite, customEndpoint) || serverUrl.trim().length === 0) {
+      ImmersiveManager.setKeepScreenOn(false);
+      this.serverReady = false;
+      this.startupFailed = false;
+      this.statusMessage = this.res($r('app.string.endpoint_lite_setup_message').id);
+      return;
+    }
+    const remoteMode: boolean = isLite || customEndpoint;
+    const readyLimit: number = remoteMode ? 400 : 500;
     let lastProbeError: string = '';
-    this.statusMessage = this.res($r('app.string.starting_engine').id, '0s');
+    this.startupFailed = false;
+    this.statusMessage = this.res(
+      isLite ? $r('app.string.connecting_endpoint').id : $r('app.string.starting_engine').id, '0s');
+    ImmersiveManager.setKeepScreenOn(true);
     const context = getContext(this) as common.UIAbilityContext;
-    if (!customEndpoint && !BackendManager.launchAttempted) {
-      launchInProcessEarly(context);
+    if (shouldStartLocalBackend(isLite, customEndpoint)) {
+      if (getBackendStatusSafe().startsWith('failed:')) {
+        BackendManager.launchAttempted = false;
+      }
+      if (!BackendManager.launchAttempted) {
+        launchInProcessEarly(context);
+      }
     }
     const startedAt: number = Date.now();
     while (Date.now() - startedAt < BOOT_TIMEOUT_MS) {
@@ -212,14 +463,17 @@ struct Index {
         return;
       }
       if (result.ok) {
+        ImmersiveManager.setKeepScreenOn(false);
         this.serverReady = true;
         RuntimeNotification.setServerReady(true);
         return;
       }
       lastProbeError = result.error;
       const secs: number = Math.round((Date.now() - startedAt) / 1000);
-      if (customEndpoint) {
-        let message: string = this.res($r('app.string.starting_engine').id, `${secs}s`);
+      if (remoteMode) {
+        let message: string = this.res(
+          isLite ? $r('app.string.connecting_endpoint').id : $r('app.string.starting_engine').id,
+          `${secs}s`);
         if (lastProbeError.length > 0) {
           message += '\n' + this.res($r('app.string.endpoint_probe_failed').id, lastProbeError);
         }
@@ -230,6 +484,8 @@ struct Index {
           this.res($r('app.string.starting_engine').id, `${secs}s`) + '\n' +
           this.res($r('app.string.backend_status').id, status);
         if (status.startsWith('failed:')) {
+          ImmersiveManager.setKeepScreenOn(false);
+          this.startupFailed = true;
           this.statusMessage = this.res($r('app.string.engine_failed').id, status);
           return;
         }
@@ -239,7 +495,9 @@ struct Index {
     if (token !== this.startToken) {
       return;
     }
-    if (customEndpoint) {
+    ImmersiveManager.setKeepScreenOn(false);
+    this.startupFailed = true;
+    if (remoteMode) {
       let message: string = this.res($r('app.string.endpoint_timeout').id);
       if (lastProbeError.length > 0) {
         message += '\n' + this.res($r('app.string.endpoint_probe_failed').id, lastProbeError);
@@ -301,10 +559,42 @@ struct Index {
     this.openEndpointDialog();
   }
 
+  private recoverySnapshot(): WebRecoverySnapshot {
+    return {
+      rendererExited: this.rendererExited,
+      rendererExitReason: this.rendererExitReason,
+      controllerAttached: this.controllerAttached,
+      serverReady: this.serverReady,
+      webInstanceKey: this.webInstanceKey,
+      reloadWhenReady: this.reloadWhenReady,
+    };
+  }
+
+  private applyRecoverySnapshot(next: WebRecoverySnapshot): void {
+    this.rendererExited = next.rendererExited;
+    this.rendererExitReason = next.rendererExitReason;
+    this.controllerAttached = next.controllerAttached;
+    this.webInstanceKey = next.webInstanceKey;
+    this.reloadWhenReady = next.reloadWhenReady;
+  }
+
   private reloadWeb(): void {
-    if (!this.serverReady || !this.controllerAttached) {
-      this.reloadWhenReady = true;
+    if (this.needsEndpointSetup()) {
+      this.start();
       return;
+    }
+    const plan = planReload(this.recoverySnapshot());
+    if (plan.strategy === 'recreate') {
+      this.controller = new webview.WebviewController();
+    }
+    this.applyRecoverySnapshot(plan.next);
+    if (plan.strategy === 'defer' || plan.strategy === 'recreate') {
+      return;
+    }
+    try {
+      this.controller.stop();
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'stop before refresh failed: %{public}s', JSON.stringify(e));
     }
     try {
       this.controller.refresh();
@@ -450,6 +740,7 @@ struct Index {
         initialUrl: AppConfig.customBaseUrl() ?? '',
         currentUrl: this.serverUrl,
         usesCustom: this.customEndpoint,
+        isLite: this.isLite(),
         onSave: (url: string) => this.applyEndpoint(url),
         onReset: () => this.applyEndpoint(null),
         onClose: () => this.closeEndpointDialog(),
@@ -514,6 +805,7 @@ struct Index {
   }
 
   private applyEndpoint(customBaseUrl: string | null): boolean {
+    const isLite: boolean = this.isLite();
     try {
       if (customBaseUrl === null) {
         AppConfig.resetCustomBaseUrl();
@@ -525,16 +817,19 @@ struct Index {
       promptAction.showToast({ message: this.res($r('app.string.endpoint_save_failed').id) });
       return false;
     }
-    const nextUrl: string = customBaseUrl ?? DEFAULT_LOCAL_BASE_URL;
+    const nextUrl: string = customBaseUrl !== null
+      ? customBaseUrl
+      : clearedEndpointTargetUrl(isLite);
     const nextCustom: boolean = customBaseUrl !== null;
     promptAction.showToast({
       message: this.res(customBaseUrl === null
-        ? $r('app.string.endpoint_reset_done').id
+        ? (isLite ? $r('app.string.endpoint_lite_cleared').id : $r('app.string.endpoint_reset_done').id)
         : $r('app.string.endpoint_saved').id)
     });
     if (nextUrl === this.serverUrl && nextCustom === this.customEndpoint) {
       return true;
     }
+    this.startToken += 1;
     this.endpointFailureShown = false;
     this.pendingEndpointFailureUrl = '';
     this.closePopupDialog();
@@ -542,11 +837,34 @@ struct Index {
     KeepAliveManager.release();
     RuntimeNotification.setServerReady(false);
     RuntimeNotification.setKeepAliveActive(false);
+    this.finalizeActiveTrace();
+    if (this.controllerAttached) {
+      try {
+        this.controller.stop();
+      } catch {
+        // best effort before detaching old controller
+      }
+      try {
+        this.controller.clearHistory();
+      } catch {
+        // best effort before detaching old controller
+      }
+      try {
+        this.controller.loadUrl('about:blank');
+      } catch {
+        // best effort before detaching old controller
+      }
+    }
     this.serverUrl = nextUrl;
     this.customEndpoint = nextCustom;
     this.controller = new webview.WebviewController();
+    this.webInstanceKey += 1;
     this.serverReady = false;
+    this.startupFailed = false;
     this.controllerAttached = false;
+    this.rendererExited = false;
+    this.rendererExitReason = -1;
+    SafeAreaManager.resetToNativeChrome();
     this.start();
     return true;
   }
@@ -555,6 +873,10 @@ struct Index {
     if (this.fsHandler !== null) {
       this.lastExitPressAt = 0;
       this.fsHandler.exitFullScreen();
+      return true;
+    }
+    if (this.rendererExited) {
+      this.confirmExit();
       return true;
     }
     try {
@@ -656,22 +978,70 @@ struct Index {
     return result[0];
   }
 
-  private async copyToUserPath(sourcePath: string, targetUri: string): Promise<void> {
+  private unlinkBestEffort(path: string): void {
     try {
-      const src = fileIo.openSync(sourcePath, fileIo.OpenMode.READ_ONLY);
-      const dst = fileIo.openSync(targetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
-      await fileIo.copyFile(src.fd, dst.fd);
-      fileIo.closeSync(src);
-      fileIo.closeSync(dst);
-      try {
-        fileIo.unlinkSync(sourcePath);
-      } catch {
-        // best effort
+      fileIo.unlinkSync(path);
+    } catch {
+      // best effort
+    }
+  }
+
+  private async saveLocalCaptureFile(
+    sourcePath: string,
+    fileName: string,
+    deleteSource: boolean,
+  ): Promise<void> {
+    try {
+      const targetUri: string = await this.pickSavePath(fileName);
+      if (targetUri.length === 0) {
+        if (deleteSource) {
+          this.unlinkBestEffort(sourcePath);
+        }
+        return;
       }
+      await this.copyToUserPath(sourcePath, targetUri, deleteSource);
+    } catch (e) {
+      if (deleteSource) {
+        this.unlinkBestEffort(sourcePath);
+      }
+      hilog.error(DOMAIN, TAG, 'saveLocalCaptureFile failed: %{public}s', JSON.stringify(e));
+      promptAction.showToast({ message: this.res($r('app.string.download_failed').id) });
+    }
+  }
+
+  private async copyToUserPath(
+    sourcePath: string,
+    targetUri: string,
+    deleteSource: boolean = true,
+  ): Promise<void> {
+    let src: fileIo.File | null = null;
+    let dst: fileIo.File | null = null;
+    try {
+      src = fileIo.openSync(sourcePath, fileIo.OpenMode.READ_ONLY);
+      dst = fileIo.openSync(targetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      await fileIo.copyFile(src.fd, dst.fd);
       promptAction.showToast({ message: this.res($r('app.string.download_saved').id) });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'download copy failed: %{public}s', JSON.stringify(e));
       promptAction.showToast({ message: this.res($r('app.string.download_failed').id) });
+    } finally {
+      if (src !== null) {
+        try {
+          fileIo.closeSync(src);
+        } catch {
+          // best effort
+        }
+      }
+      if (dst !== null) {
+        try {
+          fileIo.closeSync(dst);
+        } catch {
+          // best effort
+        }
+      }
+      if (deleteSource) {
+        this.unlinkBestEffort(sourcePath);
+      }
     }
   }
 
@@ -794,126 +1164,218 @@ struct Index {
   build() {
     Stack() {
       if (this.serverReady) {
-        Web({ src: this.serverUrl, controller: this.controller })
+        ForEach([this.webInstanceKey], (_key: number) => {
+          Web({ src: this.serverUrl, controller: this.controller })
+            .width('100%')
+            .height('100%')
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .multiWindowAccess(true)
+            .allowWindowOpenMethod(true)
+            .javaScriptProxy({
+              object: this.bridge,
+              name: 'LukerHarmony',
+              methodList: [
+                'setGenerationActive',
+                'setImmersiveModeEnabled',
+                'setPageBackgroundColor',
+                'setOpenExternalLinksInBrowser',
+                'openExternalUrl',
+                'openEndpointSettings',
+                'reloadWebView',
+                'getEndpoint',
+                'writeStartupDiagnostics',
+                'captureHeapSnapshot',
+                'startPerformanceTrace',
+                'stopPerformanceTrace',
+                'isPerformanceTraceRecording',
+              ],
+              controller: this.controller
+            })
+            .onLoadIntercept((event) => {
+              const request = event.data;
+              if (!request.isMainFrame() || request.isRedirect()) {
+                return false;
+              }
+              const target: string = request.getRequestUrl();
+              if (routeTopLevelNavigation(
+                target, this.controller.getUrl(), originOf(this.serverUrl),
+                ExternalLinkSettings.isOpenExternally(),
+              ) === LinkRoute.SystemBrowser) {
+                this.bridge.openExternalUrl(target);
+                return true;
+              }
+              return false;
+            })
+            .onWindowNewExt((event) => {
+              this.handleNewWindow(event);
+            })
+            .onControllerAttached(() => {
+              this.controllerAttached = true;
+              this.setupDownloads();
+              if (this.reloadWhenReady) {
+                this.reloadWhenReady = false;
+                this.reloadWeb();
+              }
+            })
+            // A reload or renderer exit drops the page's generation state and
+            // leaves any popup on top of a page that no longer opened it, so the
+            // native flags must not outlive it.
+            .onPageBegin(() => {
+              this.closePopupDialog();
+              KeepAliveManager.setGenerationActive(false);
+              this.endpointFailureShown = false;
+              this.pendingEndpointFailureUrl = '';
+              const pageBegin = onPageBeginState(this.recoverySnapshot());
+              this.applyRecoverySnapshot(pageBegin.next);
+              if (pageBegin.recoveredFromExit) {
+                acknowledge(this.crashFilesDir(), Date.now());
+              }
+              this.finalizeActiveTrace().then((savedPath: string) => {
+                if (savedPath.length > 0) {
+                  this.notifyDebugCapture('onCaptureReady', 'trace');
+                } else {
+                  this.notifyDebugCapture('onCaptureStateChanged');
+                }
+              });
+            })
+            .onErrorReceive((event) => {
+              if (!event || !event.request.isMainFrame() || this.needsEndpointSetup()) {
+                return;
+              }
+              if (shouldShowEndpointFailureForError(
+                event.error.getErrorInfo(),
+                true,
+              )) {
+                this.maybeShowEndpointFailure(event.request.getRequestUrl());
+              }
+            })
+            .onHttpErrorReceive((event) => {
+              if (!event || !event.request.isMainFrame() || this.needsEndpointSetup()) {
+                return;
+              }
+              if (shouldShowEndpointFailureForStatus(event.response.getResponseCode(), true)) {
+                this.maybeShowEndpointFailure(event.request.getRequestUrl());
+              }
+            })
+            .onHttpAuthRequest((event) => {
+              return this.handleHttpAuthRequest(event);
+            })
+            .onPageEnd((event) => {
+              // A finished page proves the accepted credentials work; the next
+              // navigation may reuse them without treating them as a failed attempt.
+              this.recentHttpAuthAttempts.clear();
+              const pageOrigin: string = originOf(event ? event.url : '');
+              if (pageOrigin.length > 0 && pageOrigin === originOf(this.serverUrl)) {
+                this.reportPageTheme();
+              }
+            })
+            .onRenderExited((event) => {
+              this.closePopupDialog();
+              KeepAliveManager.setGenerationActive(false);
+              SafeAreaManager.resetToNativeChrome();
+              this.finalizeActiveTrace();
+              const reason: number = event ? event.renderExitReason : -1;
+              this.applyRecoverySnapshot(onRendererExitedState(this.recoverySnapshot(), reason));
+              if (event && isArkWebCrashReason(reason)) {
+                writeArkWebExit(this.crashFilesDir(), reason);
+              }
+            })
+            .onFullScreenEnter((event) => {
+              this.fsHandler = event.handler;
+            })
+            .onFullScreenExit(() => {
+              this.fsHandler = null;
+            })
+            .onShowFileSelector((event) => {
+              if (event) {
+                this.resolveFileSelection(event);
+              }
+              return true;
+            })
+        }, (key: number) => String(key))
+        if (this.rendererExited) {
+          Column({ space: 16 }) {
+            Text($r('app.string.webview_crashed_title'))
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#cfd6e4')
+              .textAlign(TextAlign.Center)
+            Text(this.res($r('app.string.webview_crashed_message').id, String(this.rendererExitReason)))
+              .fontSize(13)
+              .fontColor('#8b93a7')
+              .textAlign(TextAlign.Center)
+              .padding({ left: 24, right: 24 })
+            Row({ space: 12 }) {
+              Button($r('app.string.webview_crashed_reload'))
+                .fontSize(13)
+                .fontColor('#ffffff')
+                .backgroundColor('#4aa3ff')
+                .onClick(() => this.reloadWeb())
+              Button($r('app.string.export_diagnostics'))
+                .fontSize(13)
+                .fontColor('#cfd6e4')
+                .backgroundColor('#2d333d')
+                .onClick(async () => {
+                  await this.doExport();
+                  acknowledge(this.crashFilesDir(), Date.now());
+                })
+            }
+          }
           .width('100%')
           .height('100%')
-          .javaScriptAccess(true)
-          .domStorageAccess(true)
-          .multiWindowAccess(true)
-          .allowWindowOpenMethod(true)
-          .javaScriptProxy({
-            object: this.bridge,
-            name: 'LukerHarmony',
-            methodList: [
-              'setGenerationActive',
-              'setImmersiveModeEnabled',
-              'setOpenExternalLinksInBrowser',
-              'openExternalUrl',
-              'openEndpointSettings',
-              'reloadWebView',
-            ],
-            controller: this.controller
-          })
-          .onLoadIntercept((event) => {
-            const request = event.data;
-            if (!request.isMainFrame() || request.isRedirect()) {
-              return false;
-            }
-            const target: string = request.getRequestUrl();
-            if (routeTopLevelNavigation(
-              target, this.controller.getUrl(), originOf(this.serverUrl),
-              ExternalLinkSettings.isOpenExternally(),
-            ) === LinkRoute.SystemBrowser) {
-              this.bridge.openExternalUrl(target);
-              return true;
-            }
-            return false;
-          })
-          .onWindowNewExt((event) => {
-            this.handleNewWindow(event);
-          })
-          .onControllerAttached(() => {
-            this.controllerAttached = true;
-            this.setupDownloads();
-            if (this.reloadWhenReady) {
-              this.reloadWhenReady = false;
-              this.reloadWeb();
-            }
-          })
-          // A reload or renderer exit drops the page's generation state and
-          // leaves any popup on top of a page that no longer opened it, so the
-          // native flags must not outlive it.
-          .onPageBegin(() => {
-            this.closePopupDialog();
-            KeepAliveManager.setGenerationActive(false);
-            this.endpointFailureShown = false;
-            this.pendingEndpointFailureUrl = '';
-          })
-          .onErrorReceive((event) => {
-            if (!event || !event.request.isMainFrame()) {
-              return;
-            }
-            if (shouldShowEndpointFailureForError(
-              event.error.getErrorInfo(),
-              true,
-            )) {
-              this.maybeShowEndpointFailure(event.request.getRequestUrl());
-            }
-          })
-          .onHttpErrorReceive((event) => {
-            if (!event || !event.request.isMainFrame()) {
-              return;
-            }
-            if (shouldShowEndpointFailureForStatus(event.response.getResponseCode(), true)) {
-              this.maybeShowEndpointFailure(event.request.getRequestUrl());
-            }
-          })
-          .onHttpAuthRequest((event) => {
-            return this.handleHttpAuthRequest(event);
-          })
-          .onPageEnd(() => {
-            // A finished page proves the accepted credentials work; the next
-            // navigation may reuse them without treating them as a failed attempt.
-            this.recentHttpAuthAttempts.clear();
-          })
-          .onRenderExited((event) => {
-            this.closePopupDialog();
-            KeepAliveManager.setGenerationActive(false);
-            if (event && isArkWebCrashReason(event.renderExitReason)) {
-              writeArkWebExit(this.crashFilesDir(), event.renderExitReason);
-            }
-          })
-          .onFullScreenEnter((event) => {
-            this.fsHandler = event.handler;
-          })
-          .onFullScreenExit(() => {
-            this.fsHandler = null;
-          })
-          .onShowFileSelector((event) => {
-            if (event) {
-              this.resolveFileSelection(event);
-            }
-            return true;
-          })
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor('#15171a')
+        }
       } else {
         Column({ space: 16 }) {
-          Text('Luker').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#cfd6e4')
-          LoadingProgress().width(36).height(36).color('#4aa3ff')
+          Text(this.isLite() ? 'Luker Lite' : 'Luker')
+            .fontSize(24)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#cfd6e4')
+          if (!this.startupFailed && !this.needsEndpointSetup()) {
+            LoadingProgress().width(36).height(36).color('#4aa3ff')
+          }
           Text(this.statusMessage)
             .fontSize(12)
-            .fontColor('#8b93a7')
+            .fontColor(this.startupFailed ? '#ff6b6b' : '#8b93a7')
             .textAlign(TextAlign.Center)
             .padding({ left: 24, right: 24 })
-          Text(this.serverUrl)
-            .fontSize(11)
-            .fontColor('#5c6370')
-            .textAlign(TextAlign.Center)
-            .padding({ left: 24, right: 24 })
-          Button($r('app.string.endpoint_settings'))
-            .fontSize(13)
-            .fontColor('#4aa3ff')
-            .backgroundColor(Color.Transparent)
-            .onClick(() => this.openEndpointDialog())
+          if (this.serverUrl.length > 0) {
+            Text(this.serverUrl)
+              .fontSize(11)
+              .fontColor('#5c6370')
+              .textAlign(TextAlign.Center)
+              .padding({ left: 24, right: 24 })
+          }
+          if (this.startupFailed) {
+            Row({ space: 12 }) {
+              Button($r('app.string.endpoint_failure_retry'))
+                .fontSize(13)
+                .fontColor('#ffffff')
+                .backgroundColor('#4aa3ff')
+                .onClick(() => this.start())
+              Button($r('app.string.export_diagnostics'))
+                .fontSize(13)
+                .fontColor('#cfd6e4')
+                .backgroundColor('#2d333d')
+                .onClick(() => this.doExport())
+            }
+          }
+          if (this.needsEndpointSetup()) {
+            Button($r('app.string.endpoint_configure_button'))
+              .fontSize(14)
+              .fontColor('#ffffff')
+              .backgroundColor('#4aa3ff')
+              .padding({ left: 20, right: 20, top: 10, bottom: 10 })
+              .onClick(() => this.openEndpointDialog())
+          } else {
+            Button($r('app.string.endpoint_settings'))
+              .fontSize(13)
+              .fontColor('#4aa3ff')
+              .backgroundColor(Color.Transparent)
+              .onClick(() => this.openEndpointDialog())
+          }
         }
         .width('100%')
         .height('100%')
@@ -923,6 +1385,19 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+    // Edge to edge: the strips behind the system bars and cutouts are painted
+    // with the background the page reports, so they follow the theme.
+    .padding({
+      top: this.safeTopVp,
+      bottom: this.safeBottomVp,
+      left: this.safeLeftVp,
+      right: this.safeRightVp,
+    })
+    .backgroundColor(this.pageBackground)
+    .expandSafeArea(
+      [SafeAreaType.SYSTEM],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END],
+    )
   }
 }
 
@@ -1122,6 +1597,7 @@ struct EndpointDialog {
   initialUrl: string = '';
   currentUrl: string = '';
   usesCustom: boolean = false;
+  isLite: boolean = false;
   onSave?: (url: string) => boolean;
   onReset?: () => boolean;
   onClose?: () => void;
@@ -1147,7 +1623,7 @@ struct EndpointDialog {
       this.error = this.res($r('app.string.endpoint_invalid_url').id);
       return;
     }
-    if (isLocalBaseUrl(normalized)) {
+    if (treatsLoopbackAsLocalRuntime(this.isLite) && isLocalBaseUrl(normalized)) {
       if (this.onReset?.() === false) {
         return;
       }
@@ -1167,18 +1643,20 @@ struct EndpointDialog {
 
   build() {
     Column({ space: 12 }) {
-      Text($r('app.string.endpoint_dialog_title'))
+      Text(this.isLite ? $r('app.string.endpoint_lite_dialog_title') : $r('app.string.endpoint_dialog_title'))
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
         .fontColor('#cfd6e4')
         .width('100%')
       Text(this.usesCustom
         ? this.res($r('app.string.endpoint_dialog_current_custom').id, this.currentUrl)
-        : this.res($r('app.string.endpoint_dialog_current_local').id))
+        : this.res(this.isLite
+          ? $r('app.string.endpoint_lite_dialog_current_unconfigured').id
+          : $r('app.string.endpoint_dialog_current_local').id))
         .fontSize(12)
         .fontColor('#8b93a7')
         .width('100%')
-      Text($r('app.string.endpoint_dialog_message'))
+      Text(this.isLite ? $r('app.string.endpoint_lite_dialog_message') : $r('app.string.endpoint_dialog_message'))
         .fontSize(12)
         .fontColor('#8b93a7')
         .width('100%')
@@ -1203,16 +1681,18 @@ struct EndpointDialog {
           .fontColor('#8b93a7')
           .backgroundColor(Color.Transparent)
           .onClick(() => this.onClose?.())
-        Button($r('app.string.endpoint_dialog_reset'))
-          .fontSize(13)
-          .fontColor('#cfd6e4')
-          .backgroundColor('#2d333d')
-          .onClick(() => {
-            if (this.onReset?.() === false) {
-              return;
-            }
-            this.onClose?.();
-          })
+        if (!this.isLite || this.usesCustom) {
+          Button(this.isLite ? $r('app.string.endpoint_lite_dialog_clear') : $r('app.string.endpoint_dialog_reset'))
+            .fontSize(13)
+            .fontColor('#cfd6e4')
+            .backgroundColor('#2d333d')
+            .onClick(() => {
+              if (this.onReset?.() === false) {
+                return;
+              }
+              this.onClose?.();
+            })
+        }
         Button($r('app.string.endpoint_dialog_save'))
           .fontSize(13)
           .fontColor('#ffffff')

@@ -2,12 +2,9 @@
  * CardApp Context - builds the ctx object passed to CardApp's init() function.
  */
 
-import { getScriptsByType, normalizePluginScriptRecord, omitLegacyPluginScope, saveScriptsByType, SCRIPT_TYPES } from '../regex/engine.js';
-
 const __ctx = Luker.getContext();
 const eventSource = __ctx.eventSource;
 const chat = __ctx.chat;
-const characters = __ctx.characters;
 const openCharacterChat = __ctx.openCharacterChat;
 const doNewChat = __ctx.doNewChat;
 const closeCurrentChat = __ctx.closeCurrentChat;
@@ -27,8 +24,8 @@ const lukerSetVariable = __ctx.setVariable;
 const getContext = Luker.getContext;
 const extension_settings = __ctx.extensionSettings;
 const lukerGetCharacterState = __ctx.getCharacterState;
-const listPresetDocuments = __ctx.listPresetDocuments;
-const readPresetDocument = __ctx.readPresetDocument;
+const listPresetDocuments = __ctx.presets.listDocuments;
+const readPresetDocument = __ctx.presets.readDocument;
 const lukerSetCharacterState = __ctx.setCharacterState;
 const lukerUpdateCharacterState = __ctx.updateCharacterState;
 const lukerDeleteCharacterState = __ctx.deleteCharacterState;
@@ -59,6 +56,14 @@ function requireExtensionApi(name) {
     return api;
 }
 
+function getRegexApi() {
+    const api = (getContext?.() || __ctx)?.regex;
+    if (!api) {
+        throw new Error('[CardApp] Luker.getContext().regex is unavailable');
+    }
+    return api;
+}
+
 /**
  * Map a friendly regex scope label to the engine's SCRIPT_TYPES enum.
  * Card-level lives at character.data.extensions.regex_scripts; global at
@@ -68,9 +73,73 @@ function requireExtensionApi(name) {
  * @returns {number}
  */
 function regexScopeToScriptType(scope) {
+    const { SCRIPT_TYPES } = getRegexApi();
     if (scope === 'character') return SCRIPT_TYPES.SCOPED;
     if (scope === 'global') return SCRIPT_TYPES.GLOBAL;
     throw new Error(`[CardApp] Unknown regex scope "${scope}" — use 'character' or 'global'`);
+}
+
+/**
+ * Wrap a Layer 2 activityGuard API with CardApp-scoped defaults (`scope: 'chat'`)
+ * and automatic cleanup registration on unmount.
+ * @param {object|undefined|null} baseGuard
+ * @param {(fn: () => void) => (() => void)|void} registerDispose
+ * @returns {object|undefined}
+ */
+export function createScopedActivityGuard(baseGuard, registerDispose) {
+    if (!baseGuard) return undefined;
+
+    function wrapTrackedCleanup(rawCleanup) {
+        let done = false;
+        let unregister = () => {};
+        const wrapped = () => {
+            if (done) {
+                return;
+            }
+            done = true;
+            unregister();
+            unregister = () => {};
+            rawCleanup();
+        };
+        const maybeUnregister = typeof registerDispose === 'function' ? registerDispose(wrapped) : null;
+        if (typeof maybeUnregister === 'function') {
+            unregister = maybeUnregister;
+        }
+        return wrapped;
+    }
+
+    function acquire(options) {
+        const normalizedOptions = (options && typeof options === 'object')
+            ? (options.scope === undefined ? { ...options, scope: 'chat' } : options)
+            : options;
+        return wrapTrackedCleanup(baseGuard.acquire(normalizedOptions));
+    }
+
+    async function run(options, fn) {
+        if (typeof fn !== 'function') {
+            throw new TypeError('activityGuard.run: fn must be a function');
+        }
+        const release = acquire(options);
+        try {
+            return await fn();
+        } finally {
+            release();
+        }
+    }
+
+    function subscribe(listener) {
+        return wrapTrackedCleanup(baseGuard.subscribe(listener));
+    }
+
+    return Object.freeze({
+        acquire,
+        run,
+        hasUnloadGuard: () => baseGuard.hasUnloadGuard(),
+        hasChatSwitchGuard: () => baseGuard.hasChatSwitchGuard(),
+        hasKeepAliveHold: (options) => baseGuard.hasKeepAliveHold(options),
+        list: () => baseGuard.list(),
+        subscribe,
+    });
 }
 
 /**
@@ -86,6 +155,62 @@ export function buildContext(container, charId, config) {
     const timeouts = [];
     const eventListeners = [];
     const disposeCallbacks = [];
+    const registerDispose = (fn) => {
+        disposeCallbacks.push(fn);
+        return () => {
+            const idx = disposeCallbacks.indexOf(fn);
+            if (idx !== -1) {
+                disposeCallbacks.splice(idx, 1);
+            }
+        };
+    };
+    let scopedActivityGuard = null;
+    let scopedActivityGuardBase = null;
+    let cachedBuiltinPresetsMirror = null;
+    let cachedBuiltinPresetsBase = null;
+    let disposed = false;
+
+    const normalizedCharId = String(charId || '').trim();
+    const boundAvatar = normalizedCharId ? `${normalizedCharId}.png` : '';
+
+    function resolveBoundCharacter(lukerCtx = getContext()) {
+        const list = lukerCtx?.characters;
+        if (Array.isArray(list)) {
+            if (!normalizedCharId) return null;
+            const index = list.findIndex((character) => {
+                const avatar = String(character?.avatar || '');
+                return avatar === boundAvatar || avatar.replace(/\.png$/i, '') === normalizedCharId;
+            });
+            if (index < 0 || !list[index]) return null;
+            const character = list[index];
+            return {
+                characterId: index,
+                character,
+                avatar: String(character.avatar || '').trim(),
+            };
+        }
+        const fallbackId = lukerCtx?.characterId;
+        if (fallbackId !== undefined && fallbackId !== null && list?.[fallbackId]) {
+            const character = list[fallbackId];
+            const avatar = String(character.avatar || '').trim();
+            if (!avatar || !normalizedCharId || avatar === boundAvatar || avatar.replace(/\.png$/i, '') === normalizedCharId) {
+                return { characterId: fallbackId, character, avatar };
+            }
+        }
+        return null;
+    }
+
+    function requireActiveWriteTarget(operation) {
+        if (disposed) {
+            throw new Error(`[CardApp] Cannot ${operation} after CardApp was disposed`);
+        }
+        const lukerCtx = getContext();
+        const target = resolveBoundCharacter(lukerCtx);
+        if (!target) {
+            throw new Error(`[CardApp] Bound character "${normalizedCharId}" is not available`);
+        }
+        return { lukerCtx, ...target };
+    }
 
     // Renderer registered by the CardApp
     let renderer = null;
@@ -93,6 +218,9 @@ export function buildContext(container, charId, config) {
     const ctx = {
         listPresetDocuments,
         readPresetDocument,
+        listPresetGroups(collection) {
+            return getContext().presets.getGroups(collection);
+        },
         /** @type {HTMLElement} The CardApp container element */
         container,
 
@@ -114,6 +242,38 @@ export function buildContext(container, charId, config) {
          */
         get lukerContext() { return getContext(); },
 
+        /** Capture fixed prompt inputs for an independent generation task. */
+        captureTaskPromptContext(options) {
+            return getContext().captureTaskPromptContext(options);
+        },
+
+        /**
+         * Read-only built-in plugin preset mirror. Delegates to
+         * `getContext().presets.builtins` without exposing `copyToLibrary`.
+         */
+        get builtinPresets() {
+            const base = getContext()?.presets?.builtins;
+            if (!base) return undefined;
+            if (cachedBuiltinPresetsMirror && cachedBuiltinPresetsBase === base) {
+                return cachedBuiltinPresetsMirror;
+            }
+            cachedBuiltinPresetsBase = base;
+            cachedBuiltinPresetsMirror = Object.freeze({
+                IDS: base.IDS,
+                REFS: base.REFS,
+                CURRENT_PRESET_SENTINEL: base.CURRENT_PRESET_SENTINEL,
+                list: (...args) => base.list(...args),
+                getMeta: (...args) => base.getMeta(...args),
+                isBuiltinRef: (...args) => base.isBuiltinRef(...args),
+                isCurrentPresetSentinel: (...args) => base.isCurrentPresetSentinel(...args),
+                resolvePluginPreset: (...args) => base.resolvePluginPreset(...args),
+                load: (...args) => base.load(...args),
+                getSync: (...args) => base.getSync(...args),
+                ensureLoaded: (...args) => base.ensureLoaded(...args),
+            });
+            return cachedBuiltinPresetsMirror;
+        },
+
         /**
          * Skills API namespace. Mirrors `getContext().skills` so CardApp
          * authors can list/read/install/write/transport skills without
@@ -123,6 +283,46 @@ export function buildContext(container, charId, config) {
          * method list.
          */
         get skills() { return getContext().skills; },
+
+        /**
+         * Structured Image Generation API namespace. Mirrors `getContext().imageGeneration`
+         * and defaults `attribution` to `'active_chat'` when invoked from a CardApp unless
+         * explicitly overridden (`attribution: 'none'`).
+         */
+        get imageGeneration() {
+            const base = getContext().imageGeneration;
+            if (!base) return undefined;
+            return {
+                isAvailable: () => base.isAvailable(),
+                generate: (requestOrPrompt, options = {}) => {
+                    if (typeof requestOrPrompt === 'string') {
+                        return base.generate(requestOrPrompt, { attribution: 'active_chat', ...options });
+                    }
+                    return base.generate({ attribution: 'active_chat', ...options, ...(requestOrPrompt || {}) });
+                },
+                getCapabilities: () => base.getCapabilities(),
+                listPresets: () => base.listPresets(),
+                getCurrentPreset: () => base.getCurrentPreset(),
+                switchPreset: (idOrName) => base.switchPreset(idOrName),
+                getAvailableLoras: () => base.getAvailableLoras(),
+            };
+        },
+
+        /**
+         * Lifecycle-scoped Activity Guard API. Mirrors `getContext().activityGuard`,
+         * defaults `scope` to `'chat'`, and automatically releases active leases
+         * and unsubscribes listeners when the CardApp disposes.
+         */
+        get activityGuard() {
+            const base = getContext().activityGuard;
+            if (!base) return undefined;
+            if (scopedActivityGuard && scopedActivityGuardBase === base) {
+                return scopedActivityGuard;
+            }
+            scopedActivityGuardBase = base;
+            scopedActivityGuard = createScopedActivityGuard(base, registerDispose);
+            return scopedActivityGuard;
+        },
 
         // ==================== Renderer ====================
 
@@ -262,14 +462,11 @@ export function buildContext(container, charId, config) {
          * @returns {object|null}
          */
         getCharacterData() {
-            const context = getContext();
-            if (context.characterId === undefined || context.characterId === null) return null;
-            return context.characters[context.characterId] || null;
+            return resolveBoundCharacter()?.character || null;
         },
 
         /**
-         * Update character fields and save. Follows the same path as the popup editor:
-         * write to DOM form elements → trigger debounced save.
+         * Update character fields and save for this CardApp's bound character.
          *
          * Supported keys: name, description, personality, scenario, first_mes,
          * mes_example, system_prompt, post_history_instructions, creator_notes,
@@ -278,12 +475,10 @@ export function buildContext(container, charId, config) {
          *
          * @param {Object} fields - Key-value pairs of fields to update
          * @returns {Promise<void>}
-         * @throws {Error} If no active character
+         * @throws {Error} If disposed or bound character is unavailable
          */
         async updateCharacterFields(fields) {
-            if (__ctx.characterId === undefined || __ctx.characterId === null) {
-                throw new Error('[CardApp] No active character to update');
-            }
+            const { lukerCtx, characterId, character } = requireActiveWriteTarget('update character fields');
 
             // Form-level fields go through updateCharacterData (which feeds
             // /api/characters/edit and respects the form's deep-merge).
@@ -312,8 +507,6 @@ export function buildContext(container, charId, config) {
                 depth_prompt_role: ['depth_prompt', 'role'],
             };
 
-            const lukerCtx = getContext();
-            const character = lukerCtx.characters[__ctx.characterId];
             const prevExt = (character?.data?.extensions && typeof character.data.extensions === 'object')
                 ? character.data.extensions
                 : {};
@@ -373,11 +566,13 @@ export function buildContext(container, charId, config) {
             // Apply form-level changes (deep-merge path) first so they're
             // in memory before the extension writes flush.
             if (Object.keys(formPatch).length > 0) {
-                await lukerCtx.updateCharacterData(__ctx.characterId, formPatch);
+                await lukerCtx.updateCharacterData(characterId, formPatch);
             }
             // Apply each extension blob via writeExtensionField (replace semantics).
             for (const [topKey, value] of Object.entries(extPatchesByTopKey)) {
-                await lukerCtx.writeExtensionField(__ctx.characterId, topKey, value);
+                if (await lukerCtx.writeExtensionField(characterId, topKey, value) === false) {
+                    throw new Error(`Failed to save character extension: ${topKey}`);
+                }
             }
         },
 
@@ -523,10 +718,9 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true, state: object|null} | {ok: false, state: null, reason: string, hint: string}>}
          */
         async getCharacterState(namespace) {
-            const character = characters[__ctx.characterId];
-            const avatar = String(character?.avatar || '').trim();
-            if (!avatar) throw new Error('[CardApp] No active character');
-            return await lukerGetCharacterState(avatar, namespace);
+            const target = resolveBoundCharacter();
+            if (!target?.avatar) throw new Error('[CardApp] No active character');
+            return await lukerGetCharacterState(target.avatar, namespace);
         },
 
         /**
@@ -545,8 +739,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true, state: any} | {ok: false, reason: string, hint: string}>}
          */
         async setCharacterState(namespace, data) {
-            const character = characters[__ctx.characterId];
-            const avatar = String(character?.avatar || '').trim();
+            const { avatar } = requireActiveWriteTarget('set character state');
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerSetCharacterState(avatar, namespace, data);
         },
@@ -570,8 +763,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true, state: object|null, updated: boolean, created?: boolean} | {ok: false, reason: string, hint: string}>}
          */
         async updateCharacterState(namespace, updater, options = {}) {
-            const character = characters[__ctx.characterId];
-            const avatar = String(character?.avatar || '').trim();
+            const { avatar } = requireActiveWriteTarget('update character state');
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerUpdateCharacterState(avatar, namespace, updater, options);
         },
@@ -589,8 +781,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
          */
         async deleteCharacterState(namespace) {
-            const character = characters[__ctx.characterId];
-            const avatar = String(character?.avatar || '').trim();
+            const { avatar } = requireActiveWriteTarget('delete character state');
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerDeleteCharacterState(avatar, namespace);
         },
@@ -611,9 +802,9 @@ export function buildContext(container, charId, config) {
          *   `size` — formatted file size from the server (string like "12.3 KB").
          */
         async getChatList() {
-            const context = getContext();
-            if (!context.characterId && context.characterId !== 0) return [];
-            const raw = await getPastCharacterChats(context.characterId);
+            const target = resolveBoundCharacter();
+            if (!target) return [];
+            const raw = await getPastCharacterChats(target.characterId);
             return (Array.isArray(raw) ? raw : []).map(item => ({
                 chatId: String(item?.file_id || String(item?.file_name || '').replace(/\.jsonl$/i, '') || ''),
                 preview: String(item?.mes || ''),
@@ -654,17 +845,16 @@ export function buildContext(container, charId, config) {
 
         /**
          * Delete a past chat by id. Accepts both the canonical `chatId`
-         * (no extension) and a raw `*.jsonl` filename. Operates on the
-         * currently active character; deletion is permanent.
+         * (no extension) and a raw `*.jsonl` filename. Operates on this
+         * CardApp's bound character; deletion is permanent.
          * @param {string} chatId
          * @returns {Promise<void>}
          */
         async deleteChat(chatId) {
             const id = String(chatId || '').replace(/\.jsonl$/i, '');
             if (!id) return;
-            const context = getContext();
-            if (context.characterId === undefined || context.characterId === null) return;
-            await deleteCharacterChatByName(String(context.characterId), id);
+            const { characterId } = requireActiveWriteTarget('delete chat');
+            await deleteCharacterChatByName(String(characterId), id);
         },
 
         /**
@@ -769,8 +959,8 @@ export function buildContext(container, charId, config) {
                 entries.push({ name: trimmed, source });
             };
             // Character-bound primary world book
-            const charData = characters[__ctx.characterId];
-            push(charData?.data?.extensions?.world, 'character');
+            const boundTarget = resolveBoundCharacter();
+            push(boundTarget?.character?.data?.extensions?.world, 'character');
             // Character-bound auxiliary world books (world_info.charLore[].extraBooks)
             for (const name of this.getCharacterAuxWorldBooks()) {
                 push(name, 'character_aux');
@@ -799,11 +989,14 @@ export function buildContext(container, charId, config) {
          *
          * Returns `[]` when no character is active, or when the character has
          * no auxiliary books configured.
+         * @param {{storedOnly?: boolean}} [options] - Read the saved binding instead of the active creation draft.
          * @returns {string[]}
          */
-        getCharacterAuxWorldBooks() {
-            const fileName = getCharaFilename(__ctx.characterId);
-            return getCharaAuxWorlds(fileName);
+        getCharacterAuxWorldBooks(options = {}) {
+            const boundTarget = resolveBoundCharacter();
+            if (!boundTarget) return [];
+            const fileName = getCharaFilename(boundTarget.characterId);
+            return getCharaAuxWorlds(fileName, options);
         },
 
         /**
@@ -1006,6 +1199,7 @@ export function buildContext(container, charId, config) {
          * @returns {Array<object>}
          */
         getRegexScripts(scope = 'character') {
+            const { getScriptsByType, normalizePluginScriptRecord } = getRegexApi();
             const scriptType = regexScopeToScriptType(scope);
             return getScriptsByType(scriptType).map(normalizePluginScriptRecord);
         },
@@ -1043,6 +1237,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<object>} The created script (with assigned id)
          */
         async createRegexScript(fields = {}) {
+            const { SCRIPT_TYPES, getScriptsByType, omitLegacyPluginScope, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
             const current = getScriptsByType(scriptType);
             const source = (fields && typeof fields === 'object') ? fields : {};
@@ -1081,6 +1276,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<object>} The updated script
          */
         async updateRegexScript(id, patch) {
+            const { SCRIPT_TYPES, getScriptsByType, omitLegacyPluginScope, normalizePluginScriptRecord, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
             const idStr = String(id || '').trim();
             if (!idStr) throw new Error('[CardApp] updateRegexScript requires a script id');
@@ -1104,6 +1300,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async deleteRegexScript(id) {
+            const { SCRIPT_TYPES, getScriptsByType, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
             const idStr = String(id || '').trim();
             if (!idStr) throw new Error('[CardApp] deleteRegexScript requires a script id');
@@ -1132,13 +1329,10 @@ export function buildContext(container, charId, config) {
          */
         getOrchestratorOverride() {
             const lukerCtx = getContext();
-            const charData = characters[__ctx.characterId];
-            const avatar = String(charData?.avatar || '').trim();
+            const avatar = resolveBoundCharacter(lukerCtx)?.avatar || '';
             if (!avatar) return null;
             const orch = requireExtensionApi('orchestrator');
-            const savedMode = orch.getCharacterSavedExecutionModeByAvatar
-                ? orch.getCharacterSavedExecutionModeByAvatar(lukerCtx, avatar)
-                : '';
+            const savedMode = orch.getCharacterSavedExecutionModeByAvatar(lukerCtx, avatar);
             if (!savedMode) return null;
             return {
                 mode: savedMode,
@@ -1158,36 +1352,23 @@ export function buildContext(container, charId, config) {
          * orchestrator editor to populate it first.
          *
          * @param {{presetId:string}} options card preset id, or '' for global
-         * @returns {Promise<boolean>} true on success
+         * @returns {Promise<boolean>} true when the card was switched and saved
          */
         async setOrchestratorOverride(options) {
             if (!options || typeof options !== 'object' || typeof options.presetId !== 'string') {
                 throw new Error('[CardApp] setOrchestratorOverride requires { presetId: string }');
             }
-            const lukerCtx = getContext();
-            const charData = characters[__ctx.characterId];
-            const avatar = String(charData?.avatar || '').trim();
+            const { lukerCtx, avatar } = requireActiveWriteTarget('set orchestrator override');
             if (!avatar) throw new Error('[CardApp] No active character');
             const orch = requireExtensionApi('orchestrator');
-            const characterIndex = orch.getCharacterIndexByAvatar(lukerCtx, avatar);
-            if (characterIndex < 0) throw new Error('[CardApp] Character not found in context');
-            const savedMode = orch.getCharacterSavedExecutionModeByAvatar
-                ? orch.getCharacterSavedExecutionModeByAvatar(lukerCtx, avatar)
-                : '';
-            if (!savedMode) return false;
-            if (options.presetId !== '') {
-                const library = orch.getCharacterPresetLibrary(lukerCtx, avatar, savedMode);
-                if (!library[options.presetId]) return false;
-            }
-            const orchSettings = extension_settings?.orchestrator;
-            const ok = orch.setActivePresetId(orchSettings, savedMode, 'character', options.presetId, {
-                context: lukerCtx,
+            const result = await orch.setCharacterActivePresetForSavedMode(
+                lukerCtx,
+                extension_settings?.orchestrator,
                 avatar,
-            });
-            if (ok) {
-                orch.applyCharacterExecutionModeForAvatar(lukerCtx, orchSettings, avatar);
-            }
-            return ok;
+                options.presetId,
+            );
+            if (result.reason === 'character_not_found') throw new Error('[CardApp] Character not found in context');
+            return result.ok;
         },
 
         /**
@@ -1198,9 +1379,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<boolean>} true on success
          */
         async clearOrchestratorOverride() {
-            const lukerCtx = getContext();
-            const charData = characters[__ctx.characterId];
-            const avatar = String(charData?.avatar || '').trim();
+            const { lukerCtx, avatar } = requireActiveWriteTarget('clear orchestrator override');
             if (!avatar) throw new Error('[CardApp] No active character');
             const orch = requireExtensionApi('orchestrator');
             const characterIndex = orch.getCharacterIndexByAvatar(lukerCtx, avatar);
@@ -1270,9 +1449,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<boolean>}
          */
         async setMemoryGraphSchema(schema) {
-            const lukerCtx = getContext();
-            const charData = characters[__ctx.characterId];
-            const avatar = String(charData?.avatar || '').trim();
+            const { lukerCtx, avatar } = requireActiveWriteTarget('set memory graph schema');
             if (!avatar) throw new Error('[CardApp] No active character');
             const mg = requireExtensionApi('memory-graph');
             if (schema === null || schema === undefined) {
@@ -1293,9 +1470,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<boolean>}
          */
         async setMemoryGraphAdvanced(advanced) {
-            const lukerCtx = getContext();
-            const charData = characters[__ctx.characterId];
-            const avatar = String(charData?.avatar || '').trim();
+            const { lukerCtx, avatar } = requireActiveWriteTarget('set memory graph advanced settings');
             if (!avatar) throw new Error('[CardApp] No active character');
             const mg = requireExtensionApi('memory-graph');
             if (advanced === null || advanced === undefined) {
@@ -1367,8 +1542,9 @@ export function buildContext(container, charId, config) {
      * Called internally when the CardApp is deactivated.
      */
     ctx._dispose = function () {
-        // Run user-registered dispose callbacks
-        for (const fn of disposeCallbacks) {
+        disposed = true;
+        // Run user-registered dispose callbacks (snapshot so self-unregistering callbacks don't skip siblings)
+        for (const fn of [...disposeCallbacks]) {
             try {
                 fn();
             } catch (err) {
@@ -1378,12 +1554,12 @@ export function buildContext(container, charId, config) {
 
         // Clear all tracked intervals
         for (const id of intervals) {
-            window.clearInterval(id);
+            globalThis.clearInterval(id);
         }
 
         // Clear all tracked timeouts
         for (const id of timeouts) {
-            window.clearTimeout(id);
+            globalThis.clearTimeout(id);
         }
 
         // Remove all tracked event listeners

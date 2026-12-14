@@ -409,6 +409,60 @@ describe('event reactions', () => {
         expect((await fs.get()).state).toEqual({ a: 1 });
     });
 
+    test('mid-chat truncate keeps earlier floors and avoids stale-tail VALIDATION_COMMIT', async () => {
+        // 5 messages: floors 0, 2, 4 hold commits, and floor 4 is on swipe 2.
+        // Deleting single message at floor 2 shifts old floors 3..4 down to 2..3
+        // while chat.length only drops from 5 to 4. Settling with fromFloor=2
+        // drops floors >= 2, keeps floor 0 intact, and lets new writes land at floor 2.
+        const chatRef = { value: [msg(0), msg(0), msg(0), msg(0), msg(2)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.update(() => ({ items: ['f0'] }), { floor: 0 });
+        await fs.update((s) => ({ items: [...s.items, 'f2'] }), { floor: 2 });
+        await fs.update((s) => ({ items: [...s.items, 'f4'] }), { floor: 4 });
+        expect((await fs.get()).state).toEqual({ items: ['f0', 'f2', 'f4'] });
+
+        // Splice out floor 2 only (chat length becomes 4, NOT 2).
+        chatRef.value.splice(2, 1);
+        await fs.__handleMessageDeleted(2);
+        await fs.ready();
+
+        const log = store._raw.get('foo__floor_log');
+        expect(log.commits.map((c) => c.floor)).toEqual([0]);
+        expect((await fs.get()).state).toEqual({ items: ['f0'] });
+        expect(store._raw.get('foo__orphans')).toBeUndefined();
+
+        // Subsequent commit anchored at floor 2 succeeds (log tail is 0, not stale 4).
+        const nextWrite = await fs.update((s) => ({ items: [...s.items, 'new-f2'] }), { floor: 2 });
+        expect(nextWrite.ok).toBe(true);
+        expect((await fs.get()).state).toEqual({ items: ['f0', 'new-f2'] });
+    });
+
+    test('MESSAGE_SWIPE_DELETED with wasActive=true truncates later floors', async () => {
+        const chatRef = { value: [msg(0), msg(1), msg(0)] };
+        const { store, eventSource, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.update(() => ({ list: ['a'] }), { floor: 0 });
+        await fs.update((s) => ({ list: [...s.list, 'b'] }), { floor: 1 });
+        await fs.update((s) => ({ list: [...s.list, 'c'] }), { floor: 2 });
+
+        // Delete active swipe 1 on non-tail floor 1 → floor 1 becomes swipe 0.
+        chatRef.value[1] = msg(0);
+        await eventSource.emit(event_types.MESSAGE_SWIPE_DELETED, {
+            messageId: 1,
+            swipeId: 1,
+            newSwipeId: 0,
+            wasActive: true,
+        });
+        await fs.ready();
+
+        expect(store._raw.get('foo__floor_log').commits.map((c) => c.floor)).toEqual([0]);
+        expect((await fs.get()).state).toEqual({ list: ['a'] });
+        expect(store._raw.get('foo__orphans')).toBeUndefined();
+    });
+
     test('MESSAGE_DELETED to length 0 leaves an empty log and null state', async () => {
         const chatRef = { value: [msg(0)] };
         const { store, eventSource, deps } = makeDeps(chatRef);
@@ -913,6 +967,38 @@ describe('broken-log recovery via floor truncate', () => {
         store._raw.set('foo__orphans', { ...firstOrphan, tampered: true });
         expect((await fs.get()).state).toEqual({ x: 1 });
         expect(store._raw.get('foo__orphans').tampered).toBe(true);
+    });
+
+    test('recovery tracks root-level replace commits when locating brokenFloor', async () => {
+        // Commit #0 uses a root-level replace (path: ''), which returns a new
+        // document instead of mutating probe in place. Commit #1 cleanly builds
+        // on it, and only commit #2 is broken. Recovery must truncate at floor 2
+        // and preserve floors 0 and 1 (not falsely blame floor 1).
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'replace', path: '', value: { x: 1 } }] },
+                { floor: 1, swipeId: 0, patches: [{ op: 'replace', path: '/x', value: 2 }] },
+                {
+                    floor: 2, swipeId: 0, patches: [
+                        { op: 'test', path: '/x', value: 999 },
+                        { op: 'replace', path: '/x', value: 3 },
+                    ],
+                },
+            ],
+        });
+
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        await fs.ready();
+
+        const result = await fs.get();
+        expect(result.ok).toBe(true);
+        expect(result.recovered).toBe(true);
+        expect(result.state).toEqual({ x: 2 });
+        expect(store._raw.get('foo__orphans').brokenFloor).toBe(2);
+        expect(store._raw.get('foo__floor_log').commits.map((c) => c.floor)).toEqual([0, 1]);
     });
 });
 
@@ -1778,5 +1864,141 @@ describe('concurrency: all write ops must serialize', () => {
         const finalLog = base.store._raw.get('foo__floor_log');
         expect(finalLog.commits).toHaveLength(1);
         expect(finalLog.commits[0].patches[0].path).toBe('/baseline');
+    });
+});
+
+describe('inactive tail pruning and active-timeline monotonicity', () => {
+    test('allows lower-floor commit when higher-floor tail belongs to an inactive swipe and prunes the unreachable tail', async () => {
+        // Reproduces the production deadlock: log has commits at floors 0, 2, 4 (swipe 0),
+        // user swipes floor 4 to swipe 1 so replay rolls back to floor 2, then a new batch
+        // commits at floor 3 (between active tail 2 and inactive tail 4).
+        const chatRef = { value: [msg(0), msg(0), msg(0), msg(0), msg(0)] };
+        const { store, eventSource, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        eventSource._bindInstance(fs);
+
+        await fs.update(() => ({ seq: 1, items: ['f0'] }), { floor: 0 });
+        await fs.update((s) => ({ seq: 2, items: [...s.items, 'f2'] }), { floor: 2 });
+        await fs.update((s) => ({ seq: 3, items: [...s.items, 'f4-s0'] }), { floor: 4 });
+
+        // Swipe floor 4 to swipe 1: replay rolls back to floor 2 while floor 4 (s0) stays on disk.
+        chatRef.value[4] = msg(1);
+        await eventSource.emit(event_types.MESSAGE_SWIPED, 4);
+        await fs.ready();
+        expect((await fs.get()).state).toEqual({ seq: 2, items: ['f0', 'f2'] });
+
+        // New write lands at floor 3 (>= active tail 2, < inactive tail 4).
+        const write = await fs.update(
+            (s) => ({ seq: 3, items: [...s.items, 'f3-new'] }),
+            { floor: 3 },
+        );
+        expect(write.ok).toBe(true);
+        expect((await fs.get()).state).toEqual({ seq: 3, items: ['f0', 'f2', 'f3-new'] });
+
+        // The inactive floor-4 commit must have been pruned so log floors stay monotonic.
+        const log = store._raw.get('foo__floor_log');
+        expect(log.commits.map((c) => ({ floor: c.floor, swipeId: c.swipeId }))).toEqual([
+            { floor: 0, swipeId: 0 },
+            { floor: 2, swipeId: 0 },
+            { floor: 3, swipeId: 0 },
+        ]);
+
+        // Swiping floor 4 back to swipe 0 later must NOT resurrect the stale floor-4 commit or crash replay.
+        chatRef.value[4] = msg(0);
+        await eventSource.emit(event_types.MESSAGE_SWIPED, 4);
+        await fs.ready();
+        expect((await fs.get()).state).toEqual({ seq: 3, items: ['f0', 'f2', 'f3-new'] });
+        expect(store._raw.get('foo__orphans')).toBeUndefined();
+    });
+
+    test('preserves sibling swipes on the same floor when committing on a swiped tail floor', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0)] };
+        const { store, eventSource, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+        eventSource._bindInstance(fs);
+
+        await fs.update(() => ({ v: 'f0' }), { floor: 0 });
+        await fs.update(() => ({ v: 'f2-s0' }), { floor: 2 });
+
+        chatRef.value[2] = msg(1);
+        await eventSource.emit(event_types.MESSAGE_SWIPED, 2);
+        await fs.ready();
+
+        const write = await fs.update(() => ({ v: 'f2-s1' }), { floor: 2 });
+        expect(write.ok).toBe(true);
+        expect((await fs.get()).state).toEqual({ v: 'f2-s1' });
+        expect(store._raw.get('foo__floor_log').commits.map((c) => ({ floor: c.floor, swipeId: c.swipeId }))).toEqual([
+            { floor: 0, swipeId: 0 },
+            { floor: 2, swipeId: 0 },
+            { floor: 2, swipeId: 1 },
+        ]);
+
+        // Swiping back to swipe 0 restores f2-s0.
+        chatRef.value[2] = msg(0);
+        await eventSource.emit(event_types.MESSAGE_SWIPED, 2);
+        await fs.ready();
+        expect((await fs.get()).state).toEqual({ v: 'f2-s0' });
+    });
+
+    test('prunes out-of-range tail commits on both explicit-floor and implicit-tail writes', async () => {
+        // Explicit override when chat shrank without settleMessageDeleted.
+        const chatRef = { value: [msg(0), msg(0), msg(0), msg(0), msg(0)] };
+        const { store, deps } = makeDeps(chatRef);
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, deps);
+
+        await fs.update(() => ({ step: 1 }), { floor: 0 });
+        await fs.update(() => ({ step: 2 }), { floor: 2 });
+        await fs.update(() => ({ step: 3 }), { floor: 4 });
+
+        // Shrink chat to length 3 without firing settleMessageDeleted.
+        chatRef.value = chatRef.value.slice(0, 3);
+        const r1 = await fs.update(() => ({ step: 20 }), { floor: 2 });
+        expect(r1.ok).toBe(true);
+        expect((await fs.get()).state).toEqual({ step: 20 });
+        expect(store._raw.get('foo__floor_log').commits.map((c) => c.floor)).toEqual([0, 2, 2]);
+
+        // Implicit tail write when chat shrank without settleMessageDeleted:
+        // must prune dead floor-5 commit and land on floor 2 (not clamp to out-of-range floor 5).
+        store._raw.set('foo__floor_log', {
+            version: 1,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/step', value: 1 }] },
+                { floor: 5, swipeId: 0, patches: [{ op: 'replace', path: '/step', value: 99 }] },
+            ],
+        });
+        await fs.__handleChatChanged();
+        const r2 = await fs.update(() => ({ step: 30 }));
+        expect(r2.ok).toBe(true);
+        expect((await fs.get()).state).toEqual({ step: 30 });
+        expect(store._raw.get('foo__floor_log').commits.map((c) => c.floor)).toEqual([0, 2]);
+    });
+
+    test('refuses commit when a concurrent active higher-floor commit lands before appendCommit writes', async () => {
+        const chatRef = { value: [msg(0), msg(0), msg(0), msg(0), msg(0)] };
+        const base = makeDeps(chatRef);
+        let injected = false;
+        const racingUpdate = async (ns, updater, options) => {
+            if (!injected && ns === 'foo__floor_log') {
+                injected = true;
+                // Simulate another tab landing an active floor-4 commit between readLog and updateChatState.
+                const cur = base.store._raw.get('foo__floor_log') || { version: 1, commits: [] };
+                cur.commits.push({ floor: 4, swipeId: 0, patches: [{ op: 'add', path: '/remote', value: true }] });
+                base.store._raw.set('foo__floor_log', cur);
+            }
+            return base.store.updateChatState(ns, updater, options);
+        };
+        const fs = createFloorStateWithDeps({ namespace: 'foo' }, { ...base.deps, updateChatState: racingUpdate });
+
+        await base.store.updateChatState('foo__floor_log', () => ({
+            version: 1,
+            commits: [{ floor: 0, swipeId: 0, patches: [{ op: 'add', path: '/a', value: 1 }] }],
+        }));
+
+        const res = await fs.patch([{ op: 'add', path: '/b', value: 2 }], { floor: 2 });
+        expect(res.ok).toBe(false);
+        expect(res.reason).toBe('VALIDATION_COMMIT');
+        expect(res.hint).toMatch(/below log tail=4/);
+        // Remote active floor-4 commit stays intact and floor-2 commit did not land.
+        expect(base.store._raw.get('foo__floor_log').commits.map((c) => c.floor)).toEqual([0, 4]);
     });
 });

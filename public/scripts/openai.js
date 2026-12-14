@@ -4,18 +4,20 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify, lodash } from '../lib.js';
+import { createPresetLineage, preparePresetMutation } from './character/preset-mutation.js';
 
 import {
     abortStatusCheck,
     cancelStatusCheck,
     chat_metadata,
     characters,
-    ensureFullSettingsLoaded,
+    cloneAsJsonWire,
     event_types,
     eventSource,
     extension_prompt_roles,
     extension_prompt_types,
     Generate,
+    getCharacterName,
     getCurrentChatId,
     getExtensionPrompt,
     getExtensionPromptMaxDepth,
@@ -58,18 +60,57 @@ import { extension_settings } from './extensions.js';
 import { acquire as acquireRequestSlot } from './extensions/connection-manager/request-throttler.js';
 import { getMaxRequestRetries } from './extensions/connection-manager/max-retries.js';
 import { getRequestTimeoutMs } from './extensions/connection-manager/request-timeout.js';
+import { getNetworkProxy } from './extensions/connection-manager/network-proxy.js';
 import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
-import { normalizeStreamingFinishReason } from './extensions/connection-manager/auto-continue-truncated.js';
 
 import { getEventSourceStream } from './sse-stream.js';
+import { bindLukerResponseMeta, getLukerResponseMeta, onLukerResponseMeta } from './ws-delivery.js';
+import { createGenerationMetaTracker } from './lib/response-meta-subscription.js';
+import { chat_completion_sources, extractStreamingReply } from './lib/openai-streaming-reply.js';
+export { chat_completion_sources };
+import { transientSessionHeaders } from './lib/transient-session.js';
+import {
+    DIRECT_SOURCES,
+    resolveModelCapabilities,
+    resolveModelContextWindow,
+} from './lib/provider-capabilities.js';
+import { reconcileGeminiStickyToggles } from './lib/capabilities/index.js';
+import {
+    ProtocolParseError,
+    createProtocolStreamParser,
+    extractChatCompletionErrorMessage,
+    getSseEventName,
+    isParsedTurnEmpty,
+    parseCompatChatCompletionResponse,
+    parsedTurnToChatCompletion,
+    resolveWireProtocol,
+    syncParsedTurnIntoStreamState,
+} from './lib/protocol-parser/index.js';
+import { resolveStreamingToolReplyTarget } from './lib/streaming-tool-reply.js';
+import { hasNativePartsInlineImage, matchesNativePartsImageRef } from './lib/native-parts-media.js';
+import {
+    encodeRelativeMediaUrl,
+    isAudioInliningAllowed,
+    isImageInliningAllowed,
+    isVideoInliningAllowed,
+} from './lib/media-inlining.js';
+import {
+    ensureAllBuiltinPresetsLoaded,
+    ensureBuiltinPresetLoaded,
+    getBuiltinPresetSync,
+    isAnyBuiltinPresetRefSyntax,
+    isCurrentPresetSentinel,
+} from './lib/builtin-presets.js';
+import { readPresetDocument } from './named-resource-read.js';
+import { peekPresetSlot, readPresetDocumentSync, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
+import { hydrateIndexedPresetEntries } from './util/preset-hydration.js';
 import {
     areLookupNamesEqual,
-    buildPresetNameIndexMap,
     findCanonicalNameInList,
-    clamp,
     createThumbnail,
     delay,
     download,
+    escapeHtml,
     getAudioDurationFromDataURL,
     getBase64Async,
     getFileText,
@@ -88,8 +129,6 @@ import {
     uuidv4,
 } from './utils.js';
 import { countTokensOpenAIAsync, countTokensOpenAIItemsAsync, getEncodingTokenizerType, getTokenizerModel, tokenizers } from './tokenizers.js';
-import { extractStreamingUsage, mergeStreamingUsage } from './openai-streaming-usage.js';
-import { createResponsesEventAdapter, responsesResultToChatCompletion } from './openai-responses.js';
 import { setLastUsage } from './last-usage.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
@@ -105,27 +144,14 @@ import { t, translate } from './i18n.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { AbortReason } from './util/AbortReason.js';
-import { pushReasoningDetails } from './util/reasoning-details.js';
 import { resolveChatCompletionRequestProfile } from './extensions/connection-manager/profile-resolver.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
 import { maybeDeleteLinkedLorebookForPresetDeletion } from './world-info.js';
 import { showUndoToast } from './undo-toast.js';
 import {
-    buildFunctionCallRetryAddendum,
-    diagnosePlainTextFunctionCallError,
-    isToolCallMandatory,
     PlainTextFunctionCallStreamDetector,
     TOOL_PROTOCOL_STYLE,
-    buildPlainTextToolProtocolMessage,
-    extractAllFunctionCallsFromText,
-    extractDisplayTextFromPlainTextFunctionResponse,
-    findLastTriggerSignalOutsideThought,
-    getResponseMessageContent,
-    generateRandomTriggerSignal,
-    mergeSystemAddendumIntoPromptMessages,
-    normalizeToolMessagesForPlainTextFunctionCalling,
     resolveFunctionCallMode,
-    validateParsedToolCalls,
 } from './extensions/function-call-runtime.js';
 import { syncNanoGptProvidersForModel, syncOpenRouterProvidersForModel, updateNanoGptProvidersWarning, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
@@ -138,13 +164,14 @@ import {
     REASONING_EFFORT_LABEL_KEYS,
     REASONING_EFFORT_LABELS,
 } from './reasoning-effort.js';
-import { encodeCardBoundOptionValue, decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
+import { encodeCardBoundOptionValue, decodeCardBoundOptionValue } from './lib/preset-ref-codec.js';
 import { readSelectedPresetRef, decideSavePresetDispatch } from './character/save-dispatch.js';
 import { hasUnsavedOpenAIPresetChanges as hasUnsavedOpenAIPresetChangesImpl } from './character/has-unsaved-openai-preset-changes.js';
 import { updateCharacterBoundPresetActiveState, clearCharacterBoundActiveAfterRemoval } from './character/character-bound-preset-state-sync.js';
 import {
     listCharacterBoundPresets,
     readCharacterBoundState,
+    readCharacterBoundStateRaw,
     getCharacterBoundPreset,
     addCharacterBoundPreset,
     updateCharacterBoundPreset,
@@ -153,6 +180,12 @@ import {
 } from './character/presets.js';
 import { getContext } from './st-context.js';
 import { shapeChatMessagePayload } from './chat-message-shape.js';
+import {
+    applyConnectionFieldsToSettingsSnapshot,
+    applyPresetFieldsToSettingsSnapshot,
+    buildScopedOpenAISettings,
+    normalizeGenerationPresetOverrideOptions,
+} from './lib/openai-prompt-override.js';
 
 export {
     openai_messages_count,
@@ -161,6 +194,7 @@ export {
     setOpenAIMessages,
     setOpenAIMessageExamples,
     setupChatCompletionPromptManager,
+    prepareOpenAIPresetSettings,
     sendOpenAIRequest,
     isLastOpenAIReplyPersistedByServer,
     getLastOpenAIGenerationId,
@@ -202,18 +236,13 @@ const default_bias_presets = {
     ],
 };
 
-const max_2k = 2047;
 const max_4k = 4095;
 const max_8k = 8191;
-const max_16k = 16383;
 const max_32k = 32767;
 const max_64k = 65535;
 const max_128k = 128 * 1000;
 const max_200k = 200 * 1000;
 const max_256k = 256 * 1000;
-const max_400k = 400 * 1000;
-const max_1mil = 1000 * 1000;
-const max_1050k = 1050 * 1000;
 const max_2mil = 2000 * 1000;
 const unlocked_max = max_2mil;
 const oai_max_temp = 2.0;
@@ -252,9 +281,10 @@ const textCompletionModels = [
 
 let biasCache = undefined;
 export let model_list = [];
-let lastOpenAIReplyPersistedByServer = false;
-let lastOpenAIGenerationId = '';
-let openAIPresetChangeNotificationToken = 0;
+const openAiLukerMetaTracker = createGenerationMetaTracker({
+    onLukerResponseMeta,
+    onLog: (eventName, details) => logOpenAILukerPersistenceDebug(eventName, details),
+});
 
 // Tracks the in-flight remote status check for the current chat-completion
 // source. Consumers that must observe a truly-populated model dropdown
@@ -336,7 +366,9 @@ function logOpenAILukerPersistenceDebug(phase, details = {}) {
 
 const characterBoundPresetState = {
     active: false,
+    legacyDefaultApplied: false,
     previousPreset: '',
+    appliedContextKey: '',
     // Multi-slot: maps encoded option value (see preset-ref-codec.js) to the
     // preset body cached for onSettingsPresetChange lookup. Populated on
     // maybeApplyCharacterBoundPreset; cleared on removeCharacterBoundRuntimeOptions.
@@ -401,25 +433,34 @@ export function getActiveCardBoundGhostSnapshot() {
  * the same object identity mirrors the global preset list: a consumer that
  * already holds `presets[i]` must observe the saved values.
  *
- * @param {string} name
+ * @param {{ghostValue: string, body: object}|string} snapshot Invocation-time runtime slot or preset name.
  * @param {object} body
  * @returns {boolean} true when a matching runtime slot was refreshed
  */
-export function refreshCharacterBoundPresetRuntimeBody(name, body) {
-    const targetName = String(name || '').trim();
-    if (!targetName) return false;
-    const stripped = stripOpenAIConnectionFieldsFromPreset(body);
-    for (const cached of characterBoundPresetState.runtimeOptions.values()) {
-        if (!cached || !areLookupNamesEqual(cached.name, targetName)) continue;
-        const target = cached.body;
-        if (!target || typeof target !== 'object') continue;
-        for (const key of Object.keys(target)) {
-            delete target[key];
+export function refreshCharacterBoundPresetRuntimeBody(snapshot, body) {
+    if (!snapshot) return false;
+    let cached = null;
+    if (typeof snapshot === 'string') {
+        for (const entry of characterBoundPresetState.runtimeOptions.values()) {
+            if (entry?.name === snapshot) {
+                cached = entry;
+                break;
+            }
         }
-        Object.assign(target, stripped);
-        return true;
+        if (!cached?.body) return false;
+    } else if (typeof snapshot === 'object' && snapshot.ghostValue) {
+        cached = characterBoundPresetState.runtimeOptions.get(snapshot.ghostValue);
+        if (!cached || cached.body !== snapshot.body) return false;
+    } else {
+        return false;
     }
-    return false;
+    const stripped = stripOpenAIConnectionFieldsFromPreset(body);
+    const target = cached.body;
+    for (const key of Object.keys(target)) {
+        delete target[key];
+    }
+    Object.assign(target, stripped);
+    return true;
 }
 
 function applyChangedPresetObject(target, previous, next) {
@@ -478,6 +519,9 @@ export function applyPresetBodyChangesToSettings(previousBody, nextBody) {
             oai_settings[settingsKey] = structuredClone(nextValue);
         }
     }
+    if (Object.hasOwn(nextBody, 'reasoning_effort') || Object.hasOwn(nextBody, 'reasoning_effort_by_source')) {
+        syncLiveReasoningEffortFromPreset(nextBody);
+    }
 }
 
 /**
@@ -527,61 +571,18 @@ export async function syncSavedCharacterBoundPreset({ name, previousBody, body }
         return false;
     }
 
-    refreshCharacterBoundPresetRuntimeBody(targetName, body);
+    const snapshot = getActiveCardBoundGhostSnapshot();
+    if (!snapshot || !areLookupNamesEqual(snapshot.name, targetName)
+        || !refreshCharacterBoundPresetRuntimeBody(snapshot, body)) return false;
     applyPresetBodyChangesToSettings(previousBody, body);
     syncOpenAIPresetControlsFromSettings();
     await syncOpenAIPresetUiAfterApply();
     saveSettingsDebounced(0, { directSave: true });
-    scheduleOpenAIPresetChangeNotifications(targetName);
+    await eventSource.emit(event_types.OAI_PRESET_CHANGED_AFTER);
+    await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'openai', name: targetName });
     return true;
 }
 let lastOpenAIPresetSelectValue = '';
-
-function scheduleOpenAIPresetChangeNotifications(presetName) {
-    const token = ++openAIPresetChangeNotificationToken;
-    setTimeout(async () => {
-        if (token !== openAIPresetChangeNotificationToken) {
-            return;
-        }
-
-        await eventSource.emit(event_types.OAI_PRESET_CHANGED_AFTER);
-        if (token !== openAIPresetChangeNotificationToken) {
-            return;
-        }
-
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'openai', name: presetName });
-    }, 0);
-}
-
-export const chat_completion_sources = {
-    OPENAI: 'openai',
-    CLAUDE: 'claude',
-    OPENROUTER: 'openrouter',
-    AI21: 'ai21',
-    MAKERSUITE: 'makersuite',
-    VERTEXAI: 'vertexai',
-    MISTRALAI: 'mistralai',
-    CUSTOM: 'custom',
-    OPENAI_RESPONSES: 'openai_responses',
-    COHERE: 'cohere',
-    PERPLEXITY: 'perplexity',
-    GROQ: 'groq',
-    ELECTRONHUB: 'electronhub',
-    CHUTES: 'chutes',
-    NANOGPT: 'nanogpt',
-    DEEPSEEK: 'deepseek',
-    AIMLAPI: 'aimlapi',
-    XAI: 'xai',
-    POLLINATIONS: 'pollinations',
-    MOONSHOT: 'moonshot',
-    FIREWORKS: 'fireworks',
-    COMETAPI: 'cometapi',
-    AZURE_OPENAI: 'azure_openai',
-    ZAI: 'zai',
-    SILICONFLOW: 'siliconflow',
-    WORKERS_AI: 'workers_ai',
-    MINIMAX: 'minimax',
-};
 
 const lukerServerPersistenceUnsupportedSources = new Set();
 
@@ -629,11 +630,11 @@ function shouldUseLukerServerPersistence(type, source = oai_settings.chat_comple
 }
 
 function isLastOpenAIReplyPersistedByServer() {
-    return lastOpenAIReplyPersistedByServer;
+    return openAiLukerMetaTracker.isLastReplyPersisted();
 }
 
 function getLastOpenAIGenerationId() {
-    return lastOpenAIGenerationId;
+    return openAiLukerMetaTracker.getLastGenerationId();
 }
 
 const character_names_behavior = {
@@ -714,129 +715,15 @@ export const MINIMAX_ENDPOINT = {
     CN: 'cn',
 };
 
-/**
- * preset_name -> [selector, setting_name, is_checkbox, is_connection]
- * @type {Record<string, [string, string, boolean, boolean]>}
- */
-export const settingsToUpdate = {
-    chat_completion_source: ['#chat_completion_source', 'chat_completion_source', false, true],
-    temperature: ['#temp_openai', 'temp_openai', false, false],
-    frequency_penalty: ['#freq_pen_openai', 'freq_pen_openai', false, false],
-    presence_penalty: ['#pres_pen_openai', 'pres_pen_openai', false, false],
-    top_p: ['#top_p_openai', 'top_p_openai', false, false],
-    top_k: ['#top_k_openai', 'top_k_openai', false, false],
-    top_a: ['#top_a_openai', 'top_a_openai', false, false],
-    min_p: ['#min_p_openai', 'min_p_openai', false, false],
-    repetition_penalty: ['#repetition_penalty_openai', 'repetition_penalty_openai', false, false],
-    max_context_unlocked: ['#oai_max_context_unlocked', 'max_context_unlocked', true, false],
-    group_models: ['#cc_group_models', 'group_models', true, true],
-    sort_models: ['#cc_sort_models', 'sort_models', false, true],
-    openai_model: ['#openai_model_id', 'openai_model', false, true],
-    claude_model: ['#claude_model_id', 'claude_model', false, true],
-    openrouter_model: ['#model_openrouter_select', 'openrouter_model', false, true],
-    openrouter_use_fallback: ['#openrouter_use_fallback', 'openrouter_use_fallback', true, true],
-    openrouter_providers: ['#openrouter_providers_chat', 'openrouter_providers', false, true],
-    openrouter_quantizations: ['#openrouter_quantizations_chat', 'openrouter_quantizations', false, true],
-    openrouter_allow_fallbacks: ['#openrouter_allow_fallbacks', 'openrouter_allow_fallbacks', true, true],
-    openrouter_middleout: ['#openrouter_middleout', 'openrouter_middleout', false, true],
-    tool_reasoning_mode: ['#tool_reasoning_mode', 'tool_reasoning_mode', false, false],
-    ai21_model: ['#model_ai21_select', 'ai21_model', false, true],
-    mistralai_model: ['#mistralai_model_id', 'mistralai_model', false, true],
-    cohere_model: ['#model_cohere_select', 'cohere_model', false, true],
-    perplexity_model: ['#model_perplexity_select', 'perplexity_model', false, true],
-    groq_model: ['#model_groq_select', 'groq_model', false, true],
-    chutes_model: ['#model_chutes_select', 'chutes_model', false, true],
-    siliconflow_model: ['#model_siliconflow_select', 'siliconflow_model', false, true],
-    siliconflow_endpoint: ['#siliconflow_endpoint', 'siliconflow_endpoint', false, true],
-    minimax_model: ['#model_minimax_select', 'minimax_model', false, true],
-    minimax_endpoint: ['#minimax_endpoint', 'minimax_endpoint', false, true],
-    electronhub_model: ['#model_electronhub_select', 'electronhub_model', false, true],
-    nanogpt_model: ['#model_nanogpt_select', 'nanogpt_model', false, true],
-    nanogpt_provider: ['#nanogpt_provider', 'nanogpt_provider', false, true],
-    nanogpt_payg_override: ['#nanogpt_payg_override', 'nanogpt_payg_override', true, true],
-    deepseek_model: ['#deepseek_model_id', 'deepseek_model', false, true],
-    aimlapi_model: ['#model_aimlapi_select', 'aimlapi_model', false, true],
-    xai_model: ['#xai_model_id', 'xai_model', false, true],
-    pollinations_model: ['#model_pollinations_select', 'pollinations_model', false, true],
-    pollinations_endpoint: ['#pollinations_endpoint', 'pollinations_endpoint', false, true],
-    moonshot_model: ['#moonshot_model_id', 'moonshot_model', false, true],
-    fireworks_model: ['#model_fireworks_select', 'fireworks_model', false, true],
-    cometapi_model: ['#model_cometapi_select', 'cometapi_model', false, true],
-    custom_model: ['#custom_model_id', 'custom_model', false, true],
-    custom_url: ['#custom_api_url_text', 'custom_url', false, true],
-    responses_url: ['#responses_url_text', 'responses_url', false, true],
-    custom_include_body: ['#custom_include_body', 'custom_include_body', false, true],
-    custom_exclude_body: ['#custom_exclude_body', 'custom_exclude_body', false, true],
-    custom_include_headers: ['#custom_include_headers', 'custom_include_headers', false, true],
-    custom_prompt_post_processing: ['#custom_prompt_post_processing', 'custom_prompt_post_processing', false, true],
-    google_model: ['#google_model_id', 'google_model', false, true],
-    vertexai_model: ['#vertexai_model_id', 'vertexai_model', false, true],
-    zai_model: ['#zai_model_id', 'zai_model', false, true],
-    zai_endpoint: ['#zai_endpoint', 'zai_endpoint', false, true],
-    workers_ai_model: ['#model_workers_ai_select', 'workers_ai_model', false, true],
-    workers_ai_account_id: ['#workers_ai_account_id', 'workers_ai_account_id', false, true],
-    openai_max_context: ['#openai_max_context', 'openai_max_context', false, false],
-    openai_max_tokens: ['#openai_max_tokens', 'openai_max_tokens', false, false],
-    names_behavior: ['#names_behavior', 'names_behavior', false, false],
-    send_if_empty: ['#send_if_empty_textarea', 'send_if_empty', false, false],
-    impersonation_prompt: ['#impersonation_prompt_textarea', 'impersonation_prompt', false, false],
-    new_chat_prompt: ['#newchat_prompt_textarea', 'new_chat_prompt', false, false],
-    new_group_chat_prompt: ['#newgroupchat_prompt_textarea', 'new_group_chat_prompt', false, false],
-    new_example_chat_prompt: ['#newexamplechat_prompt_textarea', 'new_example_chat_prompt', false, false],
-    continue_nudge_prompt: ['#continue_nudge_prompt_textarea', 'continue_nudge_prompt', false, false],
-    bias_preset_selected: ['#openai_logit_bias_preset', 'bias_preset_selected', false, false],
-    reverse_proxy: ['#openai_reverse_proxy', 'reverse_proxy', false, true],
-    base_url: ['#openai_base_url', 'base_url', false, true],
-    wi_format: ['#wi_format_textarea', 'wi_format', false, false],
-    scenario_format: ['#scenario_format_textarea', 'scenario_format', false, false],
-    personality_format: ['#personality_format_textarea', 'personality_format', false, false],
-    group_nudge_prompt: ['#group_nudge_prompt_textarea', 'group_nudge_prompt', false, false],
-    stream_openai: ['#stream_toggle', 'stream_openai', true, false],
-    prompts: ['', 'prompts', false, false],
-    prompt_order: ['', 'prompt_order', false, false],
-    show_external_models: ['#openai_show_external_models', 'show_external_models', true, true],
-    proxy_password: ['#openai_proxy_access_key', 'proxy_password', false, true],
-    assistant_prefill: ['#claude_assistant_prefill', 'assistant_prefill', false, false],
-    assistant_impersonation: ['#claude_assistant_impersonation', 'assistant_impersonation', false, false],
-    use_sysprompt: ['#use_sysprompt', 'use_sysprompt', true, false],
-    vertexai_auth_mode: ['#vertexai_auth_mode', 'vertexai_auth_mode', false, true],
-    vertexai_region: ['#vertexai_region', 'vertexai_region', false, true],
-    vertexai_express_project_id: ['#vertexai_express_project_id', 'vertexai_express_project_id', false, true],
-    squash_system_messages: ['#squash_system_messages', 'squash_system_messages', true, false],
-    media_inlining: ['#openai_media_inlining', 'media_inlining', true, false],
-    inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
-    continue_prefill: ['#continue_prefill', 'continue_prefill', true, false],
-    continue_postfix: ['#continue_postfix', 'continue_postfix', false, false],
-    kimi_partial_mode: ['#kimi_partial_mode', 'kimi_partial_mode', true, false],
-    kimi_partial_content: ['#kimi_partial_content', 'kimi_partial_content', false, false],
-    kimi_partial_name_source: ['#kimi_partial_name_source', 'kimi_partial_name_source', false, false],
-    kimi_partial_name: ['#kimi_partial_name', 'kimi_partial_name', false, false],
-    function_calling: ['#openai_function_calling', 'function_calling', true, false],
-    function_calling_plain_text: ['#connection_profile_function_calling_plain_text', 'function_calling_plain_text', true, true],
-    function_calling_plain_text_error_retry: ['#connection_profile_function_calling_plain_text_error_retry', 'function_calling_plain_text_error_retry', true, true],
-    function_calling_plain_text_error_retry_max_attempts: ['#connection_profile_function_calling_plain_text_error_retry_max_attempts', 'function_calling_plain_text_error_retry_max_attempts', false, true],
-    claude_enable_system_prompt_cache: ['#connection_profile_claude_enable_system_prompt_cache', 'claude_enable_system_prompt_cache', true, true],
-    claude_caching_at_depth: ['#connection_profile_claude_caching_at_depth', 'claude_caching_at_depth', false, true],
-    claude_extended_ttl: ['#connection_profile_claude_extended_ttl', 'claude_extended_ttl', true, true],
-    gemini_enable_system_prompt_cache: ['#connection_profile_gemini_enable_system_prompt_cache', 'gemini_enable_system_prompt_cache', true, true],
-    gemini_enable_history_cache: ['#connection_profile_gemini_enable_history_cache', 'gemini_enable_history_cache', true, true],
-    gemini_cache_keep_recent_turns: ['#connection_profile_gemini_cache_keep_recent_turns', 'gemini_cache_keep_recent_turns', false, true],
-    tool_call_recurse_limit: ['#tool_call_recurse_limit', 'tool_call_recurse_limit', false, false],
-    show_thoughts: ['#openai_show_thoughts', 'show_thoughts', true, false],
-    reasoning_effort_by_source: ['#NULL_SELECTOR', 'reasoning_effort_by_source', false, false],
-    verbosity: ['#openai_verbosity', 'verbosity', false, false],
-    enable_web_search: ['#openai_enable_web_search', 'enable_web_search', true, false],
-    seed: ['#seed_openai', 'seed', false, false],
-    n: ['#n_openai', 'n', false, false],
-    bypass_status_check: ['#openai_bypass_status_check', 'bypass_status_check', true, true],
-    request_images: ['#openai_request_images', 'request_images', true, false],
-    request_image_aspect_ratio: ['#request_image_aspect_ratio', 'request_image_aspect_ratio', false, false],
-    request_image_resolution: ['#request_image_resolution', 'request_image_resolution', false, false],
-    azure_base_url: ['#azure_base_url', 'azure_base_url', false, true],
-    azure_deployment_name: ['#azure_deployment_name', 'azure_deployment_name', false, true],
-    azure_api_version: ['#azure_api_version', 'azure_api_version', false, true],
-    azure_openai_model: ['#azure_openai_model', 'azure_openai_model', false, true],
-    extensions: ['#NULL_SELECTOR', 'extensions', false, false],
+import {
+    settingsToUpdate,
+    isOpenAIConnectionPresetField,
+    stripOpenAIConnectionFieldsFromPreset,
+} from './lib/openai-preset-fields.js';
+export {
+    settingsToUpdate,
+    isOpenAIConnectionPresetField,
+    stripOpenAIConnectionFieldsFromPreset,
 };
 
 const connectionProfileOnlyPresetKeys = new Set([
@@ -845,39 +732,40 @@ const connectionProfileOnlyPresetKeys = new Set([
     'custom_include_headers',
 ]);
 
-const settingsKeyToPresetKey = Object.entries(settingsToUpdate).reduce((acc, [presetKey, [, settingsKey]]) => {
-    if (!acc[settingsKey]) {
-        acc[settingsKey] = presetKey;
+async function ensureOpenAIPresetReady(llmPresetName, { signal } = {}) {
+    const requestedName = isCurrentPresetSentinel(llmPresetName)
+        ? ''
+        : String(llmPresetName || '').trim();
+    if (!requestedName) {
+        return '';
     }
-    return acc;
-}, {});
-
-/**
- * Returns true if the OpenAI preset field belongs to API connection/model settings.
- * @param {string} presetKey
- * @returns {boolean}
- */
-export function isOpenAIConnectionPresetField(presetKey) {
-    return Boolean(settingsToUpdate?.[presetKey]?.[3]);
-}
-
-/**
- * Remove connection/model fields from a chat-completion preset object.
- * @param {object} preset
- * @returns {object}
- */
-export function stripOpenAIConnectionFieldsFromPreset(preset) {
-    const source = preset && typeof preset === 'object' ? structuredClone(preset) : {};
-    for (const key of Object.keys(source)) {
-        if (isOpenAIConnectionPresetField(key)) {
-            delete source[key];
+    if (isAnyBuiltinPresetRefSyntax(requestedName)) {
+        await ensureBuiltinPresetLoaded(requestedName, { signal });
+        return requestedName;
+    }
+    const canonicalName = resolveExistingOpenAIPresetName(requestedName);
+    if (canonicalName) {
+        const presetIndex = openai_setting_names?.[canonicalName];
+        const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
+        if (!presetBody || typeof presetBody !== 'object') {
+            await ensureOpenAIPresetHydrated(canonicalName, { signal });
         }
     }
-    return source;
+    return requestedName;
 }
 
 function getOpenAIPresetByName(presetName) {
-    const targetName = findCanonicalNameInList(Object.keys(openai_setting_names || {}), presetName) || String(presetName || '').trim();
+    if (isCurrentPresetSentinel(presetName)) {
+        return null;
+    }
+    if (isAnyBuiltinPresetRefSyntax(presetName)) {
+        const builtinPreset = getBuiltinPresetSync(presetName);
+        if (!builtinPreset) {
+            throw new Error(`Built-in preset "${String(presetName).trim()}" is not loaded.`);
+        }
+        return builtinPreset;
+    }
+    const targetName = resolveExistingOpenAIPresetName(presetName) || String(presetName || '').trim();
     if (!targetName) {
         return null;
     }
@@ -892,53 +780,56 @@ function getOpenAIPresetByName(presetName) {
     return presetSource;
 }
 
-function applyOpenAIPresetToSettings(settings, presetSource, {
-    includeConnectionFields = false,
-    includeGenerationFields = true,
-} = {}) {
-    if (!presetSource || typeof presetSource !== 'object') {
-        return;
-    }
-
-    for (const [presetKey, value] of Object.entries(presetSource)) {
-        if (isConnectionProfileOnlyPresetField(presetKey)) {
-            continue;
-        }
-        const settingToUpdate = settingsToUpdate[presetKey];
-        if (!settingToUpdate) {
-            continue;
-        }
-        const isConnection = isOpenAIConnectionPresetField(presetKey);
-        if (isConnection && !includeConnectionFields) {
-            continue;
-        }
-        if (!isConnection && !includeGenerationFields) {
-            continue;
-        }
-        const [, settingsKey] = settingToUpdate;
-        settings[settingsKey] = structuredClone(value);
-    }
-}
-
-function applyOpenAIConnectionSettingsOverride(settings, overrides) {
-    if (!overrides || typeof overrides !== 'object') {
-        return;
-    }
-
-    for (const [rawKey, rawValue] of Object.entries(overrides)) {
-        const presetKey = settingsToUpdate[rawKey]
-            ? rawKey
-            : settingsKeyToPresetKey[rawKey];
-        if (!presetKey || !isOpenAIConnectionPresetField(presetKey)) {
-            continue;
-        }
-        const [, settingsKey] = settingsToUpdate[presetKey];
-        settings[settingsKey] = structuredClone(rawValue);
-    }
-}
-
 function isConnectionProfileOnlyPresetField(presetKey) {
     return connectionProfileOnlyPresetKeys.has(String(presetKey || '').trim());
+}
+
+/**
+ * Prepare an isolated read-only OpenAI settings snapshot for a single prompt
+ * assembly / generation pass without mutating global `oai_settings`, UI state,
+ * or emitting preset change events.
+ *
+ * @param {object} [options]
+ * @param {string} [options.llmPresetName] Named or built-in preset reference
+ * @param {object|null} [options.llmPresetOverride] Inline preset body (takes precedence over `llmPresetName`)
+ * @param {AbortSignal} [options.signal] Optional abort signal for lazy preset hydration
+ * @returns {Promise<{ settings: object, hasOverride: boolean, presetName: string }>}
+ */
+async function prepareOpenAIPresetSettings({
+    llmPresetName = '',
+    llmPresetOverride = null,
+    signal = undefined,
+} = {}) {
+    const normalized = normalizeGenerationPresetOverrideOptions({ llmPresetName, llmPresetOverride });
+    if (!normalized.hasOverride) {
+        return { settings: oai_settings, hasOverride: false, presetName: '' };
+    }
+
+    if (normalized.llmPresetOverride) {
+        const scoped = buildScopedOpenAISettings({
+            baseSettings: oai_settings,
+            llmPresetOverride: normalized.llmPresetOverride,
+            migratePreset: migrateChatCompletionSettings,
+        });
+        return {
+            settings: scoped.settings,
+            hasOverride: scoped.hasOverride,
+            presetName: '',
+        };
+    }
+
+    const requestedName = await ensureOpenAIPresetReady(normalized.llmPresetName, { signal });
+    const resolvedNamedPreset = getOpenAIPresetByName(requestedName);
+    const scoped = buildScopedOpenAISettings({
+        baseSettings: oai_settings,
+        resolvedNamedPreset,
+        migratePreset: migrateChatCompletionSettings,
+    });
+    return {
+        settings: scoped.settings,
+        hasOverride: scoped.hasOverride,
+        presetName: scoped.hasOverride ? requestedName : '',
+    };
 }
 
 /**
@@ -946,36 +837,54 @@ function isConnectionProfileOnlyPresetField(presetKey) {
  * a connection profile resolved from `apiPresetName`, and a direct `apiSettingsOverride`
  * on top of the live `oai_settings`. Both `apiPresetName` and `apiSettingsOverride`
  * are connection-side; if both are passed, `apiSettingsOverride` wins (applied last).
+ * When `llmPresetOverride` is passed, it takes precedence over `llmPresetName`.
  *
  * @param {object} [options]
  * @param {string} [options.llmPresetName] Chat completion preset name — generation parameters only.
+ * @param {object|null} [options.llmPresetOverride] Inline chat completion preset body — generation parameters only.
  * @param {string} [options.apiPresetName] Connection profile name. Resolved internally via `resolveChatCompletionRequestProfile`; the resulting connection-field override is applied to the request.
  * @param {object|null} [options.apiSettingsOverride] Connection fields override, typically pre-resolved from `connectionProfiles.resolve(...).apiSettingsOverride`. Takes precedence over `apiPresetName` when both are provided.
  * @returns {object} The merged settings used to build a single request.
  */
-function getSettingsForRequest({ llmPresetName = '', apiPresetName = '', apiSettingsOverride = null } = {}) {
+function getSettingsForRequest({ llmPresetName = '', llmPresetOverride = null, apiPresetName = '', apiSettingsOverride = null } = {}) {
     const settings = structuredClone(oai_settings);
+    const normalized = normalizeGenerationPresetOverrideOptions({ llmPresetName, llmPresetOverride });
 
-    const llmPreset = getOpenAIPresetByName(llmPresetName);
-    applyOpenAIPresetToSettings(settings, llmPreset, {
-        includeConnectionFields: false,
-        includeGenerationFields: true,
-    });
+    if (normalized.llmPresetOverride) {
+        const presetClone = structuredClone(normalized.llmPresetOverride);
+        migrateChatCompletionSettings(presetClone);
+        applyPresetFieldsToSettingsSnapshot(settings, presetClone, {
+            includeConnectionFields: false,
+            includeGenerationFields: true,
+        });
+    } else if (normalized.llmPresetName) {
+        const llmPreset = getOpenAIPresetByName(normalized.llmPresetName);
+        if (llmPreset) {
+            const presetClone = structuredClone(llmPreset);
+            migrateChatCompletionSettings(presetClone);
+            applyPresetFieldsToSettingsSnapshot(settings, presetClone, {
+                includeConnectionFields: false,
+                includeGenerationFields: true,
+            });
+        }
+    }
 
     if (apiPresetName) {
         const resolved = resolveChatCompletionRequestProfile({
             profileName: apiPresetName,
             defaultSource: settings.chat_completion_source,
         });
-        applyOpenAIConnectionSettingsOverride(settings, resolved?.apiSettingsOverride);
+        applyConnectionFieldsToSettingsSnapshot(settings, resolved?.apiSettingsOverride);
     }
 
-    applyOpenAIConnectionSettingsOverride(settings, apiSettingsOverride);
+    applyConnectionFieldsToSettingsSnapshot(settings, apiSettingsOverride);
     return settings;
 }
 
 const default_settings = {
     preset_settings_openai: 'Default',
+    global_preset_settings_openai: 'Default',
+    character_bound_preset_active: false,
     temp_openai: 1.0,
     freq_pen_openai: 0,
     pres_pen_openai: 0,
@@ -1148,15 +1057,17 @@ async function validateReverseProxy() {
 /**
  * Formats chat messages into chat completion messages.
  * @param {ChatMessage[]} chat - Array containing all messages.
+ * @param {object} [options]
+ * @param {object} [options.settings=oai_settings] Scoped OpenAI settings snapshot to read formatting flags from.
  * @returns {object[]} - Array containing all messages formatted for chat completion.
  */
-function setOpenAIMessages(chat) {
+function setOpenAIMessages(chat, { settings = oai_settings } = {}) {
     let j = 0;
     // clean openai msgs
     const messages = [];
     // Get current API and model for thought signature validation
-    const currentApi = oai_settings.chat_completion_source;
-    const currentModel = getChatCompletionModel();
+    const currentApi = settings.chat_completion_source;
+    const currentModel = getChatCompletionModel(settings);
 
     for (let i = chat.length - 1; i >= 0; i--) {
         let role = chat[j].is_user ? 'user' : 'assistant';
@@ -1175,7 +1086,8 @@ function setOpenAIMessages(chat) {
         }
 
         // for groups or sendas command - prepend a character's name
-        switch (oai_settings.names_behavior) {
+        const contentBeforeNamePrefix = content;
+        switch (settings.names_behavior) {
             case character_names_behavior.NONE:
                 break;
             case character_names_behavior.DEFAULT:
@@ -1193,6 +1105,7 @@ function setOpenAIMessages(chat) {
             default:
                 break;
         }
+        const namePrefixApplied = content !== contentBeforeNamePrefix;
 
         // remove caret return (waste of tokens)
         content = content.replace(/\r/gm, '');
@@ -1217,14 +1130,25 @@ function setOpenAIMessages(chat) {
         const reasoningDetails = isSameModel && !isOtherGroupMember && Array.isArray(chat[j]?.extra?.reasoning_details)
             ? chat[j].extra.reasoning_details
             : null;
+        const allowNativeReplay = isSameModel && !isOtherGroupMember && !namePrefixApplied;
+        const nativeParts = allowNativeReplay && Array.isArray(chat[j]?.extra?.native_parts)
+            ? chat[j].extra.native_parts
+            : null;
+        const nativeContentBlocks = allowNativeReplay && Array.isArray(chat[j]?.extra?.native_content_blocks)
+            ? chat[j].extra.native_content_blocks
+            : null;
+        const responsesOutputItems = allowNativeReplay && Array.isArray(chat[j]?.extra?.responses_output_items)
+            ? chat[j].extra.responses_output_items
+            : null;
 
         // Remove reasoning metadata from invocations if the API/model don't match
         if (Array.isArray(invocations) && invocations.length > 0) {
             invocations.forEach((invocation, index) => {
-                if (!isSameModel && (invocation.signature || invocation.reasoning)) {
+                if (!isSameModel && (invocation.signature || invocation.reasoning || invocation.extra_content)) {
                     const cloneInvocation = structuredClone(invocation);
                     delete cloneInvocation.signature;
                     delete cloneInvocation.reasoning;
+                    delete cloneInvocation.extra_content;
                     invocations[index] = cloneInvocation;
                 }
             });
@@ -1264,11 +1188,25 @@ function setOpenAIMessages(chat) {
             content = '';
         }
 
-        messages[i] = { 'role': role, 'content': content, name: name, 'media': media, 'mediaDisplay': mediaDisplay, 'mediaIndex': mediaIndex, 'invocations': invocations, 'signature': signature, 'reasoning': reasoning, 'reasoning_blocks': reasoningBlocks, 'reasoning_details': reasoningDetails };
+        messages[i] = { 'role': role, 'content': content, name: name, 'media': media, 'mediaDisplay': mediaDisplay, 'mediaIndex': mediaIndex, 'invocations': invocations, 'signature': signature, 'reasoning': reasoning, 'reasoning_blocks': reasoningBlocks, 'reasoning_details': reasoningDetails, 'native_parts': nativeParts, 'native_content_blocks': nativeContentBlocks, 'responses_output_items': responsesOutputItems, 'finish_reason': chat[j]?.extra?.finish_reason ?? null };
         j++;
     }
 
     return messages.filter(Boolean);
+}
+
+function hasNativeReplayPayload(message) {
+    if (!message || typeof message !== 'object') return false;
+    return (Array.isArray(message.native_content_blocks) && message.native_content_blocks.length > 0)
+        || (Array.isArray(message.native_parts) && message.native_parts.length > 0)
+        || (Array.isArray(message.responses_output_items) && message.responses_output_items.length > 0);
+}
+
+function isClaudePauseTurnMessage(message) {
+    if (!message || message.role !== 'assistant') return false;
+    if (message.finish_reason !== 'pause_turn') return false;
+    const blocks = message.native_content_blocks;
+    return Array.isArray(blocks) && blocks.length > 0;
 }
 
 /**
@@ -1540,7 +1478,7 @@ async function populationInjectionPrompts(prompts, messages) {
  * @param type
  * @param cyclePrompt
  */
-async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null) {
+async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null, pauseTurnResume = false, dryRun = false, { settings = oai_settings, pm = promptManager } = {}) {
     if (!prompts.has('chatHistory')) {
         return;
     }
@@ -1548,7 +1486,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     chatCompletion.add(new MessageCollection('chatHistory'), prompts.index('chatHistory'));
 
     // Reserve budget for new chat message
-    const newChat = selected_group ? oai_settings.new_group_chat_prompt : oai_settings.new_chat_prompt;
+    const newChat = selected_group ? settings.new_group_chat_prompt : settings.new_chat_prompt;
     const newChatMessage = await Message.createAsync('system', substituteParams(newChat), 'newMainChat');
     chatCompletion.reserveBudget(newChatMessage);
 
@@ -1561,12 +1499,17 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     }
 
     // Reserve budget for continue nudge
+    const lastNonInjectedMessage = messages.findLast(x => !x.injected);
+    const isClaudePauseTurnResume = Boolean(pauseTurnResume)
+        || (type === 'continue'
+            && settings.chat_completion_source === chat_completion_sources.CLAUDE
+            && isClaudePauseTurnMessage(lastNonInjectedMessage));
     let continueMessageCollection = null;
-    if (type === 'continue' && cyclePrompt && !oai_settings.continue_prefill) {
+    if (type === 'continue' && cyclePrompt && !settings.continue_prefill && !isClaudePauseTurnResume) {
         const promptObject = {
             identifier: 'continueNudge',
             role: 'system',
-            content: substituteParamsExtended(oai_settings.continue_nudge_prompt, { lastChatMessage: String(cyclePrompt).trim() }),
+            content: substituteParamsExtended(settings.continue_nudge_prompt, { lastChatMessage: String(cyclePrompt).trim() }),
             system_prompt: true,
         };
         continueMessageCollection = new MessageCollection('continueNudge');
@@ -1574,7 +1517,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
         if (continueMessageIndex >= 0) {
             const continueMessage = messages.splice(continueMessageIndex, 1)[0];
             const prompt = new Prompt(continueMessage);
-            const chatMessage = await Message.fromPromptAsync(promptManager.preparePrompt(prompt));
+            const chatMessage = await Message.fromPromptAsync(pm.preparePrompt(prompt));
             if (typeof continueMessage.reasoning === 'string' && continueMessage.reasoning.length > 0) {
                 chatMessage.reasoning = continueMessage.reasoning;
             }
@@ -1584,29 +1527,38 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             if (Array.isArray(continueMessage.reasoning_details) && continueMessage.reasoning_details.length > 0) {
                 chatMessage.reasoning_details = continueMessage.reasoning_details;
             }
+            if (Array.isArray(continueMessage.native_parts) && continueMessage.native_parts.length > 0) {
+                chatMessage.native_parts = continueMessage.native_parts;
+            }
+            if (Array.isArray(continueMessage.native_content_blocks) && continueMessage.native_content_blocks.length > 0) {
+                chatMessage.native_content_blocks = continueMessage.native_content_blocks;
+            }
+            if (Array.isArray(continueMessage.responses_output_items) && continueMessage.responses_output_items.length > 0) {
+                chatMessage.responses_output_items = continueMessage.responses_output_items;
+            }
             continueMessageCollection.add(chatMessage);
         }
         const continueNudgePrompt = new Prompt(promptObject);
-        const preparedNudgePrompt = promptManager.preparePrompt(continueNudgePrompt);
+        const preparedNudgePrompt = pm.preparePrompt(continueNudgePrompt);
         const continueNudgeMessage = await Message.fromPromptAsync(preparedNudgePrompt);
         continueMessageCollection.add(continueNudgeMessage);
         chatCompletion.reserveBudget(continueMessageCollection);
     }
 
     const lastChatPrompt = messages[messages.length - 1];
-    const message = await Message.createAsync('user', oai_settings.send_if_empty, 'emptyUserMessageReplacement');
-    if (lastChatPrompt && lastChatPrompt.role === 'assistant' && oai_settings.send_if_empty && chatCompletion.canAfford(message)) {
+    const message = await Message.createAsync('user', settings.send_if_empty, 'emptyUserMessageReplacement');
+    if (!isClaudePauseTurnResume && lastChatPrompt && lastChatPrompt.role === 'assistant' && settings.send_if_empty && chatCompletion.canAfford(message)) {
         chatCompletion.insert(message, 'chatHistory');
     }
 
-    const imageInlining = isImageInliningSupported();
-    const videoInlining = isVideoInliningSupported();
-    const audioInlining = isAudioInliningSupported();
+    const imageInlining = isImageInliningSupported(settings);
+    const videoInlining = isVideoInliningSupported(settings);
+    const audioInlining = isAudioInliningSupported(settings);
     const canUseTools = ToolManager.isToolCallingSupported();
-    const includeSignature = isReasoningSignatureSupported();
-    const isToolReasoningProvider = interleaved_reasoning_providers.includes(oai_settings.chat_completion_source);
+    const includeSignature = isReasoningSignatureSupported(settings);
+    const isToolReasoningProvider = interleaved_reasoning_providers.includes(settings.chat_completion_source);
     const toolReasoningMode = isToolReasoningProvider
-        ? getEffectiveToolReasoningMode()
+        ? getEffectiveToolReasoningMode(settings)
         : tool_reasoning_modes.DISABLED;
     const includeToolReasoning = toolReasoningMode !== tool_reasoning_modes.DISABLED;
     const lastUserIdx = messages.findLastIndex(x => x.role === 'user');
@@ -1620,9 +1572,9 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
         const chatPrompt = chatPool[index];
         const prompt = new Prompt(chatPrompt);
         prompt.identifier = `chatHistory-${messages.length - index}`;
-        const preparedPrompt = promptManager.preparePrompt(prompt);
-        const messageName = promptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION && prompt.name
-            ? (promptManager.isValidName(prompt.name) ? prompt.name : promptManager.sanitizeName(prompt.name))
+        const preparedPrompt = pm.preparePrompt(prompt);
+        const messageName = pm.serviceSettings.names_behavior === character_names_behavior.COMPLETION && prompt.name
+            ? (pm.isValidName(prompt.name) ? prompt.name : pm.sanitizeName(prompt.name))
             : undefined;
         const invocations = canUseTools && Array.isArray(chatPrompt.invocations)
             ? chatPrompt.invocations
@@ -1637,6 +1589,15 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
         const reasoningDetails = Array.isArray(chatPrompt.reasoning_details) && chatPrompt.reasoning_details.length > 0
             ? chatPrompt.reasoning_details
             : null;
+        const nativeParts = Array.isArray(chatPrompt.native_parts) && chatPrompt.native_parts.length > 0
+            ? chatPrompt.native_parts
+            : null;
+        const nativeContentBlocks = Array.isArray(chatPrompt.native_content_blocks) && chatPrompt.native_content_blocks.length > 0
+            ? chatPrompt.native_content_blocks
+            : null;
+        const responsesOutputItems = Array.isArray(chatPrompt.responses_output_items) && chatPrompt.responses_output_items.length > 0
+            ? chatPrompt.responses_output_items
+            : null;
         const chatMessageDefinition = {
             role: preparedPrompt.role,
             content: preparedPrompt.content,
@@ -1647,6 +1608,9 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             ...(reasoning ? { reasoning } : {}),
             ...(reasoningBlocks ? { reasoning_blocks: reasoningBlocks } : {}),
             ...(reasoningDetails ? { reasoning_details: reasoningDetails } : {}),
+            ...(nativeParts ? { native_parts: nativeParts } : {}),
+            ...(nativeContentBlocks ? { native_content_blocks: nativeContentBlocks } : {}),
+            ...(responsesOutputItems ? { responses_output_items: responsesOutputItems } : {}),
         };
         const chatMessageIndex = batchedMessageDefinitions.length;
         batchedMessageDefinitions.push(chatMessageDefinition);
@@ -1670,8 +1634,10 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     }
 
     const batchedMessages = await Message.createManyAsync(batchedMessageDefinitions);
+    let skippedLatestUserMedia = false;
     for (const entry of chatEntries) {
         const chatMessage = batchedMessages[entry.chatMessageIndex];
+        const isLatestUserMessage = entry.chatPrompt === lastNonInjectedMessage && entry.chatPrompt.role === 'user';
 
         if (entry.postCountSignature) {
             chatMessage.signature = entry.postCountSignature;
@@ -1688,27 +1654,70 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             if (!media.type) {
                 media.type = MEDIA_TYPE.IMAGE;
             }
-            if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
-                await chatMessage.addImage(media.url);
+            let attached = false;
+            if (media.type === MEDIA_TYPE.IMAGE) {
+                if (imageInlining) {
+                    attached = await chatMessage.addImage(media.url, { dryRun, inlineImageQuality: settings.inline_image_quality });
+                } else if (isLatestUserMessage) {
+                    skippedLatestUserMedia = true;
+                }
+            } else if (media.type === MEDIA_TYPE.VIDEO) {
+                if (videoInlining) {
+                    attached = await chatMessage.addVideo(media.url, { dryRun, inlineImageQuality: settings.inline_image_quality });
+                } else if (isLatestUserMessage) {
+                    skippedLatestUserMedia = true;
+                }
+            } else if (media.type === MEDIA_TYPE.AUDIO) {
+                if (audioInlining) {
+                    attached = await chatMessage.addAudio(media.url, { dryRun });
+                } else if (isLatestUserMessage) {
+                    skippedLatestUserMedia = true;
+                }
             }
-            if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
-                await chatMessage.addVideo(media.url);
-            }
-            if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
-                await chatMessage.addAudio(media.url);
+            if (attached) {
+                const keepGeminiNativeForImage = media.type === MEDIA_TYPE.IMAGE
+                    && chatMessage.role === 'assistant'
+                    && hasNativePartsInlineImage(chatMessage.native_parts);
+                if (!keepGeminiNativeForImage) {
+                    chatMessage.native_parts = null;
+                }
+                chatMessage.native_content_blocks = null;
+                chatMessage.responses_output_items = null;
             }
         }
 
+        const activeMedia = [];
         if (Array.isArray(entry.chatPrompt.media) && entry.chatPrompt.media.length) {
             if (entry.chatPrompt.mediaDisplay === MEDIA_DISPLAY.LIST) {
                 for (const media of entry.chatPrompt.media) {
-                    await inlineMediaAttachment(media);
+                    if (media?.url) activeMedia.push(media);
                 }
             }
             if (entry.chatPrompt.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
                 const media = entry.chatPrompt.media[entry.chatPrompt.mediaIndex];
-                await inlineMediaAttachment(media);
+                if (media?.url) activeMedia.push(media);
             }
+        }
+
+        if (hasNativePartsInlineImage(chatMessage.native_parts, { includeThought: true })) {
+            const hasNonThoughtInlineImage = hasNativePartsInlineImage(chatMessage.native_parts);
+            if (!imageInlining) {
+                chatMessage.native_parts = null;
+            } else if (hasNonThoughtInlineImage && activeMedia.length === 0) {
+                chatMessage.native_parts = null;
+            }
+        }
+
+        for (const media of activeMedia) {
+            await inlineMediaAttachment(media);
+        }
+
+        if (isLatestUserMessage && skippedLatestUserMedia && !dryRun) {
+            const warning = !settings.media_inlining
+                ? t`Attached media was not sent because "Send inline media" is disabled in the current preset.`
+                : t`Attached media was not sent because the current model or API source does not support inline media for this attachment type.`;
+            toastr.warning(warning, '', { preventDuplicates: true });
+            skippedLatestUserMedia = false;
         }
 
         if (canUseTools && Array.isArray(entry.chatPrompt.invocations)) {
@@ -1812,14 +1821,14 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
  * @param {ChatCompletion} chatCompletion - An instance of ChatCompletion class that will be populated with the prompts.
  * @param {Object[]} messageExamples - Array containing all message examples.
  */
-async function populateDialogueExamples(prompts, chatCompletion, messageExamples) {
+async function populateDialogueExamples(prompts, chatCompletion, messageExamples, { settings = oai_settings } = {}) {
     if (!prompts.has('dialogueExamples')) {
         return;
     }
 
     chatCompletion.add(new MessageCollection('dialogueExamples'), prompts.index('dialogueExamples'));
     if (Array.isArray(messageExamples) && messageExamples.length) {
-        const newExampleChat = await Message.createAsync('system', substituteParams(oai_settings.new_example_chat_prompt), 'newChat');
+        const newExampleChat = await Message.createAsync('system', substituteParams(settings.new_example_chat_prompt), 'newChat');
         for (const dialogue of [...messageExamples]) {
             const dialogueIndex = messageExamples.indexOf(dialogue);
             const chatMessages = await Message.createManyAsync(dialogue.map((prompt, promptIndex) => ({
@@ -1892,21 +1901,21 @@ export function getPromptRole(role) {
  * @param {object[]} options.messageExamples - Array containing all message examples.
  * @returns {Promise<void>}
  */
-async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, worldInfoBeforeEntries, worldInfoAfterEntries, messages, messageExamples }) {
+async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, worldInfoBeforeEntries, worldInfoAfterEntries, messages, messageExamples, dryRun = false, settings = oai_settings, pm = promptManager }) {
     // Helper function for preparing a prompt, that already exists within the prompt collection, for completion
     const addToChatCompletion = async (source, target = null) => {
         // We need the prompts array to determine a position for the source.
         if (false === prompts.has(source)) return;
 
-        if (promptManager.isPromptDisabledForActiveCharacter(source) && source !== 'main') {
-            promptManager.log(`Skipping prompt ${source} because it is disabled`);
+        if (pm.isPromptDisabledForActiveCharacter(source) && source !== 'main') {
+            pm.log(`Skipping prompt ${source} because it is disabled`);
             return;
         }
 
         const prompt = prompts.get(source);
 
         if (!isPromptInjectionPosition(prompt, INJECTION_POSITION.RELATIVE)) {
-            promptManager.log(`Skipping prompt ${source} because it is not a relative prompt`);
+            pm.log(`Skipping prompt ${source} because it is not a relative prompt`);
             return;
         }
 
@@ -1915,6 +1924,7 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
         if (source === 'worldInfoBefore' || source === 'worldInfoAfter') {
             const messageContents = getWorldInfoMessageContents(
                 source === 'worldInfoBefore' ? worldInfoBeforeEntries : worldInfoAfterEntries,
+                { wiFormat: settings.wi_format },
             );
 
             if (messageContents.length === 0) {
@@ -1952,17 +1962,13 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     chatCompletion.setOverriddenPrompts(prompts.overriddenPrompts);
     const controlPrompts = new MessageCollection('controlPrompts');
 
-    const impersonatePrompt = getRelativePromptById(prompts, 'impersonate');
-    const impersonateMessage = impersonatePrompt ? await Message.fromPromptAsync(impersonatePrompt) : null;
-    if (type === 'impersonate' && impersonateMessage) controlPrompts.add(impersonateMessage);
-
     // Add quiet prompt to control prompts
     // This should always be last, even in control prompts. Add all further control prompts BEFORE this prompt
     const quietPromptEntry = getRelativePromptById(prompts, 'quietPrompt');
     const quietPromptMessage = quietPromptEntry ? await Message.fromPromptAsync(quietPromptEntry) : null;
     if (quietPromptMessage && quietPromptMessage.content) {
-        if (isImageInliningSupported() && quietImage) {
-            await quietPromptMessage.addImage(quietImage);
+        if (isImageInliningSupported(settings) && quietImage) {
+            await quietPromptMessage.addImage(quietImage, { dryRun, inlineImageQuality: settings.inline_image_quality });
         }
 
         controlPrompts.add(quietPromptMessage);
@@ -2050,17 +2056,49 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
         });
     }
 
-    // Displace the message to be continued from its original position before performing in-chat injections
-    // In case if it is an assistant message, we want to prepend the users assistant prefill on the message
-    if (type === 'continue' && oai_settings.continue_prefill && messages.length) {
+    // Displace the message to be continued from its original position before performing in-chat injections.
+    // On Claude pause_turn continuation, keep the paused assistant turn verbatim as the trailing
+    // control prompt so depth-0 injections and post-history prompts preserve Round 1's exact prefix
+    // without flipping or following the paused assistant content blocks.
+    const isClaudePauseTurnResume = type === 'continue'
+        && settings.chat_completion_source === chat_completion_sources.CLAUDE
+        && isClaudePauseTurnMessage(messages[0]);
+    if (isClaudePauseTurnResume) {
+        const pausedMessage = messages.shift();
+        const namesInCompletion = settings.names_behavior === character_names_behavior.COMPLETION;
+        const pauseTurnMessage = await Message.createAsync(pausedMessage.role, pausedMessage.content ?? '', 'claudePauseTurn');
+        if (pausedMessage.name && namesInCompletion) {
+            await pauseTurnMessage.setName(pm.sanitizeName(pausedMessage.name));
+        }
+        if (typeof pausedMessage.reasoning === 'string' && pausedMessage.reasoning.length > 0) {
+            pauseTurnMessage.reasoning = pausedMessage.reasoning;
+        }
+        if (Array.isArray(pausedMessage.reasoning_blocks) && pausedMessage.reasoning_blocks.length > 0) {
+            pauseTurnMessage.reasoning_blocks = pausedMessage.reasoning_blocks;
+        }
+        if (Array.isArray(pausedMessage.reasoning_details) && pausedMessage.reasoning_details.length > 0) {
+            pauseTurnMessage.reasoning_details = pausedMessage.reasoning_details;
+        }
+        if (Array.isArray(pausedMessage.native_parts) && pausedMessage.native_parts.length > 0) {
+            pauseTurnMessage.native_parts = pausedMessage.native_parts;
+        }
+        if (Array.isArray(pausedMessage.native_content_blocks) && pausedMessage.native_content_blocks.length > 0) {
+            pauseTurnMessage.native_content_blocks = pausedMessage.native_content_blocks;
+        }
+        if (Array.isArray(pausedMessage.responses_output_items) && pausedMessage.responses_output_items.length > 0) {
+            pauseTurnMessage.responses_output_items = pausedMessage.responses_output_items;
+        }
+        controlPrompts.add(pauseTurnMessage);
+        chatCompletion.reserveBudget(pauseTurnMessage);
+    } else if (type === 'continue' && settings.continue_prefill && messages.length) {
         const chatMessage = messages.shift();
         const isAssistantRole = chatMessage.role === 'assistant';
-        const supportsAssistantPrefill = oai_settings.chat_completion_source === chat_completion_sources.CLAUDE;
-        const namesInCompletion = oai_settings.names_behavior === character_names_behavior.COMPLETION;
-        const assistantPrefill = isAssistantRole && supportsAssistantPrefill ? substituteParams(oai_settings.assistant_prefill) : '';
+        const supportsAssistantPrefill = settings.chat_completion_source === chat_completion_sources.CLAUDE;
+        const namesInCompletion = settings.names_behavior === character_names_behavior.COMPLETION;
+        const assistantPrefill = isAssistantRole && supportsAssistantPrefill ? substituteParams(settings.assistant_prefill) : '';
         const messageContent = [assistantPrefill, chatMessage.content].filter(x => x).join('\n\n');
         const continueMessage = await Message.createAsync(chatMessage.role, messageContent, 'continuePrefill');
-        chatMessage.name && namesInCompletion && await continueMessage.setName(promptManager.sanitizeName(chatMessage.name));
+        chatMessage.name && namesInCompletion && await continueMessage.setName(pm.sanitizeName(chatMessage.name));
         controlPrompts.add(continueMessage);
         chatCompletion.reserveBudget(continueMessage);
     }
@@ -2070,11 +2108,11 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
 
     // Decide whether dialogue examples should always be added
     if (power_user.pin_examples) {
-        await populateDialogueExamples(prompts, chatCompletion, messageExamples);
-        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt);
+        await populateDialogueExamples(prompts, chatCompletion, messageExamples, { settings });
+        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, isClaudePauseTurnResume, dryRun, { settings, pm });
     } else {
-        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt);
-        await populateDialogueExamples(prompts, chatCompletion, messageExamples);
+        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, isClaudePauseTurnResume, dryRun, { settings, pm });
+        await populateDialogueExamples(prompts, chatCompletion, messageExamples, { settings });
     }
 
     chatCompletion.freeBudget(controlPrompts);
@@ -2097,11 +2135,10 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
  * @param {string} options.type - The type of generation that triggered the prompt
  * @returns {Promise<Object>} prompts - The prepared and merged system and user-defined prompts.
  */
-async function preparePromptsForChatCompletion({ scenario, charPersonality, name2, charDescription, quietPrompt, bias, extensionPrompts, systemPromptOverride, jailbreakPromptOverride, type }) {
-    const scenarioText = scenario && oai_settings.scenario_format ? substituteParams(oai_settings.scenario_format) : (scenario || '');
-    const charPersonalityText = charPersonality && oai_settings.personality_format ? substituteParams(oai_settings.personality_format) : (charPersonality || '');
-    const groupNudge = substituteParams(oai_settings.group_nudge_prompt);
-    const impersonationPrompt = oai_settings.impersonation_prompt ? substituteParams(oai_settings.impersonation_prompt) : '';
+async function preparePromptsForChatCompletion({ scenario, charPersonality, name2, charDescription, quietPrompt, bias, extensionPrompts, systemPromptOverride, jailbreakPromptOverride, type, settings = oai_settings, pm = promptManager }) {
+    const scenarioText = scenario && settings.scenario_format ? substituteParams(settings.scenario_format) : (scenario || '');
+    const charPersonalityText = charPersonality && settings.personality_format ? substituteParams(settings.personality_format) : (charPersonality || '');
+    const groupNudge = substituteParams(settings.group_nudge_prompt);
 
     // Create entries for system prompts
     const systemPrompts = [
@@ -2112,7 +2149,6 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
         { role: 'system', content: charPersonalityText, identifier: 'charPersonality' },
         { role: 'system', content: scenarioText, identifier: 'scenario' },
         // Unordered prompts without marker
-        { role: 'system', content: impersonationPrompt, identifier: 'impersonate' },
         { role: 'system', content: quietPrompt, identifier: 'quietPrompt' },
         { role: 'system', content: groupNudge, identifier: 'groupNudge' },
         { role: 'assistant', content: bias, identifier: 'bias' },
@@ -2190,7 +2226,7 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
     }
 
     // This is the prompt order defined by the user
-    const prompts = promptManager.getPromptCollection(type);
+    const prompts = pm.getPromptCollection(type);
 
     // Merge system prompts with prompt manager prompts
     systemPrompts.forEach(prompt => {
@@ -2199,7 +2235,7 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
         // Apply system prompt overrides (position/depth/order/role/attach_*) from the prompt manager
         applyPromptManagerOverrides(prompt, collectionPrompt);
 
-        const newPrompt = promptManager.preparePrompt(prompt);
+        const newPrompt = pm.preparePrompt(prompt);
         const markerIndex = prompts.index(prompt.identifier);
 
         if (-1 !== markerIndex) prompts.collection[markerIndex] = newPrompt;
@@ -2208,25 +2244,66 @@ async function preparePromptsForChatCompletion({ scenario, charPersonality, name
 
     // Apply character-specific main prompt
     const systemPrompt = prompts.get('main') ?? null;
-    const isSystemPromptDisabled = promptManager.isPromptDisabledForActiveCharacter('main');
+    const isSystemPromptDisabled = pm.isPromptDisabledForActiveCharacter('main');
     if (systemPromptOverride && systemPrompt && systemPrompt.forbid_overrides !== true && !isSystemPromptDisabled) {
         const mainOriginalContent = systemPrompt.content;
         systemPrompt.content = systemPromptOverride;
-        const mainReplacement = promptManager.preparePrompt(systemPrompt, mainOriginalContent);
+        const mainReplacement = pm.preparePrompt(systemPrompt, mainOriginalContent);
         prompts.override(mainReplacement, prompts.index('main'));
     }
 
     // Apply character-specific jailbreak
     const jailbreakPrompt = prompts.get('jailbreak') ?? null;
-    const isJailbreakPromptDisabled = promptManager.isPromptDisabledForActiveCharacter('jailbreak');
+    const isJailbreakPromptDisabled = pm.isPromptDisabledForActiveCharacter('jailbreak');
     if (jailbreakPromptOverride && jailbreakPrompt && jailbreakPrompt.forbid_overrides !== true && !isJailbreakPromptDisabled) {
         const jbOriginalContent = jailbreakPrompt.content;
         jailbreakPrompt.content = jailbreakPromptOverride;
-        const jbReplacement = promptManager.preparePrompt(jailbreakPrompt, jbOriginalContent);
+        const jbReplacement = pm.preparePrompt(jailbreakPrompt, jbOriginalContent);
         prompts.override(jbReplacement, prompts.index('jailbreak'));
     }
 
     return prompts;
+}
+
+/**
+ * Extracts a readable message from an exception thrown while assembling prompts,
+ * including cross-realm errors from sandboxed iframes and XHR rejections.
+ * @param {any} error Thrown error value
+ * @returns {string} Human-readable error message
+ */
+function formatPromptPreparationError(error) {
+    if (typeof error === 'string') {
+        return error.trim() || t`Unknown error`;
+    }
+
+    if (error && typeof error === 'object') {
+        const name = typeof error.name === 'string' ? error.name.trim() : '';
+        const message = typeof error.message === 'string'
+            ? error.message.trim()
+            : (typeof error.error?.message === 'string'
+                ? error.error.message.trim()
+                : (typeof error.responseJSON?.error?.message === 'string'
+                    ? error.responseJSON.error.message.trim()
+                    : (typeof error.responseJSON?.message === 'string' ? error.responseJSON.message.trim() : '')));
+
+        if (message) {
+            if (name && name !== 'Error' && !message.startsWith(`${name}:`)) {
+                return `${name}: ${message}`;
+            }
+            return message;
+        }
+
+        if (typeof error.status === 'number' && error.status > 0) {
+            const statusText = typeof error.statusText === 'string' ? error.statusText.trim() : '';
+            return statusText ? `HTTP ${error.status} ${statusText}` : `HTTP ${error.status}`;
+        }
+
+        if (name) {
+            return name;
+        }
+    }
+
+    return t`Unknown error`;
 }
 
 /**
@@ -2270,15 +2347,37 @@ export async function prepareOpenAIMessages({
     jailbreakPromptOverride,
     messages,
     messageExamples,
+    llmPresetName = '',
+    llmPresetOverride = null,
+    presetSettings = null,
 }, dryRun) {
     // Without a character selected, there is no way to accurately calculate tokens
     if (!promptManager.activeCharacter && dryRun) return [null, false];
 
+    let effectiveSettings = oai_settings;
+    let isIsolatedOverride = false;
+    if (presetSettings && typeof presetSettings === 'object' && presetSettings !== oai_settings) {
+        effectiveSettings = presetSettings;
+        isIsolatedOverride = true;
+    } else if (normalizeGenerationPresetOverrideOptions({ llmPresetName, llmPresetOverride }).hasOverride) {
+        const prepared = await prepareOpenAIPresetSettings({ llmPresetName, llmPresetOverride });
+        effectiveSettings = prepared.settings;
+        isIsolatedOverride = prepared.hasOverride;
+    }
+
+    const activePromptManager = isIsolatedOverride
+        ? promptManager.createEphemeralForSettings(effectiveSettings, {
+            tokenHandler: new TokenHandler(countTokensOpenAIAsync, countTokensOpenAIItemsAsync),
+        })
+        : promptManager;
+
     const chatCompletion = new ChatCompletion();
     if (power_user.console_log_prompts) chatCompletion.enableLogging();
 
-    const userSettings = promptManager.serviceSettings;
+    const userSettings = activePromptManager.serviceSettings;
     chatCompletion.setTokenBudget(userSettings.openai_max_context, userSettings.openai_max_tokens);
+    activePromptManager.error = null;
+    let promptError = null;
 
     try {
         // Merge markers and ordered user prompts with system prompts
@@ -2293,6 +2392,8 @@ export async function prepareOpenAIMessages({
             systemPromptOverride,
             jailbreakPromptOverride,
             type,
+            settings: effectiveSettings,
+            pm: activePromptManager,
         });
 
         // Fill the chat completion with as much context as the budget allows
@@ -2306,34 +2407,46 @@ export async function prepareOpenAIMessages({
             worldInfoAfterEntries,
             messages,
             messageExamples,
+            dryRun,
+            settings: effectiveSettings,
+            pm: activePromptManager,
         });
     } catch (error) {
         if (error instanceof TokenBudgetExceededError) {
             toastr.error(t`Mandatory prompts exceed the context size.`);
             chatCompletion.log('Mandatory prompts exceed the context size.');
-            promptManager.error = t`Not enough free tokens for mandatory prompts. Raise your token limit or disable custom prompts.`;
+            activePromptManager.error = t`Not enough free tokens for mandatory prompts. Raise your token limit or disable custom prompts.`;
         } else if (error instanceof InvalidCharacterNameError) {
             toastr.warning(t`An error occurred while counting tokens: Invalid character name`);
             chatCompletion.log('Invalid character name');
-            promptManager.error = t`The name of at least one character contained whitespaces or special characters. Please check your user and character name.`;
+            activePromptManager.error = t`The name of at least one character contained whitespaces or special characters. Please check your user and character name.`;
         } else {
-            toastr.error(t`An unknown error occurred while counting tokens. Further information may be available in console.`);
+            const detail = formatPromptPreparationError(error);
+            toastr.error(detail, t`Failed to prepare prompts`, { preventDuplicates: true });
+            activePromptManager.error = detail;
             console.error('Unexpected error while preparing prompts', error);
             chatCompletion.log('----- Unexpected error while preparing prompts -----');
             chatCompletion.log(error);
-            chatCompletion.log(error.stack);
+            chatCompletion.log(error?.stack);
             chatCompletion.log('----------------------------------------------------');
+            if (!dryRun) {
+                promptError = error;
+            }
         }
     } finally {
         // Pass chat completion to prompt manager for inspection
-        promptManager.setChatCompletion(chatCompletion);
+        activePromptManager.setChatCompletion(chatCompletion);
 
-        if (oai_settings.squash_system_messages && dryRun == false) {
+        if (effectiveSettings.squash_system_messages && dryRun == false && !promptError) {
             await chatCompletion.squashSystemMessages();
         }
 
-        // All information is up-to-date, render.
-        if (false === dryRun) promptManager.render(false);
+        // All information is up-to-date, render (skip UI render for isolated overrides).
+        if (false === dryRun && !isIsolatedOverride) activePromptManager.render(false);
+    }
+
+    if (promptError) {
+        throw promptError;
     }
 
     const chat = chatCompletion.getChat();
@@ -2343,7 +2456,7 @@ export async function prepareOpenAIMessages({
 
     openai_messages_count = chat.filter(x => !x?.tool_calls && ['user', 'assistant', 'tool'].includes(x?.role)).length || 0;
 
-    return [chat, promptManager.tokenHandler.counts];
+    return [chat, activePromptManager.tokenHandler.counts];
 }
 
 /**
@@ -2356,9 +2469,7 @@ export async function prepareOpenAIMessages({
  * @returns {string} Error message to display and throw
  */
 function getChatCompletionErrorMessage(data, response) {
-    const error = data?.error ?? data?.detail?.error;
-    const message = typeof error === 'string' ? error : (error?.message || error?.code || error?.type);
-    return String(message || (!response.ok && response.statusText) || t`Unknown error`);
+    return extractChatCompletionErrorMessage(data, response, t`Unknown error`);
 }
 
 /**
@@ -2369,35 +2480,50 @@ function getChatCompletionErrorMessage(data, response) {
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  */
 export function tryParseStreamingError(response, decoded, { quiet = false } = {}) {
+    let data;
     try {
-        const data = JSON.parse(decoded);
-
-        if (!data) {
-            return;
-        }
-
-        checkQuotaError(data, { quiet });
-        checkModerationError(data, { quiet });
-
-        // these do not throw correctly (equiv to Error("[object Object]"))
-        // if trying to fix "[object Object]" displayed to users, start here
-
-        if (data.error) {
-            !quiet && toastr.error(getChatCompletionErrorMessage(data, response), 'Chat Completion API');
-            throw new Error(data);
-        }
-
-        if (data.message) {
-            !quiet && toastr.error(data.message, 'Chat Completion API');
-            throw new Error(data);
-        }
-
-        if (data.detail) {
-            !quiet && toastr.error(getChatCompletionErrorMessage(data, response), 'Chat Completion API');
-            throw new Error(data);
-        }
+        data = JSON.parse(decoded);
     } catch {
-        // No JSON. Do nothing.
+        // Non-JSON payload; not a structured error frame.
+        return;
+    }
+
+    if (!data || typeof data !== 'object') {
+        return;
+    }
+
+    checkQuotaError(data, { quiet });
+    checkModerationError(data, { quiet });
+
+    if (data.type === 'error' || data.error) {
+        const message = getChatCompletionErrorMessage(data, response);
+        !quiet && toastr.error(message, 'Chat Completion API');
+        const err = /** @type {any} */ (new Error(message));
+        if (response?.status) err.status = response.status;
+        if (data.error?.non_retryable === true || data.error?.type === 'capability_conflict') {
+            err.nonRetryable = true;
+            err.code = data.error.type === 'capability_conflict' ? 'capability_conflict' : (data.error.code || 'non_retryable');
+            if (data.error.code) err.conflictCode = data.error.code;
+        }
+        err.cause = data;
+        throw err;
+    }
+
+    if (typeof data.message === 'string' && data.message.length > 0) {
+        !quiet && toastr.error(data.message, 'Chat Completion API');
+        const err = /** @type {any} */ (new Error(data.message));
+        if (response?.status) err.status = response.status;
+        err.cause = data;
+        throw err;
+    }
+
+    if (data.detail) {
+        const message = getChatCompletionErrorMessage(data, response);
+        !quiet && toastr.error(message, 'Chat Completion API');
+        const err = /** @type {any} */ (new Error(message));
+        if (response?.status) err.status = response.status;
+        err.cause = data;
+        throw err;
     }
 }
 
@@ -2407,7 +2533,7 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
  * @param {object} [options]
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  * @returns {void}
- * @throws {object} - response JSON
+ * @throws {Error}
  */
 function checkQuotaError(data, { quiet = false } = {}) {
     if (!data) {
@@ -2416,10 +2542,9 @@ function checkQuotaError(data, { quiet = false } = {}) {
 
     if (data.quota_error) {
         !quiet && renderTemplateAsync('quotaError').then((html) => Popup.show.text('Quota Error', html));
-
-        // this does not throw correctly (equiv to Error("[object Object]"))
-        // if trying to fix "[object Object]" displayed to users, start here
-        throw new Error(data);
+        const err = /** @type {any} */ (new Error(typeof data.quota_error === 'string' ? data.quota_error : 'Quota error'));
+        err.cause = data;
+        throw err;
     }
 }
 
@@ -3637,12 +3762,15 @@ function getVerbosity(settings = null) {
  * @param {import('../script.js').AdditionalRequestOptions} options Additional request options
  * @returns {Promise<object>} Final generation parameters object appropriate for the chat completion source
  */
-export async function createGenerationParameters(settings, model, type, messages, { jsonSchema = null, tools = null, toolChoice = null, replaceTools = false, responseLength = null, allowStreamingForQuiet = false } = {}) {
+export async function createGenerationParameters(settings, model, type, messages, { jsonSchema = null, tools = null, toolChoice = null, replaceTools = false, responseLength = null, allowStreamingForQuiet = false, promptNames = null, pauseTurnContinuation = false, plainTextFunctionCalling = null } = {}) {
     // HACK: Filter out null and non-object messages
     if (!Array.isArray(messages)) {
         throw new Error('messages must be an array');
     }
     messages = messages.filter(msg => msg && typeof msg === 'object');
+    const isPlainTextTools = plainTextFunctionCalling !== null
+        ? Boolean(plainTextFunctionCalling)
+        : Boolean(settings?.function_calling_plain_text);
 
     // DeepSeek only accepts image blocks in user messages. Media can also be
     // attached to system and assistant messages by the shared inlining path.
@@ -3657,13 +3785,6 @@ export async function createGenerationParameters(settings, model, type, messages
             return content.length > 0 ? [{ ...message, content }] : [];
         });
     }
-
-    // "OpenAI-like" sources
-    const gptSources = [
-        chat_completion_sources.OPENAI,
-        chat_completion_sources.AZURE_OPENAI,
-        chat_completion_sources.OPENROUTER,
-    ];
 
     // Sources that support the "seed" parameter
     const seedSupportedSources = [
@@ -3734,14 +3855,20 @@ export async function createGenerationParameters(settings, model, type, messages
         chat_completion_sources.WORKERS_AI,
     ];
 
-    const isO1 = gptSources.includes(settings.chat_completion_source) && ['o1-2024-12-17', 'o1'].includes(model);
+    const modelCaps = resolveModelCapabilities(model, { source: settings.chat_completion_source });
+    const streamingDisabledByModel = modelCaps.streaming === false
+        && settings.chat_completion_source !== chat_completion_sources.OPENAI_RESPONSES;
     const isWorkersAIJsonMode = settings.chat_completion_source === chat_completion_sources.WORKERS_AI && jsonSchema;
     const stream = allowStreamingForQuiet
-        ? (!isO1 && !isWorkersAIJsonMode)
-        : (settings.stream_openai && type !== 'quiet' && !isO1 && !isWorkersAIJsonMode);
+        ? (!streamingDisabledByModel && !isWorkersAIJsonMode)
+        : (settings.stream_openai && type !== 'quiet' && !streamingDisabledByModel && !isWorkersAIJsonMode);
 
     const noMultiSwipeTypes = ['quiet', 'impersonate', 'continue'];
-    const canMultiSwipe = settings.n > 1 && !noMultiSwipeTypes.includes(type) && multiswipeSources.includes(settings.chat_completion_source);
+    const enforceNRestriction = DIRECT_SOURCES.has(settings.chat_completion_source) || modelCaps.crossSourceModelRestrictions;
+    const canMultiSwipe = settings.n > 1
+        && !noMultiSwipeTypes.includes(type)
+        && multiswipeSources.includes(settings.chat_completion_source)
+        && !(enforceNRestriction && modelCaps.params.n === 'unsupported');
 
     let logit_bias = {};
     if (settings.bias_preset_selected
@@ -3770,9 +3897,9 @@ export async function createGenerationParameters(settings, model, type, messages
         'stop': getCustomStoppingStrings(openai_max_stop_strings),
         'chat_completion_source': settings.chat_completion_source,
         'n': canMultiSwipe ? settings.n : undefined,
-        'user_name': name1,
-        'char_name': name2,
-        'group_names': getGroupNames(),
+        'user_name': promptNames ? promptNames.userName : name1,
+        'char_name': promptNames ? promptNames.charName : name2,
+        'group_names': promptNames ? promptNames.groupNames : getGroupNames(),
         'include_reasoning': Boolean(settings.show_thoughts),
         'reasoning_effort': getReasoningEffort(settings),
         'enable_web_search': Boolean(settings.enable_web_search),
@@ -3791,10 +3918,6 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.azure_base_url = settings.azure_base_url;
         generate_data.azure_deployment_name = settings.azure_deployment_name;
         generate_data.azure_api_version = settings.azure_api_version;
-        // Reasoning effort is not supported on some Azure models (e.g. GPT-3.x, GPT-4.x)
-        if (/^gpt-[34]/.test(model)) {
-            delete generate_data.reasoning_effort;
-        }
     }
 
     if (!canMultiSwipe && ToolManager.canPerformToolCalls(type, settings, model)) {
@@ -3842,26 +3965,25 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.logprobs = 5;
     }
 
-    // Remove logit bias/logprobs/stop-strings if not supported by the model
-    const isVision = (m) => ['gpt', 'vision'].every(x => typeof m === 'string' && m.includes(x));
-    if (gptSources.includes(settings.chat_completion_source) && isVision(model)) {
-        delete generate_data.logit_bias;
-        delete generate_data.stop;
-        delete generate_data.logprobs;
-    }
-    if (gptSources.includes(settings.chat_completion_source) && /gpt-4.5/.test(model)) {
-        delete generate_data.logprobs;
-    }
-
     if (settings.chat_completion_source === chat_completion_sources.CLAUDE) {
         generate_data.top_k = Number(settings.top_k_openai);
         generate_data.use_sysprompt = settings.use_sysprompt;
         generate_data.stop = getCustomStoppingStrings(); // Claude shouldn't have limits on stop strings.
-        // Don't add a prefill on quiet gens (summarization) and when using continue prefill.
-        if (type !== 'quiet' && !(type === 'continue' && settings.continue_prefill)) {
-            generate_data.assistant_prefill = type === 'impersonate'
-                ? substituteParams(settings.assistant_impersonation)
-                : substituteParams(settings.assistant_prefill);
+        const lastPromptMessage = Array.isArray(messages) && messages.length > 0 ? messages[messages.length - 1] : null;
+        const liveChat = getContext?.()?.chat;
+        const lastLiveChatMessage = Array.isArray(liveChat) && liveChat.length > 0 ? liveChat[liveChat.length - 1] : null;
+        const isClaudePauseTurnResume = type === 'continue'
+            && lastPromptMessage?.role === 'assistant'
+            && Array.isArray(lastPromptMessage?.native_content_blocks)
+            && lastPromptMessage.native_content_blocks.length > 0
+            && (Boolean(pauseTurnContinuation)
+                || lastLiveChatMessage?.extra?.finish_reason === 'pause_turn');
+        if (isClaudePauseTurnResume) {
+            generate_data.claude_pause_turn_continuation = true;
+        }
+        // Don't add a prefill on quiet gens (summarization), continue prefill, or pause_turn continuation.
+        if (type !== 'quiet' && !isClaudePauseTurnResume && !(type === 'continue' && settings.continue_prefill)) {
+            generate_data.assistant_prefill = substituteParams(settings.assistant_prefill);
         }
         generate_data.claude_enable_system_prompt_cache = Boolean(settings.claude_enable_system_prompt_cache);
         generate_data.claude_extended_ttl = Boolean(settings.claude_extended_ttl);
@@ -3909,9 +4031,9 @@ export async function createGenerationParameters(settings, model, type, messages
     }
 
     if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(settings.chat_completion_source)) {
-        const stopStringsLimit = 5;
+        const stopStringsLimit = 5; // cap-ok: Gemini API allows up to 5 stopSequences
         generate_data.top_k = Number(settings.top_k_openai);
-        generate_data.stop = getCustomStoppingStrings(stopStringsLimit).slice(0, stopStringsLimit).filter(x => x.length >= 1 && x.length <= 16);
+        generate_data.stop = getCustomStoppingStrings(stopStringsLimit).slice(0, stopStringsLimit).filter(x => x.length >= 1);
         generate_data.use_sysprompt = settings.use_sysprompt;
         if (settings.chat_completion_source === chat_completion_sources.VERTEXAI) {
             generate_data.vertexai_auth_mode = settings.vertexai_auth_mode;
@@ -3939,67 +4061,8 @@ export async function createGenerationParameters(settings, model, type, messages
     generate_data.custom_include_headers = substituteParams(settings.custom_include_headers);
 
     if (settings.chat_completion_source === chat_completion_sources.COHERE) {
-        // Clamp to 0.01 -> 0.99
-        generate_data.top_p = Math.min(Math.max(Number(settings.top_p_openai), 0.01), 0.99);
         generate_data.top_k = Number(settings.top_k_openai);
-        // Clamp to 0 -> 1
-        generate_data.frequency_penalty = Math.min(Math.max(Number(settings.freq_pen_openai), 0), 1);
-        generate_data.presence_penalty = Math.min(Math.max(Number(settings.pres_pen_openai), 0), 1);
-        generate_data.stop = getCustomStoppingStrings(5);
-    }
-
-    if (settings.chat_completion_source === chat_completion_sources.PERPLEXITY) {
-        // Perplexity accepts frequency_penalty/presence_penalty only at their default 0
-        // and rejects unrecognized top-level fields, so drop the penalties.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        delete generate_data.stop;
-    }
-
-    // https://console.groq.com/docs/openai
-    if (settings.chat_completion_source === chat_completion_sources.GROQ) {
-        // Groq ignores frequency_penalty/presence_penalty on all current models.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-    }
-
-    // https://api-docs.deepseek.com/api/create-chat-completion
-    if (settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        generate_data.top_p = generate_data.top_p || Number.EPSILON;
-        // DeepSeek deprecated presence/frequency penalty; the API ignores them.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        // DeepSeek thinking mode rejects `tool_choice` (returns 400). When reasoning_effort
-        // is set the backend enables thinking, so strip tool_choice here. `tools` stays,
-        // service falls back to auto behavior; callers that forced a named function
-        // (e.g. orchestrator agenda planner) must handle non-call via retry.
-        if (generate_data.reasoning_effort && generate_data.reasoning_effort !== 'off') {
-            delete generate_data.tool_choice;
-        }
-    }
-
-    if (settings.chat_completion_source === chat_completion_sources.XAI) {
-        // The grok-3 family does not support presence/frequency penalties or stop sequences.
-        if (model.includes('grok-3')) {
-            delete generate_data.presence_penalty;
-            delete generate_data.frequency_penalty;
-            delete generate_data.stop;
-        }
-
-        // Only grok-3-mini accepts reasoning_effort.
-        if (!model.includes('grok-3-mini')) {
-            delete generate_data.reasoning_effort;
-        }
-
-        if (model.includes('grok-4') || model.includes('grok-code')) {
-            delete generate_data.presence_penalty;
-            delete generate_data.frequency_penalty;
-
-            // grok-4-fast-non-reasoning accepts stop
-            if (!model.includes('grok-4-fast-non-reasoning')) {
-                delete generate_data.stop;
-            }
-        }
+        generate_data.stop = getCustomStoppingStrings(5); // cap-ok: Cohere v2 documented maximum of 5 stop_sequences
     }
 
     // https://docs.electronhub.ai/api-reference/chat/completions
@@ -4016,11 +4079,8 @@ export async function createGenerationParameters(settings, model, type, messages
 
     // https://docs.z.ai/api-reference/llm/chat-completion
     if (settings.chat_completion_source === chat_completion_sources.ZAI) {
-        generate_data.top_p = generate_data.top_p || 0.01;
-        generate_data.stop = getCustomStoppingStrings(1);
+        generate_data.stop = getCustomStoppingStrings(1); // cap-ok: Z.AI documented maximum of 1 stop sequence
         generate_data.zai_endpoint = settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-        delete generate_data.presence_penalty;
-        delete generate_data.frequency_penalty;
     }
 
     if (settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
@@ -4033,22 +4093,8 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.min_p = Number(settings.min_p_openai);
     }
 
-    // https://platform.kimi.ai/docs/api/models-overview
-    // Active Kimi models fix sampling server-side; passing temperature, top_p,
-    // presence_penalty or frequency_penalty returns an error, so drop them.
-    if (settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-    }
-
     if (settings.chat_completion_source === chat_completion_sources.MINIMAX) {
         generate_data.minimax_endpoint = settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-        // MiniMax requires temperature in (0.0, 1.0]; zero is rejected.
-        if (Number.isFinite(generate_data.temperature)) {
-            generate_data.temperature = clamp(generate_data.temperature, Number.EPSILON, 1.0);
-        }
     }
 
     if (settings.chat_completion_source === chat_completion_sources.WORKERS_AI) {
@@ -4093,98 +4139,11 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.seed = settings.seed;
     }
 
-    if ([chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(settings.chat_completion_source) && /^(o1|o3|o4)/.test(model) ||
-        (chat_completion_sources.OPENROUTER === settings.chat_completion_source && /^openai\/(o1|o3|o4)/.test(model))) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.logprobs;
-        delete generate_data.stop;
-        delete generate_data.logit_bias;
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        if (/^(openai\/)?(o1)/.test(model)) {
-            generate_data.messages.forEach((msg) => {
-                if (msg.role === 'system') {
-                    msg.role = 'user';
-                }
-            });
-            delete generate_data.n;
-            delete generate_data.tools;
-            delete generate_data.tool_choice;
-        }
-    }
-
-    if (gptSources.includes(settings.chat_completion_source) && /gpt-5/.test(model)) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.logprobs;
-        if (/gpt-5-chat-latest/.test(model)) {
-            delete generate_data.tools;
-            delete generate_data.tool_choice;
-        } else if (/gpt-5\.(1|2|3|4)/.test(model) && !/chat-latest/.test(model) && (!generate_data.reasoning_effort || generate_data.reasoning_effort === 'off')) {
-            delete generate_data.frequency_penalty;
-            delete generate_data.presence_penalty;
-            delete generate_data.logit_bias;
-            delete generate_data.stop;
-        } else {
-            delete generate_data.temperature;
-            delete generate_data.top_p;
-            delete generate_data.frequency_penalty;
-            delete generate_data.presence_penalty;
-            delete generate_data.logit_bias;
-            delete generate_data.stop;
-        }
-        // Azure documents that gpt-5.6 cannot combine tools with reasoning on
-        // Chat Completions: the request fails even without an explicit effort.
-        // Disable reasoning when tools are present (the documented workaround).
-        if (settings.chat_completion_source === chat_completion_sources.AZURE_OPENAI
-            && /gpt-5\.6/.test(model)
-            && Array.isArray(generate_data.tools) && generate_data.tools.length > 0) {
-            generate_data.reasoning_effort = 'off';
-        }
-    }
-
-    if (gptSources.includes(settings.chat_completion_source) && /gpt-6-astra/.test(model)) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.logprobs;
-        // GPT-6 Astra supports Chat Completions but not tool calling there;
-        // function tools require the Responses API, a separate source
-        // (openai_responses) that this block never runs for.
-        delete generate_data.tools;
-        delete generate_data.tool_choice;
-        // `none` reasoning effort is rejected; fall back to `low`.
-        if (generate_data.reasoning_effort === 'off') {
-            generate_data.reasoning_effort = 'low';
-        }
-    }
-
-    // OpenAI Responses API: reasoning models reject temperature and top_p.
-    if (settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES
-        && (/^(o1|o3|o4)/.test(model) || /gpt-5/.test(model) || /gpt-6/.test(model))) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-    }
-
-    // Claude Fable / Claude 5 models removed sampling parameters and reject them with HTTP 400,
-    // including via OpenAI-compatible proxies. Unanchored to also match prefixed ids
-    // like 'anthropic/claude-fable-5' or 'anthropic/claude-opus-5'.
-    if (/claude-(fable|opus-5|sonnet-5)/.test(model)) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.top_k;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        // Keep reasoning_effort for the native Claude source, where the backend maps it to
-        // adaptive thinking; proxies may translate it into a thinking budget that these models reject.
-        if (settings.chat_completion_source !== chat_completion_sources.CLAUDE) {
-            delete generate_data.reasoning_effort;
-        }
-    }
+    // Reconcile sticky UI feature toggles on Gemini/Vertex before dispatch so leaving
+    // "Request inline images" or "Web search" checked across model switches does not
+    // trigger a protocol conflict error. Wire-parameter stripping & clamping run
+    // authoritatively on the backend via `normalizeChatRequest`.
+    reconcileGeminiStickyToggles(generate_data, { plainTextTools: isPlainTextTools });
 
     if (jsonSchema) {
         generate_data.json_schema = jsonSchema;
@@ -4199,7 +4158,7 @@ function getPlainTextFunctionCallRetryConfig(settings = null) {
     if (!Number.isFinite(maxAttempts)) {
         maxAttempts = Number(default_settings.function_calling_plain_text_error_retry_max_attempts);
     }
-    maxAttempts = Math.min(Math.max(Math.round(maxAttempts || 0), 1), 10);
+    maxAttempts = Math.max(Math.round(maxAttempts || 0), 1);
 
     return {
         enabled: Boolean(settings.function_calling_plain_text_error_retry),
@@ -4207,141 +4166,210 @@ function getPlainTextFunctionCallRetryConfig(settings = null) {
     };
 }
 
-function inspectPlainTextFunctionCallResponse(responseData, runtimeFunctionCallContext = null) {
-    const triggerSignal = String(runtimeFunctionCallContext?.triggerSignal || '').trim();
-    const triggerRequired = Boolean(triggerSignal);
-    const assistantTextRaw = getResponseMessageContent(responseData);
-    const assistantTextDisplay = extractDisplayTextFromPlainTextFunctionResponse(
-        assistantTextRaw,
-        { triggerSignal },
-    );
-    const hasTrigger = triggerRequired
-        && findLastTriggerSignalOutsideThought(assistantTextRaw, triggerSignal) >= 0;
-
-    let parsedCalls = [];
-    let error = null;
-    try {
-        parsedCalls = extractAllFunctionCallsFromText(responseData, null, {
-            triggerSignal,
-            triggerRequired,
-        });
-        const validationError = validateParsedToolCalls(parsedCalls, runtimeFunctionCallContext?.tools);
-        if (validationError) {
-            throw new Error(validationError);
-        }
-    } catch (reason) {
-        error = reason instanceof Error ? reason : new Error(String(reason));
+/**
+ * Apply the authoritative backend plain-text function-call result (delivered
+ * out-of-band via WS `meta.plain_text_function_call`) to a non-streaming
+ * chat-completion object. Throws on parse/network/abort failure without
+ * splicing broken XML into visible text.
+ * @param {object} responseData
+ * @param {object} ptMeta
+ */
+function applyBackendPlainTextResultToNonStreamData(responseData, ptMeta) {
+    if (!ptMeta?.enabled || ptMeta.status === 'pending') {
+        throw new Error('Plain-text function call evaluation metadata was missing or incomplete.');
+    }
+    if (ptMeta.status === 'aborted') {
+        throw new DOMException(ptMeta.error || 'Aborted', 'AbortError');
+    }
+    if (ptMeta.status === 'parse_failed' || ptMeta.status === 'network_error') {
+        throw new Error(ptMeta.error || 'Plain-text function call parsing failed.');
+    }
+    const hasReplacedTurn = Boolean(ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object');
+    if (ptMeta.status !== 'parsed' && !hasReplacedTurn) {
+        return responseData;
     }
 
-    const diagnostic = error
-        ? diagnosePlainTextFunctionCallError(assistantTextRaw, {
-            triggerSignal,
-            triggerRequired,
-        })
-        : '';
-    const errorDetails = error
-        ? (error.message === 'Model text output did not contain parseable function-call XML.'
-            ? diagnostic || error.message
-            : error.message || diagnostic || t`Unknown error`)
-        : '';
-
-    return {
-        assistantTextRaw,
-        assistantTextDisplay,
-        parsedCalls,
-        error,
-        errorDetails,
-        hasTrigger,
-    };
-}
-
-function applyParsedPlainTextToolCallsToResponse(responseData, inspection) {
     const firstChoice = Array.isArray(responseData?.choices) ? responseData.choices[0] : null;
     if (!firstChoice || typeof firstChoice !== 'object') {
         return responseData;
     }
-
     if (!firstChoice.message || typeof firstChoice.message !== 'object') {
         firstChoice.message = { role: 'assistant', content: '' };
     }
 
-    firstChoice.message.tool_calls = inspection.parsedCalls.map((call) => ({
-        id: String(call?.id || `call_${uuidv4().replaceAll('-', '')}`),
-        type: 'function',
-        function: {
-            name: String(call?.name || ''),
-            arguments: JSON.stringify(call?.args ?? {}),
-        },
-    }));
-    firstChoice.message.content = inspection.assistantTextDisplay;
+    if (hasReplacedTurn) {
+        const rt = ptMeta.replacedTurn;
+        delete firstChoice.message.reasoning;
+        if (responseData.choices.length > 1) {
+            responseData.choices = [firstChoice];
+        }
+        delete responseData.swipes;
+        if (typeof rt.reasoning === 'string' && rt.reasoning) {
+            firstChoice.message.reasoning_content = rt.reasoning;
+        } else {
+            delete firstChoice.message.reasoning_content;
+        }
+        if (rt.signature) {
+            firstChoice.message.signature = rt.signature;
+        } else {
+            delete firstChoice.message.signature;
+        }
+        if (Array.isArray(rt.reasoningBlocks) && rt.reasoningBlocks.length > 0) {
+            firstChoice.message.reasoning_blocks = rt.reasoningBlocks;
+        } else {
+            delete firstChoice.message.reasoning_blocks;
+        }
+        if (Array.isArray(rt.reasoningDetails) && rt.reasoningDetails.length > 0) {
+            firstChoice.message.reasoning_details = rt.reasoningDetails;
+        } else {
+            delete firstChoice.message.reasoning_details;
+        }
+        if (Array.isArray(rt.nativeParts) && rt.nativeParts.length > 0) {
+            firstChoice.message.native_parts = rt.nativeParts;
+            responseData.responseContent = { role: 'model', parts: rt.nativeParts };
+        } else {
+            delete firstChoice.message.native_parts;
+            delete responseData.responseContent;
+        }
+        if (Array.isArray(rt.nativeContentBlocks) && rt.nativeContentBlocks.length > 0) {
+            firstChoice.message.native_content_blocks = rt.nativeContentBlocks;
+            responseData.content = rt.nativeContentBlocks;
+        } else {
+            delete firstChoice.message.native_content_blocks;
+            delete responseData.content;
+        }
+        if (Array.isArray(rt.responsesOutputItems) && rt.responsesOutputItems.length > 0) {
+            firstChoice.message.responses_output_items = rt.responsesOutputItems;
+        } else {
+            delete firstChoice.message.responses_output_items;
+        }
+        if (Array.isArray(rt.citations) && rt.citations.length > 0) {
+            firstChoice.message.citations = rt.citations;
+            responseData.citations = rt.citations;
+        } else {
+            delete firstChoice.message.citations;
+            delete responseData.citations;
+        }
+        delete responseData.candidates;
+        delete responseData.output;
+        delete responseData.message;
+        if (Array.isArray(rt.images) && rt.images.length > 0) {
+            firstChoice.message.images = rt.images.map(img => (
+                typeof img === 'string'
+                    ? { type: 'image_url', image_url: { url: img } }
+                    : img
+            ));
+        } else {
+            delete firstChoice.message.images;
+        }
+        if (typeof rt.refusal === 'string' && rt.refusal) {
+            firstChoice.message.refusal = rt.refusal;
+        } else {
+            delete firstChoice.message.refusal;
+        }
+        if (rt.stopSequence != null) {
+            firstChoice.stop_sequence = rt.stopSequence;
+        } else {
+            delete firstChoice.stop_sequence;
+        }
+        if (rt.stopDetails != null) {
+            firstChoice.stop_details = rt.stopDetails;
+        } else {
+            delete firstChoice.stop_details;
+        }
+        if (rt.nativeFinishReason != null) {
+            firstChoice.native_finish_reason = rt.nativeFinishReason;
+        } else {
+            delete firstChoice.native_finish_reason;
+        }
+        if (rt.usage) {
+            responseData.usage = rt.usage;
+        } else {
+            delete responseData.usage;
+        }
+    }
+
+    if (ptMeta.status === 'parsed') {
+        firstChoice.message.content = ptMeta.displayText ?? '';
+        firstChoice.message.tool_calls = Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [];
+        delete firstChoice.message.native_parts;
+        delete firstChoice.message.native_content_blocks;
+        delete firstChoice.message.responses_output_items;
+        delete responseData.responseContent;
+        delete responseData.content;
+        delete responseData.candidates;
+        delete responseData.output;
+        delete responseData.message;
+        firstChoice.finish_reason = 'tool_calls';
+    } else if (hasReplacedTurn) {
+        firstChoice.message.content = ptMeta.displayText ?? '';
+        delete firstChoice.message.tool_calls;
+        firstChoice.finish_reason = ptMeta.replacedTurn.finishReason ?? 'stop';
+    }
     return responseData;
 }
 
 /**
- * Detect a semantically-empty non-streaming chat-completion response.
- * Empty iff every choice has no text content AND no tool_calls, and (for
- * Claude native shape) `data.content[]` has no non-empty text block either.
- * `data.error` responses are handled upstream (`if (data.error)` in
- * `sendOpenAIRequest`) and are explicitly NOT treated as empty here.
+ * Detect a semantically-empty non-streaming chat-completion response strictly
+ * under the declared wire protocol via the shared protocol parser. Provider
+ * errors (e.g. `{error}`, Gemini `promptFeedback.blockReason`, `BLOCKLIST`/`SPII`)
+ * and protocol errors are NOT treated as retriable empties so the caller
+ * surfaces the real failure.
  * @param {any} data
+ * @param {string|null} [chatCompletionSource]
  * @returns {boolean}
  */
-function isChatCompletionResponseEmpty(data) {
+export function isChatCompletionResponseEmpty(data, chatCompletionSource = null) {
     if (!data || typeof data !== 'object') return true;
     if (data.error) return false;
+    if (Array.isArray(data) && data[0]?.error) return false;
 
-    // Claude native shape: { content: [{type:'text', text:'...'}, ...] }
-    if (Array.isArray(data.content) && data.content.length > 0) {
-        const hasText = data.content.some(p => p?.type === 'text' && typeof p.text === 'string' && p.text.length > 0);
-        const hasToolUse = data.content.some(p => p?.type === 'tool_use');
-        if (hasText || hasToolUse) return false;
+    const declaredProtocol = chatCompletionSource ? resolveWireProtocol(chatCompletionSource) : null;
+    if (!declaredProtocol) return false;
+
+    try {
+        const turn = parseCompatChatCompletionResponse(declaredProtocol, data);
+        return isParsedTurnEmpty(turn);
+    } catch {
+        // Provider errors and protocol mismatches must NOT be retried as
+        // transient empty replies.
+        return false;
     }
-
-    const choices = Array.isArray(data.choices) ? data.choices : [];
-    if (choices.length === 0) {
-        // No choices AND no Claude-shape content → empty
-        return !(Array.isArray(data.content) && data.content.length > 0);
-    }
-
-    return choices.every(choice => {
-        const msg = choice?.message ?? {};
-        const rawContent = msg.content ?? choice?.text;
-        let contentEmpty;
-        if (typeof rawContent === 'string') {
-            contentEmpty = rawContent.length === 0;
-        } else if (Array.isArray(rawContent)) {
-            contentEmpty = !rawContent.some(p => (typeof p?.text === 'string' && p.text.length > 0));
-        } else {
-            contentEmpty = !rawContent;
-        }
-        const noToolCalls = !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0;
-        return contentEmpty && noToolCalls;
-    });
 }
 
 /**
  * @typedef {object} PostChatCompletionResult
  * @property {Response} response The raw fetch Response, body unconsumed. The
  *   caller must read it through `response.json()` so instance-level wrappers
- *   installed by third-party scripts (e.g. SPreset's non-streaming tool-call
- *   consumption hook) transform the payload. The empty-response peek inside
+ *   installed by third-party scripts (non-streaming tool-call consumption
+ *   hooks, etc.) transform the payload. The empty-response peek inside
  *   the fetcher parses a clone and must never feed the caller.
+ * @property {string} requestId Correlation ID sent in the request payload and
+ *   header so WS metadata lookup survives header-stripping fetch wrappers.
  */
 
 /**
  * @param {object} requestBody
  * @param {AbortSignal?} signal
- * @param {{quietErrors?: boolean, apiPresetName?: string}} [options]
+ * @param {{quietErrors?: boolean, apiPresetName?: string, transientSessionId?: string, onPreparedRequest?: (record: { requestApi: string, payload: object }) => void}} [options]
  * @returns {Promise<PostChatCompletionResult>}
  */
-async function postChatCompletionGenerateRequest(requestBody, signal, { quietErrors = false, apiPresetName = '' } = {}) {
+async function postChatCompletionGenerateRequest(requestBody, signal, {
+    quietErrors = false,
+    apiPresetName = '',
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+} = {}) {
+    const sessionHeaders = transientSessionHeaders(transientSessionId);
+    const suppressToasts = quietErrors || Boolean(transientSessionId);
     const isStreamRequest = Boolean(requestBody?.stream);
     // Only peek body for empty-response detection when retries are enabled
     // and this is a non-stream request. Streaming responses have their own
     // consumer and must not have their body pre-read.
     const shouldDetectEmpty = !isStreamRequest && getMaxRequestRetries(apiPresetName) > 0;
 
-    const requestTimeoutMs = getRequestTimeoutMs(apiPresetName);
+    // Temporary isolated requests must not inherit configured inactivity timeouts.
+    const requestTimeoutMs = transientSessionId ? 0 : getRequestTimeoutMs(apiPresetName);
     const requestBodyWithTimeout = requestTimeoutMs > 0
         ? {
             ...requestBody,
@@ -4352,16 +4380,45 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
         }
         : requestBody;
 
+    const networkProxy = getNetworkProxy(apiPresetName);
+    const requestBodyWithProxy = networkProxy
+        ? { ...requestBodyWithTimeout, network_proxy: networkProxy }
+        : requestBodyWithTimeout;
+
+    let activeRequestId = '';
     const response = await withProfileRetry(async () => {
+        const preparedPayload = unescapeMacroBracesInRequestData(requestBodyWithProxy);
+        if (typeof onPreparedRequest === 'function') {
+            onPreparedRequest({ requestApi: 'openai', payload: JSON.parse(JSON.stringify(preparedPayload)) });
+        }
+        const existingJobId = String(preparedPayload?.luker_generation?.job_id || '').trim();
+        const correlationRequestId = existingJobId || uuidv4();
+        activeRequestId = correlationRequestId;
+        const outboundPayload = existingJobId
+            ? preparedPayload
+            : {
+                ...preparedPayload,
+                luker_generation: {
+                    ...(preparedPayload?.luker_generation || {}),
+                    job_id: correlationRequestId,
+                },
+            };
         const r = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
-            body: JSON.stringify(unescapeMacroBracesInRequestData(requestBodyWithTimeout)),
-            headers: getRequestHeaders(),
+            body: JSON.stringify(outboundPayload),
+            headers: {
+                ...getRequestHeaders(),
+                ...sessionHeaders,
+                'x-luker-request-id': correlationRequestId,
+            },
             signal,
         });
+        bindLukerResponseMeta(r, correlationRequestId);
         if (!shouldDetectEmpty || !r.ok) return r;
 
-        // Clone before reading so the caller can still consume the original body.
+        // Clone and await body completion FIRST so the WS `meta` frame (emitted
+        // right before terminal `end`) has been received before inspecting
+        // `plain_text_function_call` status. The caller still consumes `r`.
         let parsed;
         try {
             parsed = await r.clone().json();
@@ -4370,7 +4427,24 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
             return r;
         }
 
-        if (isChatCompletionResponseEmpty(parsed)) {
+        // When backend plain-text orchestration ran on this request, respect
+        // its authoritative out-of-band WS meta instead of inspecting Attempt 1's
+        // raw HTTP body (which may have been repaired by a backend retry or
+        // explicitly rejected with a parse/abort/network error).
+        const ptMeta = getLukerResponseMeta(r, correlationRequestId)?.plain_text_function_call;
+        if (ptMeta?.enabled) {
+            if (ptMeta.status === 'parsed'
+                || ptMeta.status === 'parse_failed'
+                || ptMeta.status === 'aborted'
+                || ptMeta.status === 'network_error') {
+                return r;
+            }
+            if (ptMeta.status === 'none' && ptMeta.replacedTurn && String(ptMeta.displayText || '').length > 0) {
+                return r;
+            }
+        }
+
+        if (isChatCompletionResponseEmpty(parsed, requestBody?.chat_completion_source)) {
             const err = new Error('Empty response body (no content and no tool_calls)');
             // No `err.status` and no `err.skipRetry` → withRetry treats this
             // as a retriable network-class error.
@@ -4382,7 +4456,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
         signal,
         label: 'chat-completion',
         onAttempt: (attempt, _err, _delay, maxRetries) => {
-            if (quietErrors) return;
+            if (suppressToasts) return;
             toastr.info(
                 t`Retrying request… (${attempt}/${maxRetries})`,
                 t`Request failed`,
@@ -4393,7 +4467,6 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
 
     if (!response.ok) {
         const responseBody = await response.text();
-        tryParseStreamingError(response, responseBody, { quiet: quietErrors });
         console.error(`[openai] ${response.status} from ${response.url}`, {
             status: response.status,
             statusText: response.statusText,
@@ -4401,98 +4474,14 @@ async function postChatCompletionGenerateRequest(requestBody, signal, { quietErr
             responseHeaders: Object.fromEntries(response.headers.entries()),
             body: responseBody.substring(0, 500),
         });
-        throw new Error(`Got response status ${response.status} from ${response.url}: ${responseBody.substring(0, 200)}`);
+        tryParseStreamingError(response, responseBody, { quiet: suppressToasts });
+        const message = `Got response status ${response.status} from ${response.url}: ${responseBody.substring(0, 200)}`;
+        const err = /** @type {any} */ (new Error(message));
+        err.status = response.status;
+        throw err;
     }
 
-    return { response };
-}
-
-async function attemptPlainTextFunctionCallRetry({
-    initialResponseData,
-    type,
-    requestMessages,
-    requestSettings,
-    runtimeFunctionCallContext,
-    model,
-    signal,
-    jsonSchema = null,
-    responseLength = null,
-    requestSecretId = '',
-    apiPresetName = '',
-} = {}) {
-    let currentResponseData = initialResponseData;
-    let currentInspection = inspectPlainTextFunctionCallResponse(initialResponseData, runtimeFunctionCallContext);
-    const retryConfig = getPlainTextFunctionCallRetryConfig(requestSettings);
-    const requiresToolCall = Boolean(runtimeFunctionCallContext?.requiresToolCall);
-
-    if (!retryConfig.enabled || !currentInspection.error || (!currentInspection.hasTrigger && !requiresToolCall) || retryConfig.maxAttempts <= 1) {
-        return { responseData: currentResponseData, inspection: currentInspection };
-    }
-
-    let currentMessages = structuredClone(Array.isArray(requestMessages) ? requestMessages : []);
-    for (let attempt = 1; attempt < retryConfig.maxAttempts; attempt += 1) {
-        const retryPrompt = buildFunctionCallRetryAddendum({
-            rawResponse: currentInspection.assistantTextRaw,
-            errorDetails: currentInspection.errorDetails,
-            triggerSignal: runtimeFunctionCallContext?.triggerSignal,
-            requiredFunctionName: runtimeFunctionCallContext?.requiredFunctionName,
-            plainTextMode: true,
-        });
-        const retryMessages = currentMessages.concat([
-            { role: 'assistant', content: currentInspection.assistantTextRaw },
-            { role: 'user', content: retryPrompt },
-        ]);
-
-        console.info(`[openai] Plain-text function call parsing failed, attempting retry ${attempt + 1}/${retryConfig.maxAttempts}`);
-
-        try {
-            const retrySettings = {
-                ...requestSettings,
-                stream_openai: false,
-                n: 1,
-            };
-            const { generate_data } = await createGenerationParameters(retrySettings, model, type, retryMessages, {
-                jsonSchema,
-                tools: [],
-                toolChoice: 'auto',
-                replaceTools: true,
-                responseLength,
-            });
-            let requestBody = structuredClone(generate_data);
-            if (requestSecretId) {
-                requestBody.secret_id = requestSecretId;
-            }
-
-            const { response: retryResponse } = await postChatCompletionGenerateRequest(requestBody, signal, { quietErrors: true, apiPresetName });
-            const retryData = await retryResponse.json();
-            checkQuotaError(retryData, { quiet: true });
-            checkModerationError(retryData, { quiet: true });
-
-            if (retryData.error) {
-                console.warn('[openai] Plain-text function-call retry returned an error response', retryData.error);
-                return { responseData: currentResponseData, inspection: currentInspection };
-            }
-
-            currentResponseData = retryData;
-            currentInspection = inspectPlainTextFunctionCallResponse(retryData, runtimeFunctionCallContext);
-            currentMessages = retryMessages;
-
-            if (!currentInspection.error || (!currentInspection.hasTrigger && !requiresToolCall)) {
-                return { responseData: currentResponseData, inspection: currentInspection };
-            }
-        } catch (error) {
-            // An abort is terminal. Returning the previous response here
-            // would swallow a user stop (or a request-inspector abort) and
-            // let the caller persist a reply the user already cancelled.
-            if (error?.name === 'AbortError' || signal?.aborted) {
-                throw error;
-            }
-            console.warn('[openai] Plain-text function-call retry request failed', error);
-            return { responseData: currentResponseData, inspection: currentInspection };
-        }
-    }
-
-    return { responseData: currentResponseData, inspection: currentInspection };
+    return { response, requestId: activeRequestId };
 }
 
 /**
@@ -4511,13 +4500,18 @@ async function sendOpenAIRequest(type, messages, signal, {
     replaceTools = false,
     responseLength = null,
     llmPresetName = '',
+    llmPresetOverride = null,
     apiPresetName = '',
     apiSettingsOverride = null,
     requestScope = 'chat',
     functionCallMode = 'auto',
     functionCallOptions = null,
     allowStreamingForQuiet = false,
+    transientSessionId = undefined,
+    onPreparedRequest = null,
+    promptNames = null,
 } = {}) {
+    transientSessionHeaders(transientSessionId);
     // Provide default abort signal
     if (!signal) {
         signal = new AbortController().signal;
@@ -4555,81 +4549,95 @@ async function sendOpenAIRequest(type, messages, signal, {
         }
     }
 
-    const requestSettings = getSettingsForRequest({ llmPresetName, apiPresetName, apiSettingsOverride });
+    const normalizedPreset = normalizeGenerationPresetOverrideOptions({ llmPresetName, llmPresetOverride });
+    const requestedLlmPresetName = normalizedPreset.llmPresetOverride
+        ? ''
+        : await ensureOpenAIPresetReady(normalizedPreset.llmPresetName, { signal });
+
+    const requestSettings = getSettingsForRequest({
+        llmPresetName: requestedLlmPresetName,
+        llmPresetOverride: normalizedPreset.llmPresetOverride,
+        apiPresetName,
+        apiSettingsOverride,
+    });
     const resolvedFunctionCallMode = resolveFunctionCallMode({
         requestedMode: functionCallMode,
         plainTextEnabled: Boolean(requestSettings?.function_calling_plain_text),
     });
-    const usePromptXmlFunctionCalls =
-        resolvedFunctionCallMode === 'prompt_xml'
-        || resolvedFunctionCallMode === 'prompt_json';
-    const normalizedTools = Array.isArray(tools) ? tools : [];
-    const normalizedToolChoice = toolChoice ?? 'auto';
+    const usePromptXmlFunctionCalls = resolvedFunctionCallMode === 'prompt_xml';
     const modeOptions = functionCallOptions && typeof functionCallOptions === 'object' ? functionCallOptions : {};
-    let requestMessages = Array.isArray(messages)
-        ? messages.map(message => ({ ...message }))
-        : messages;
-    let effectiveTools = tools;
-    let effectiveToolChoice = toolChoice;
-    let effectiveReplaceTools = replaceTools;
-    let runtimeFunctionCallContext = null;
-
-    if (usePromptXmlFunctionCalls && normalizedTools.length > 0) {
-        const triggerSignal = String(modeOptions.triggerSignal || generateRandomTriggerSignal()).trim();
-        if (Array.isArray(requestMessages)) {
-            requestMessages = normalizeToolMessagesForPlainTextFunctionCalling(requestMessages, { triggerSignal });
-        }
-
-        const protocolStyle = modeOptions.protocolStyle === TOOL_PROTOCOL_STYLE.TABLE
-            ? TOOL_PROTOCOL_STYLE.TABLE
-            : TOOL_PROTOCOL_STYLE.JSON_SCHEMA;
-        const requiredFunctionName = String(
-            modeOptions.requiredFunctionName
-            || normalizedToolChoice?.function?.name
-            || normalizedToolChoice?.name
-            || '',
-        ).trim();
-        const requiresToolCall = isToolCallMandatory({
-            toolChoice: normalizedToolChoice,
-            requiredFunctionName,
-        });
-
-        requestMessages = mergeSystemAddendumIntoPromptMessages(
-            requestMessages,
-            buildPlainTextToolProtocolMessage(normalizedTools, {
-                requiredFunctionName,
-                style: protocolStyle,
-                triggerSignal,
-                toolChoice: normalizedToolChoice,
-            }),
-        );
-
-        effectiveTools = [];
-        effectiveToolChoice = 'auto';
-        effectiveReplaceTools = true;
-        runtimeFunctionCallContext = {
-            triggerSignal,
-            tools: normalizedTools,
-            requiredFunctionName,
-            requiresToolCall,
-        };
-    }
 
     const model = getChatCompletionModel(requestSettings);
-    const { generate_data, stream, canMultiSwipe } = await createGenerationParameters(requestSettings, model, type, requestMessages, {
+    const { generate_data, stream, canMultiSwipe } = await createGenerationParameters(requestSettings, model, type, messages, {
         jsonSchema,
-        tools: effectiveTools,
-        toolChoice: effectiveToolChoice,
-        replaceTools: effectiveReplaceTools,
+        tools,
+        toolChoice,
+        replaceTools,
         responseLength,
         allowStreamingForQuiet,
+        promptNames,
+        plainTextFunctionCalling: usePromptXmlFunctionCalls,
     });
+    const stickyRequestImages = Boolean(generate_data.request_images);
+    const stickyWebSearch = Boolean(generate_data.enable_web_search);
     const shouldRunChatCompletionHooks = requestScope !== 'extension_internal';
     if (shouldRunChatCompletionHooks) {
         await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
     }
 
     let requestBody = structuredClone(generate_data);
+    // Delegate plain-text function-calling orchestration (trigger generation,
+    // prompt injection, tool history normalization, parsing, validation, and
+    // configured format-correction retries) entirely to the backend runner via
+    // the internal `luker_plain_text_tools` envelope (stripped before upstream).
+    const plainTextActive = usePromptXmlFunctionCalls && Array.isArray(requestBody.tools) && requestBody.tools.length > 0;
+    // Re-reconcile sticky UI toggles after CHAT_COMPLETION_SETTINGS_READY hooks
+    // in case a hook injected native function tools or overrode the model/source.
+    reconcileGeminiStickyToggles(requestBody, {
+        plainTextTools: plainTextActive,
+        reconcileRequestImages: stickyRequestImages,
+        reconcileWebSearch: stickyWebSearch,
+    });
+    const replyPreview = resolveStreamingToolReplyTarget({
+        requestBody,
+        requestSettings,
+        registeredTools: ToolManager.getStreamingPreviewTargets(),
+        shouldRunChatCompletionHooks,
+        stream,
+    });
+    if (replyPreview) {
+        requestBody.luker_streaming_tool_reply = {
+            name: replyPreview.name,
+            argument: replyPreview.argument,
+        };
+    } else {
+        delete requestBody.luker_streaming_tool_reply;
+    }
+    if (plainTextActive) {
+        const protocolStyle = modeOptions.protocolStyle === TOOL_PROTOCOL_STYLE.TABLE
+            ? TOOL_PROTOCOL_STYLE.TABLE
+            : TOOL_PROTOCOL_STYLE.JSON_SCHEMA;
+        const requiredFunctionName = String(
+            modeOptions.requiredFunctionName
+            || requestBody.tool_choice?.function?.name
+            || requestBody.tool_choice?.name
+            || '',
+        ).trim();
+        const explicitTrigger = typeof modeOptions.triggerSignal === 'string'
+            ? modeOptions.triggerSignal.trim()
+            : '';
+        requestBody.luker_plain_text_tools = {
+            mode: resolvedFunctionCallMode,
+            tools: structuredClone(requestBody.tools),
+            toolChoice: requestBody.tool_choice !== undefined ? structuredClone(requestBody.tool_choice) : 'auto',
+            protocolStyle,
+            requiredFunctionName,
+            ...(explicitTrigger ? { triggerSignal: explicitTrigger } : {}),
+            retry: getPlainTextFunctionCallRetryConfig(requestSettings),
+        };
+        delete requestBody.tools;
+        delete requestBody.tool_choice;
+    }
     const requestSecretId = String(
         apiSettingsOverride?.secret_id
         || apiSettingsOverride?.['secret-id']
@@ -4639,13 +4647,15 @@ async function sendOpenAIRequest(type, messages, signal, {
     if (requestSecretId) {
         requestBody.secret_id = requestSecretId;
     }
-    const shouldTrackLukerGenerationState = shouldUseLukerServerPersistence(type, requestSettings.chat_completion_source);
+    const shouldTrackLukerGenerationState = !transientSessionId && main_api === 'openai' && shouldUseLukerServerPersistence(type, requestSettings.chat_completion_source);
+    let trackedGenerationToken = 0;
+    let trackedGenerationId = '';
     if (shouldTrackLukerGenerationState) {
-        lastOpenAIReplyPersistedByServer = false;
-        lastOpenAIGenerationId = '';
+        trackedGenerationToken = openAiLukerMetaTracker.beginGeneration();
         const persistTarget = buildLukerPersistTarget();
         if (persistTarget) {
             const generationId = uuidv4();
+            trackedGenerationId = generationId;
             requestBody = {
                 ...requestBody,
                 luker_generation: {
@@ -4653,7 +4663,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     persist_target: persistTarget,
                 },
             };
-            lastOpenAIGenerationId = generationId;
+            openAiLukerMetaTracker.setGenerationId(generationId);
             logOpenAILukerPersistenceDebug('request_init', {
                 type,
                 generation_id: generationId,
@@ -4661,379 +4671,502 @@ async function sendOpenAIRequest(type, messages, signal, {
             });
         }
     }
-    const { response } = await postChatCompletionGenerateRequest(requestBody, signal, { apiPresetName });
-    const generationIdHeader = response.headers.get('x-luker-generation-id');
-    if (shouldTrackLukerGenerationState && generationIdHeader) {
-        lastOpenAIGenerationId = generationIdHeader;
-        logOpenAILukerPersistenceDebug('response_header_meta', {
-            generation_id: generationIdHeader,
-        });
+    const { response, requestId: responseRequestId } = await postChatCompletionGenerateRequest(requestBody, signal, {
+        apiPresetName,
+        transientSessionId,
+        onPreparedRequest,
+    });
+    const { cleanup: cleanupGenerationMeta } = openAiLukerMetaTracker.attachResponse({
+        response,
+        expectedEpoch: trackedGenerationToken,
+        expectedGenerationId: trackedGenerationId,
+        signal,
+        shouldTrack: shouldTrackLukerGenerationState,
+        isApiActive: () => main_api === 'openai',
+        metaEventName: stream ? 'stream_meta' : 'response_meta',
+    });
+
+    const effectiveChatCompletionSource = requestBody?.chat_completion_source || requestSettings.chat_completion_source;
+    const responseContentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+
+    if (stream && responseContentType.includes('application/json')) {
+        // Server or custom_include_body downgraded a streaming request to a
+        // non-streaming JSON body (e.g., providers without streaming tool support),
+        // or returned an HTTP 200 JSON error payload. Parse it cleanly instead of
+        // feeding JSON into EventSourceStream.
+        const showThoughts = Boolean(requestSettings.show_thoughts ?? oai_settings.show_thoughts);
+        return async function* streamJsonFallback() {
+            try {
+                let data = await response.json();
+                checkQuotaError(data);
+                checkModerationError(data);
+                if (data?.error) {
+                    const message = getChatCompletionErrorMessage(data, response);
+                    toastr.error(message, t`API returned an error`);
+                    throw new Error(message);
+                }
+                const declaredProtocol = resolveWireProtocol(effectiveChatCompletionSource);
+                let turn = null;
+                if (declaredProtocol) {
+                    const alreadyNormalized = declaredProtocol !== 'openai-chat' && Array.isArray(data?.choices) && data.choices.length > 0;
+                    try {
+                        turn = parseCompatChatCompletionResponse(declaredProtocol, data);
+                        data = alreadyNormalized ? data : parsedTurnToChatCompletion(turn, data);
+                    } catch (err) {
+                        if (err instanceof ProtocolParseError) {
+                            toastr.error(err.message, t`API returned an error`);
+                        }
+                        throw err;
+                    }
+                }
+                if (plainTextActive) {
+                    const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
+                    try {
+                        data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
+                        if (ptMeta?.enabled && (ptMeta.status === 'parsed' || (ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object'))) {
+                            // Attempt-1 parsed turn is now superseded by authoritative
+                            // post-PTFC / retry fields in `data`; do not let fallbacks
+                            // below resurrect deleted Attempt-1 metadata.
+                            turn = null;
+                        }
+                    } catch (err) {
+                        if (err?.name !== 'AbortError') {
+                            toastr.error(err?.message || String(err), t`API returned an error`);
+                        }
+                        throw err;
+                    }
+                }
+                const choice = data?.choices?.[0];
+                const msg = choice?.message || {};
+                const images = Array.isArray(msg.images)
+                    ? msg.images.map(img => (typeof img === 'string' ? img : img?.image_url?.url)).filter(isDataURL)
+                    : (Array.isArray(turn?.images) ? turn.images.filter(isDataURL) : []);
+                const swipes = Array.isArray(data?.choices)
+                    ? data.choices.slice(1).map(c => String(c?.message?.content ?? c?.text ?? ''))
+                    : [];
+                const toolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0 ? [msg.tool_calls] : [];
+                const state = {
+                    reasoning: showThoughts ? String(msg.reasoning_content ?? msg.reasoning ?? turn?.reasoning ?? '') : '',
+                    images,
+                    signature: String(msg.signature ?? turn?.signature ?? ''),
+                    reasoningBlocks: Array.isArray(msg.reasoning_blocks) ? msg.reasoning_blocks : (Array.isArray(turn?.reasoningBlocks) ? turn.reasoningBlocks : []),
+                    reasoningDetails: Array.isArray(msg.reasoning_details) ? msg.reasoning_details : (Array.isArray(turn?.reasoningDetails) ? turn.reasoningDetails : []),
+                    toolSignatures: {},
+                    nativeParts: Array.isArray(msg.native_parts) ? msg.native_parts : (Array.isArray(turn?.nativeParts) ? turn.nativeParts : []),
+                    nativeContentBlocks: Array.isArray(msg.native_content_blocks) ? msg.native_content_blocks : (Array.isArray(turn?.nativeContentBlocks) ? turn.nativeContentBlocks : []),
+                    responsesOutputItems: Array.isArray(msg.responses_output_items) ? msg.responses_output_items : (Array.isArray(turn?.responsesOutputItems) ? turn.responsesOutputItems : null),
+                    citations: Array.isArray(msg.citations) ? msg.citations : (Array.isArray(turn?.citations) ? turn.citations : []),
+                    refusal: String(msg.refusal ?? turn?.refusal ?? ''),
+                    usage: data?.usage ?? turn?.usage ?? null,
+                    finishReason: choice?.finish_reason ?? turn?.finishReason ?? null,
+                    nativeFinishReason: choice?.native_finish_reason ?? turn?.nativeFinishReason ?? null,
+                    stopSequence: choice?.stop_sequence ?? turn?.stopSequence ?? null,
+                    stopDetails: choice?.stop_details ?? turn?.stopDetails ?? null,
+                };
+                setLastUsage(state.usage);
+                yield {
+                    text: String(msg.content ?? turn?.text ?? ''),
+                    swipes,
+                    logprobs: parseChatCompletionLogprobs(data),
+                    toolCalls,
+                    state,
+                };
+            } finally {
+                cleanupGenerationMeta();
+            }
+        };
     }
 
     if (stream) {
-        const eventStream = getEventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
-        const responsesAdapter = requestSettings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES
-            ? createResponsesEventAdapter()
-            : null;
+        let eventStream;
+        let reader;
+        let streamParser;
+        try {
+            eventStream = getEventSourceStream();
+            response.body.pipeThrough(eventStream);
+            reader = eventStream.readable.getReader();
+            streamParser = createProtocolStreamParser(effectiveChatCompletionSource);
+        } catch (error) {
+            cleanupGenerationMeta();
+            throw error;
+        }
+        const showThoughts = Boolean(requestSettings.show_thoughts ?? oai_settings.show_thoughts);
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const toolCalls = [];
-            const state = { reasoning: '', images: [], signature: '', toolSignatures: {}, reasoningBlocks: [], reasoningDetails: [], usage: null, finishReason: null };
-            const plainTextToolCallDetector = runtimeFunctionCallContext
-                ? new PlainTextFunctionCallStreamDetector({ triggerSignal: runtimeFunctionCallContext.triggerSignal })
-                : null;
-            let plainTextToolCallFinalized = false;
-            const finalizePlainTextToolCalls = async () => {
-                if (!plainTextToolCallDetector || plainTextToolCallFinalized) {
-                    return false;
-                }
-
-                plainTextToolCallFinalized = true;
-                const finalState = plainTextToolCallDetector.finalize();
-                const requiresToolCall = Boolean(runtimeFunctionCallContext?.requiresToolCall);
+            let previewSuperseded = false;
+            const state = {
+                reasoning: '',
+                images: [],
+                signature: '',
+                reasoningBlocks: [],
+                reasoningDetails: [],
+                toolSignatures: {},
+                nativeParts: [],
+                nativeContentBlocks: [],
+                responsesOutputItems: null,
+                citations: [],
+                refusal: '',
+                usage: null,
+                finishReason: null,
+                nativeFinishReason: null,
+                stopSequence: null,
+                stopDetails: null,
+            };
+            const syncToolSignaturesFromTurn = (turn) => {
+                if (!turn || typeof turn !== 'object') return false;
                 let changed = false;
-
-                if (finalState.displayDelta) {
-                    text += finalState.displayDelta;
-                    changed = true;
-                }
-
-                if (finalState.detected || requiresToolCall) {
-                    try {
-                        const retryOutcome = await attemptPlainTextFunctionCallRetry({
-                            initialResponseData: finalState.rawText,
-                            type,
-                            requestMessages,
-                            requestSettings,
-                            runtimeFunctionCallContext,
-                            model,
-                            signal,
-                            jsonSchema,
-                            responseLength,
-                            requestSecretId,
-                            apiPresetName,
-                        });
-                        const inspection = retryOutcome.inspection;
-                        if (inspection.error) {
-                            throw inspection.error;
-                        }
-
-                        text = inspection.assistantTextDisplay;
-                        toolCalls[0] = inspection.parsedCalls.map((call) => ({
-                            id: String(call?.id || `call_${uuidv4().replaceAll('-', '')}`),
-                            type: 'function',
-                            function: {
-                                name: String(call?.name || ''),
-                                arguments: JSON.stringify(call?.args ?? {}),
-                            },
-                        }));
-                        changed = true;
-                    } catch (error) {
-                        // Abort is terminal even when the caller did not
-                        // require a tool call. Swallowing it here would let
-                        // the partial reply be treated as a successful turn.
-                        if (error?.name === 'AbortError' || signal?.aborted) {
-                            throw error;
-                        }
-                        console.warn('[openai] Failed to parse plain-text function calls from streaming response', error);
-                        if (requiresToolCall) {
-                            throw error;
-                        }
-                        if (finalState.hiddenText) {
-                            text += finalState.hiddenText;
+                if (Array.isArray(turn.reasoningDetails)) {
+                    for (const detail of turn.reasoningDetails) {
+                        if (detail?.type === 'reasoning.encrypted'
+                            && typeof detail.data === 'string' && detail.data
+                            && typeof detail.id === 'string' && /^(tool_|call_)/.test(detail.id)
+                            && state.toolSignatures[detail.id] !== detail.data) {
+                            state.toolSignatures[detail.id] = detail.data;
                             changed = true;
                         }
                     }
                 }
-
+                if (Array.isArray(turn.toolCalls)) {
+                    for (const tc of turn.toolCalls) {
+                        if (typeof tc?.id === 'string' && tc.id
+                            && typeof tc?.signature === 'string' && tc.signature
+                            && state.toolSignatures[tc.id] !== tc.signature) {
+                            state.toolSignatures[tc.id] = tc.signature;
+                            changed = true;
+                        }
+                    }
+                }
                 return changed;
             };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    if (await finalizePlainTextToolCalls()) {
-                        yield { text, swipes: swipes, logprobs: null, toolCalls: toolCalls, state: state };
-                    }
-                    setLastUsage(state.usage);
-                    return;
+            const applyReplacedTurnIntoState = (rt) => {
+                state.reasoning = (showThoughts && typeof rt.reasoning === 'string') ? rt.reasoning : '';
+                state.images = Array.isArray(rt.images) ? rt.images.filter(isDataURL) : [];
+                state.signature = rt.signature || '';
+                state.reasoningBlocks = Array.isArray(rt.reasoningBlocks) ? rt.reasoningBlocks : [];
+                state.reasoningDetails = Array.isArray(rt.reasoningDetails) ? rt.reasoningDetails : [];
+                state.toolSignatures = {};
+                syncToolSignaturesFromTurn(rt);
+                state.nativeParts = Array.isArray(rt.nativeParts) ? rt.nativeParts : [];
+                state.nativeContentBlocks = Array.isArray(rt.nativeContentBlocks) ? rt.nativeContentBlocks : [];
+                state.responsesOutputItems = Array.isArray(rt.responsesOutputItems) && rt.responsesOutputItems.length > 0
+                    ? rt.responsesOutputItems
+                    : null;
+                state.citations = Array.isArray(rt.citations) ? rt.citations : [];
+                state.refusal = rt.refusal || '';
+                state.usage = rt.usage || null;
+                state.finishReason = rt.finishReason || null;
+                state.nativeFinishReason = rt.nativeFinishReason || null;
+                state.stopSequence = rt.stopSequence || null;
+                state.stopDetails = rt.stopDetails || null;
+                swipes.length = 0;
+                toolCalls.length = 0;
+                if (Array.isArray(rt.toolCalls) && rt.toolCalls.length > 0) {
+                    toolCalls[0] = rt.toolCalls;
                 }
-                const rawData = value.data;
-                if (rawData === '[DONE]') {
-                    if (await finalizePlainTextToolCalls()) {
-                        yield { text, swipes: swipes, logprobs: null, toolCalls: toolCalls, state: state };
+            };
+            // Display-only masking using the backend-owned trigger signal
+            // delivered out-of-band on WS `meta` so raw call markup never
+            // flashes into the chat bubble while streaming. Parsing, validation,
+            // and retries run exclusively on the backend.
+            let streamDisplayMask = null;
+            let latestPlainTextMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
+            const ensureDisplayMask = (ptMeta) => {
+                if (ptMeta && typeof ptMeta === 'object') {
+                    latestPlainTextMeta = ptMeta;
+                    if (!streamDisplayMask && typeof ptMeta.triggerSignal === 'string' && ptMeta.triggerSignal) {
+                        streamDisplayMask = new PlainTextFunctionCallStreamDetector({
+                            triggerSignal: ptMeta.triggerSignal,
+                        });
                     }
-                    continue;
                 }
-                tryParseStreamingError(response, rawData);
-                let parsed = JSON.parse(rawData);
-                if (parsed?.luker && typeof parsed.luker === 'object') {
-                    if (shouldTrackLukerGenerationState) {
-                        const logPayload = {};
-                        if (typeof parsed.luker.generation_id === 'string' && parsed.luker.generation_id) {
-                            lastOpenAIGenerationId = parsed.luker.generation_id;
-                            logPayload.generation_id = parsed.luker.generation_id;
+            };
+            ensureDisplayMask(latestPlainTextMeta);
+            const unsubscribePlainTextMeta = plainTextActive
+                ? onLukerResponseMeta(response, (meta) => {
+                    if (meta?.plain_text_function_call) {
+                        ensureDisplayMask(meta.plain_text_function_call);
+                    }
+                }, responseRequestId)
+                : () => {};
+
+            let plainTextToolCallFinalized = false;
+            const finalizePlainTextToolCalls = () => {
+                if (!plainTextActive || plainTextToolCallFinalized) {
+                    return false;
+                }
+                plainTextToolCallFinalized = true;
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || latestPlainTextMeta;
+                if (!ptMeta?.enabled || ptMeta.status === 'pending') {
+                    throw new Error('Plain-text function call evaluation metadata was missing or incomplete.');
+                }
+                if (ptMeta.status === 'aborted') {
+                    throw new DOMException(ptMeta.error || 'Aborted', 'AbortError');
+                }
+                if (ptMeta.status === 'parse_failed' || ptMeta.status === 'network_error') {
+                    // Never splice broken call syntax into visible assistant text.
+                    throw new Error(ptMeta.error || 'Plain-text function call parsing failed.');
+                }
+                const hasReplacedTurn = Boolean(ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object');
+                if (ptMeta.status === 'parsed') {
+                    if (hasReplacedTurn) {
+                        previewSuperseded = true;
+                        applyReplacedTurnIntoState(ptMeta.replacedTurn);
+                    }
+                    state.nativeParts = [];
+                    state.nativeContentBlocks = [];
+                    state.responsesOutputItems = null;
+                    text = ptMeta.displayText ?? '';
+                    toolCalls[0] = Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [];
+                    state.finishReason = 'tool_calls';
+                    return true;
+                }
+                // Normal prose (`status === 'none'`): if a backend retry replaced
+                // Attempt 1 with prose, apply the retry turn completely without
+                // flushing Attempt 1's display mask buffer.
+                if (hasReplacedTurn) {
+                    previewSuperseded = true;
+                    applyReplacedTurnIntoState(ptMeta.replacedTurn);
+                    text = ptMeta.displayText ?? '';
+                    toolCalls.length = 0;
+                    return true;
+                }
+                let changed = false;
+                if (streamDisplayMask) {
+                    const tail = streamDisplayMask.finalize();
+                    if (tail.displayDelta) {
+                        text += tail.displayDelta;
+                        changed = true;
+                    }
+                }
+                if (typeof ptMeta.displayText === 'string' && ptMeta.displayText !== text) {
+                    text = ptMeta.displayText;
+                    changed = true;
+                }
+                return changed;
+            };
+            const syncTurnIntoState = (turn) => syncParsedTurnIntoStreamState(state, toolCalls, turn);
+            const getToolCallPreview = () => {
+                if (!replyPreview || previewSuperseded) {
+                    return undefined;
+                }
+                if (plainTextActive) {
+                    return streamDisplayMask?.getToolCallPreview?.(replyPreview.name, replyPreview.argument) || '';
+                }
+                return streamParser.getToolCallPreview?.(replyPreview.name, replyPreview.argument) || '';
+            };
+            let sawDirectText = false;
+            let sawAnyFrame = false;
+            let finishedNormally = false;
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        if (!signal?.aborted) {
+                            const invalidSse = eventStream.getInvalidDiagnostic?.();
+                            if (!sawAnyFrame && invalidSse) {
+                                const sseErr = new ProtocolParseError({
+                                    protocol: streamParser.protocol,
+                                    stage: 'sse',
+                                    location: 'stream',
+                                    message: 'Expected text/event-stream SSE frames, received non-SSE response body.',
+                                    rawDiagnostic: invalidSse,
+                                });
+                                toastr.error(sseErr.message, t`API returned an error`);
+                                throw sseErr;
+                            }
+                            let finalTurn;
+                            try {
+                                finalTurn = streamParser.finish();
+                            } catch (err) {
+                                if (err instanceof ProtocolParseError && err.stage === 'eof') {
+                                    const snap = streamParser.getSnapshot();
+                                    if (!isParsedTurnEmpty(snap) || text.length > 0) {
+                                        console.warn('[openai] Stream closed without terminal marker; preserving received content:', err.message);
+                                        finalTurn = snap;
+                                    } else {
+                                        toastr.error(err.message, t`API returned an error`);
+                                        throw err;
+                                    }
+                                } else {
+                                    if (err?.name !== 'AbortError') {
+                                        toastr.error(err?.message || String(err), t`API returned an error`);
+                                    }
+                                    throw err;
+                                }
+                            }
+                            const stateUpdated = syncTurnIntoState(finalTurn);
+                            let ptUpdated = false;
+                            try {
+                                ptUpdated = finalizePlainTextToolCalls();
+                            } catch (err) {
+                                if (err?.name !== 'AbortError') {
+                                    toastr.error(err?.message || String(err), t`API returned an error`);
+                                }
+                                throw err;
+                            }
+                            if (stateUpdated || ptUpdated) {
+                                yield { text, toolCallPreview: getToolCallPreview(), swipes: swipes, logprobs: null, toolCalls: toolCalls, state: state };
+                            }
+                        } else {
+                            syncTurnIntoState(streamParser.getSnapshot());
                         }
-                        if (typeof parsed.luker.persisted === 'boolean') {
-                            lastOpenAIReplyPersistedByServer = parsed.luker.persisted;
-                            logPayload.persisted = parsed.luker.persisted;
+                        setLastUsage(state.usage);
+                        finishedNormally = true;
+                        return;
+                    }
+                    sawAnyFrame = true;
+                    const rawData = value.data;
+                    if (rawData === '[DONE]') {
+                        streamParser.feedFrame('[DONE]');
+                        continue;
+                    }
+
+                    let frameDelta;
+                    try {
+                        frameDelta = streamParser.feedFrame(rawData, getSseEventName(value));
+                    } catch (err) {
+                        if (err instanceof ProtocolParseError && err.stage === 'provider_error') {
+                            tryParseStreamingError(response, rawData);
+                            toastr.error(err.message, t`API returned an error`);
+                        } else if (err instanceof ProtocolParseError) {
+                            toastr.error(err.message, t`API returned an error`);
                         }
-                        if (Object.keys(logPayload).length > 0) {
-                            logOpenAILukerPersistenceDebug('stream_meta', logPayload);
+                        throw err;
+                    }
+
+                    if (showThoughts && frameDelta.reasoningDelta) {
+                        state.reasoning += frameDelta.reasoningDelta;
+                    }
+                    if (Array.isArray(frameDelta.imagesDelta) && frameDelta.imagesDelta.length > 0) {
+                        state.images.push(...frameDelta.imagesDelta.filter(isDataURL));
+                    }
+                    if (canMultiSwipe && frameDelta.choiceTextDeltas) {
+                        for (const [choiceIndexKey, deltaStr] of Object.entries(frameDelta.choiceTextDeltas)) {
+                            const swipeIndex = Number(choiceIndexKey) - 1;
+                            if (swipeIndex >= 0 && deltaStr) {
+                                swipes[swipeIndex] = (swipes[swipeIndex] || '') + deltaStr;
+                            }
                         }
                     }
-                    continue;
-                }
-
-                if (responsesAdapter) {
-                    parsed = responsesAdapter(parsed);
-                    if (!parsed) continue;
-                }
-
-                if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
-                    const swipeIndex = parsed.choices[0].index - 1;
-                    // FIXME: state.reasoning should be an array to support multi-swipe
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { chatCompletionSource: requestSettings.chat_completion_source, overrideShowThoughts: false });
-                } else {
-                    const replyDelta = getStreamingReply(parsed, state, { chatCompletionSource: requestSettings.chat_completion_source });
-                    if (plainTextToolCallDetector) {
-                        const processed = plainTextToolCallDetector.processTextDelta(replyDelta);
-                        text += processed.displayDelta;
-                    } else {
-                        text += replyDelta;
+                    if (frameDelta.textDelta) {
+                        sawDirectText = true;
+                        if (streamDisplayMask) {
+                            const processed = streamDisplayMask.processTextDelta(frameDelta.textDelta);
+                            text += processed.displayDelta;
+                        } else {
+                            text += frameDelta.textDelta;
+                        }
+                    } else if (!sawDirectText && frameDelta.refusalDelta) {
+                        if (streamDisplayMask) {
+                            const processed = streamDisplayMask.processTextDelta(frameDelta.refusalDelta);
+                            text += processed.displayDelta;
+                        } else {
+                            text += frameDelta.refusalDelta;
+                        }
                     }
-                }
-
-                ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures, { force: normalizedTools.length > 0 });
-
-                const usageDelta = extractStreamingUsage(parsed, requestSettings.chat_completion_source);
-                if (usageDelta) {
-                    state.usage = mergeStreamingUsage(state.usage, usageDelta);
-                }
-
-                // Per-source terminal-frame finish/stop reason extraction.
-                // Server-side non-streaming normalizers
-                // (src/endpoints/backends/chat-completions.js) rewrite Claude
-                // stop_reason / Gemini finishReason / Cohere finish_reason into
-                // OAI finish_reason before returning, but streaming SSE frames
-                // pass through unchanged (see
-                // src/luker-dispatch/providers/chat-completions/claude.js:346-347
-                // for the Claude pipe-through). So this loop must locate the
-                // provider-native field AND remap to OAI vocabulary
-                // (stop/length/content_filter/tool_calls) so consumers stay
-                // symmetric with the non-streaming path.
-                //
-                // Fields checked (in priority order):
-                //   Claude:  event.type === 'message_delta' → delta.stop_reason
-                //            (also read message_start.message.stop_reason as a
-                //            defensive fallback for providers that surface it
-                //            early)
-                //   Gemini:  candidates[0].finishReason on the terminal frame
-                //   OAI/others: choices[0].finish_reason or delta.finish_reason
-                //   Cohere:  message-end event with delta.finish_reason
-                const src = String(requestSettings.chat_completion_source || '').toLowerCase();
-                let rawFinish = null;
-                if (src === 'claude') {
-                    // Anthropic Messages API SSE spec: the terminal event is
-                    // `message_delta` with { delta: { stop_reason, ... }, usage }.
-                    if (parsed?.type === 'message_delta' && parsed?.delta?.stop_reason) {
-                        rawFinish = parsed.delta.stop_reason;
-                    } else if (parsed?.type === 'message_start' && parsed?.message?.stop_reason) {
-                        rawFinish = parsed.message.stop_reason;
+                    if (frameDelta.usageDelta) {
+                        state.usage = frameDelta.usageDelta;
                     }
-                } else if (src === 'makersuite' || src === 'google_ai_studio' || src === 'vertexai') {
-                    // Google generateContent SSE: each frame is a full candidate object
-                    // with `finishReason` populated only on the terminal chunk.
-                    const cand = Array.isArray(parsed?.candidates) ? parsed.candidates[0] : null;
-                    if (cand?.finishReason) rawFinish = cand.finishReason;
-                } else {
-                    // OpenAI-native / OpenRouter / DeepSeek / xAI / Cohere v2:
-                    // finish_reason on choices[0] (or under delta for Cohere).
-                    rawFinish = parsed?.choices?.[0]?.finish_reason
-                        ?? parsed?.choices?.[0]?.delta?.finish_reason
-                        ?? parsed?.delta?.finish_reason
-                        ?? null;
-                }
-                const normalized = normalizeStreamingFinishReason(src, rawFinish);
-                if (normalized) {
-                    state.finishReason = normalized;
-                }
+                    if (frameDelta.hasMetadataUpdate) {
+                        syncTurnIntoState(streamParser.getSnapshot());
+                    }
 
-                yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
+                    yield {
+                        text,
+                        toolCallPreview: getToolCallPreview(),
+                        swipes: swipes,
+                        logprobs: frameDelta.logprobsPayload ? parseChatCompletionLogprobs(frameDelta.logprobsPayload) : null,
+                        toolCalls: toolCalls,
+                        state: state,
+                    };
+                }
+            } finally {
+                cleanupGenerationMeta();
+                unsubscribePlainTextMeta();
+                if (!finishedNormally) {
+                    try { await reader.cancel(); } catch { /* ignore cancel failure */ }
+                }
+                try { reader.releaseLock(); } catch { /* already released */ }
             }
         };
     } else {
-        if (shouldTrackLukerGenerationState) {
-            lastOpenAIReplyPersistedByServer = response.headers.get('x-luker-server-persisted') === '1';
-            logOpenAILukerPersistenceDebug('response_header_meta', {
-                generation_id: generationIdHeader || lastOpenAIGenerationId || '',
-                persisted: lastOpenAIReplyPersistedByServer,
-            });
-        }
-        // Read through the response instance's own json(): third-party hooks
-        // (e.g. SPreset's non-streaming tool-call consumption) patch it to
-        // transform the payload before ST sees it. The retry empty-body peek
-        // must not short-circuit this — its clone-based parse bypasses those
-        // instance patches.
-        let data = await response.json();
+        try {
+            // Read through the response instance's own json(): third-party hooks
+            // (non-streaming tool-call consumption, etc.) patch it to observe or
+            // transform the native upstream payload before Luker parses it. The
+            // retry empty-body peek must not short-circuit this — its clone-based
+            // parse bypasses those instance patches.
+            let data = await response.json();
 
-        if (requestSettings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES && !data.error) {
-            data = responsesResultToChatCompletion(data);
-        }
+            checkQuotaError(data);
+            checkModerationError(data);
 
-        checkQuotaError(data);
-        checkModerationError(data);
-
-        if (data.error) {
-            const message = getChatCompletionErrorMessage(data, response);
-            toastr.error(message, t`API returned an error`);
-            throw new Error(message);
-        }
-
-        if (runtimeFunctionCallContext) {
-            const retryOutcome = await attemptPlainTextFunctionCallRetry({
-                initialResponseData: data,
-                type,
-                requestMessages,
-                requestSettings,
-                runtimeFunctionCallContext,
-                model,
-                signal,
-                jsonSchema,
-                responseLength,
-                requestSecretId,
-                apiPresetName,
-            });
-            data = retryOutcome.responseData;
-            const inspection = retryOutcome.inspection;
-
-            if (inspection.error && (inspection.hasTrigger || runtimeFunctionCallContext?.requiresToolCall)) {
-                throw inspection.error;
+            if (data?.error) {
+                const message = getChatCompletionErrorMessage(data, response);
+                toastr.error(message, t`API returned an error`);
+                throw new Error(message);
             }
 
-            applyParsedPlainTextToolCallsToResponse(data, inspection);
-        }
+            const declaredProtocol = resolveWireProtocol(effectiveChatCompletionSource);
+            if (declaredProtocol) {
+                const alreadyNormalized = declaredProtocol !== 'openai-chat' && Array.isArray(data?.choices) && data.choices.length > 0;
+                try {
+                    const turn = parseCompatChatCompletionResponse(declaredProtocol, data);
+                    if (!alreadyNormalized) {
+                        data = parsedTurnToChatCompletion(turn, data);
+                    }
+                } catch (err) {
+                    if (err instanceof ProtocolParseError) {
+                        toastr.error(err.message, t`API returned an error`);
+                    }
+                    throw err;
+                }
+            }
 
-        if (type !== 'quiet') {
-            const logprobs = parseChatCompletionLogprobs(data);
-            // Delay is required to allow the active message to be updated to
-            // the one we are generating (happens right after sendOpenAIRequest)
-            delay(1).then(() => saveLogprobsForActiveMessage(logprobs, null));
-        }
+            if (plainTextActive) {
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
+                try {
+                    data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
+                } catch (err) {
+                    if (err?.name !== 'AbortError') {
+                        toastr.error(err?.message || String(err), t`API returned an error`);
+                    }
+                    throw err;
+                }
+            }
 
-        setLastUsage(data?.usage);
-        return data;
+            if (type !== 'quiet') {
+                const logprobs = parseChatCompletionLogprobs(data);
+                // Delay is required to allow the active message to be updated to
+                // the one we are generating (happens right after sendOpenAIRequest)
+                delay(1).then(() => saveLogprobsForActiveMessage(logprobs, null));
+            }
+
+            setLastUsage(data?.usage);
+            return data;
+        } finally {
+            cleanupGenerationMeta();
+        }
     }
 }
 
 /**
- * Extracts the reply from the response data from a chat completions-like source
+ * Extracts the reply from the response data from a chat completions-like source.
+ * Preserved as a public SillyTavern-compatible module export for external consumers.
  * @param {object} data Response data from the chat completions-like source
- * @param {object} state Additional state to keep track of
+ * @param {object} [state] Additional state to keep track of
  * @param {object} [options] Additional options
  * @param {string?} [options.chatCompletionSource] Chat completion source
  * @param {boolean?} [options.overrideShowThoughts] Override show thoughts
  * @returns {string} The reply extracted from the response data
  */
-export function getStreamingReply(data, state, { chatCompletionSource = null, overrideShowThoughts = null } = {}) {
-    const chat_completion_source = chatCompletionSource ?? oai_settings.chat_completion_source;
-    const show_thoughts = overrideShowThoughts ?? oai_settings.show_thoughts;
-
-    if (chat_completion_source === chat_completion_sources.CLAUDE) {
-        // Anthropic streaming events (content_block_start / content_block_delta) preserve
-        // thinking and redacted_thinking blocks with signatures so the assistant turn can
-        // be replayed unchanged on the next request as Extended Thinking requires.
-        if (data?.type === 'content_block_start' && data?.content_block && Number.isInteger(data?.index)) {
-            const block = data.content_block;
-            if (block.type === 'thinking') {
-                state.reasoningBlocks[data.index] = { type: 'thinking', thinking: String(block.thinking || '') };
-            } else if (block.type === 'redacted_thinking') {
-                state.reasoningBlocks[data.index] = { type: 'redacted_thinking', data: String(block.data || '') };
-            }
-        } else if (data?.type === 'content_block_delta' && data?.delta && Number.isInteger(data?.index)) {
-            const existing = state.reasoningBlocks[data.index];
-            if (existing) {
-                if (data.delta.type === 'thinking_delta' && existing.type === 'thinking') {
-                    existing.thinking += String(data.delta.thinking || '');
-                } else if (data.delta.type === 'signature_delta' && existing.type === 'thinking') {
-                    existing.signature = (existing.signature || '') + String(data.delta.signature || '');
-                }
-            }
-        }
-        if (show_thoughts) {
-            state.reasoning += data?.delta?.thinking || '';
-        }
-        return data?.delta?.text || '';
-    } else if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(chat_completion_source)) {
-        const inlineData = data?.candidates?.[0]?.content?.parts?.filter(x => x.inlineData && !x.thought)?.map(x => x.inlineData) || [];
-        if (Array.isArray(inlineData) && inlineData.length > 0) {
-            state.images.push(...inlineData.map(x => `data:${x.mimeType};base64,${x.data}`).filter(isDataURL));
-        }
-        if (show_thoughts) {
-            state.reasoning += (data?.candidates?.[0]?.content?.parts?.filter(x => x.thought)?.map(x => x.text)?.[0] || '');
-        }
-        // Extract thought signatures from streaming chunks (typically in final chunk)
-        const parts = data?.candidates?.[0]?.content?.parts || [];
-        parts.forEach((part) => {
-            if (part.thoughtSignature && typeof part.text === 'string') {
-                state.signature = part.thoughtSignature;
-            }
-        });
-        return data?.candidates?.[0]?.content?.parts?.filter(x => !x.thought)?.map(x => x.text)?.[0] || '';
-    } else if (chat_completion_source === chat_completion_sources.COHERE) {
-        return data?.delta?.message?.content?.text || data?.delta?.message?.tool_plan || '';
-    } else if (chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        if (show_thoughts) {
-            state.reasoning += (data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content || '');
-        }
-        return data.choices?.[0]?.delta?.content || '';
-    } else if (chat_completion_source === chat_completion_sources.XAI) {
-        if (show_thoughts) {
-            state.reasoning += (data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content || '');
-        }
-        return data.choices?.[0]?.delta?.content || '';
-    } else if (chat_completion_source === chat_completion_sources.OPENROUTER) {
-        const imageUrls = data?.choices?.[0]?.delta?.images?.filter(x => x.type === 'image_url')?.map(x => x?.image_url?.url) || [];
-        if (Array.isArray(imageUrls) && imageUrls.length > 0) {
-            state.images.push(...imageUrls.filter(isDataURL));
-        }
-        if (show_thoughts) {
-            state.reasoning +=
-                data.choices?.filter(x => x?.delta?.reasoning)?.[0]?.delta?.reasoning ??
-                data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content ??
-                data.choices?.filter(x => x?.message?.reasoning)?.[0]?.message?.reasoning ??
-                data.choices?.filter(x => x?.message?.reasoning_content)?.[0]?.message?.reasoning_content ??
-                '';
-        }
-        // OpenRouter emits reasoning_details as an ordered array; a single assistant turn
-        // may contain multiple encrypted entries (interleaved thinking blocks on Claude,
-        // multiple reasoning entries on other providers). Accumulate with the provider's
-        // own merging semantics — consecutive reasoning.text / reasoning.summary deltas
-        // concatenate into one entry — so the stored array stays round-trippable upstream.
-        pushReasoningDetails(state, [
-            ...(data?.choices?.[0]?.delta?.reasoning_details || []),
-            ...(data?.choices?.[0]?.message?.reasoning_details || []),
-        ]);
-        return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    } else if ([chat_completion_sources.CUSTOM, chat_completion_sources.OPENAI_RESPONSES, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.MOONSHOT, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.ZAI, chat_completion_sources.SILICONFLOW, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI, chat_completion_sources.FIREWORKS].includes(chat_completion_source)) {
-        if (show_thoughts) {
-            state.reasoning +=
-                data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content ??
-                data.choices?.filter(x => x?.delta?.reasoning)?.[0]?.delta?.reasoning ??
-                '';
-        }
-        return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    } else if (chat_completion_source === chat_completion_sources.MISTRALAI) {
-        if (show_thoughts) {
-            state.reasoning += (data.choices?.filter(x => x?.delta?.content?.[0]?.thinking)?.[0]?.delta?.content?.[0]?.thinking?.[0]?.text || '');
-        }
-        const content = data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-        return Array.isArray(content) ? content.map(x => x.text).filter(x => x).join('') : content;
-    } else {
-        return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    }
+export function getStreamingReply(data, state = {}, { chatCompletionSource = null, overrideShowThoughts = null } = {}) {
+    return extractStreamingReply(data, state, {
+        chatCompletionSource: chatCompletionSource ?? oai_settings.chat_completion_source,
+        showThoughts: overrideShowThoughts ?? oai_settings.show_thoughts,
+    });
 }
 
 /**
@@ -5304,6 +5437,12 @@ class Message {
     reasoning_blocks = null;
     /** @type {object[]?} */
     reasoning_details = null;
+    /** @type {object[]?} */
+    native_parts = null;
+    /** @type {object[]?} */
+    native_content_blocks = null;
+    /** @type {object[]?} */
+    responses_output_items = null;
 
     /**
      * @constructor
@@ -5344,7 +5483,7 @@ class Message {
      * @returns {Promise<Message[]>} Message instances
      */
     static async createManyAsync(definitions) {
-        const messages = definitions.map(({ role, content, identifier, name, tool_calls, signature, reasoning, reasoning_blocks, reasoning_details }) => {
+        const messages = definitions.map(({ role, content, identifier, name, tool_calls, signature, reasoning, reasoning_blocks, reasoning_details, native_parts, native_content_blocks, responses_output_items }) => {
             const message = new Message(role, content, identifier);
             message.name = name;
             message.tool_calls = tool_calls;
@@ -5352,6 +5491,9 @@ class Message {
             message.reasoning = typeof reasoning === 'string' && reasoning.length > 0 ? reasoning : null;
             message.reasoning_blocks = Array.isArray(reasoning_blocks) && reasoning_blocks.length > 0 ? reasoning_blocks : null;
             message.reasoning_details = Array.isArray(reasoning_details) && reasoning_details.length > 0 ? reasoning_details : null;
+            message.native_parts = Array.isArray(native_parts) && native_parts.length > 0 ? native_parts : null;
+            message.native_content_blocks = Array.isArray(native_content_blocks) && native_content_blocks.length > 0 ? native_content_blocks : null;
+            message.responses_output_items = Array.isArray(responses_output_items) && responses_output_items.length > 0 ? responses_output_items : null;
             return message;
         });
 
@@ -5396,6 +5538,7 @@ class Message {
                 name: i.name,
             },
             ...(includeSignature && i.signature ? { signature: i.signature } : {}),
+            ...(i.extra_content && typeof i.extra_content === 'object' ? { extra_content: structuredClone(i.extra_content) } : {}),
         }));
     }
 
@@ -5415,6 +5558,7 @@ class Message {
                 name: i.name,
             },
             ...(includeSignature && i.signature ? { signature: i.signature } : {}),
+            ...(i.extra_content && typeof i.extra_content === 'object' ? { extra_content: structuredClone(i.extra_content) } : {}),
         }));
         const fallbackReasoning = invocations.find(i => typeof i.reasoning === 'string' && i.reasoning.length > 0)?.reasoning || null;
         this.reasoning = includeReasoning ? fallbackReasoning : null;
@@ -5478,26 +5622,48 @@ class Message {
     /**
      * Adds an image to the message.
      * @param {string} image Image URL or Data URL.
-     * @returns {Promise<void>}
+     * @param {object} [options]
+     * @param {boolean} [options.dryRun=false] Suppress error toasts during dry-run token counting.
+     * @returns {Promise<boolean>} True if the image was attached to the message.
      */
-    async addImage(image) {
-        this.content = this.ensureContentIsArray();
+    async addImage(image, { dryRun = false, inlineImageQuality = null } = {}) {
         const isDataUrl = isDataURL(image);
+        const rawImageUrl = isDataUrl ? '' : String(image || '');
         if (!isDataUrl) {
             try {
-                const response = await fetch(image, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) throw new Error('Failed to fetch image');
+                const fetchUrl = encodeRelativeMediaUrl(rawImageUrl);
+                const response = await fetch(fetchUrl, { method: 'GET', cache: 'force-cache' });
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`);
+                }
                 const blob = await response.blob();
                 image = await getBase64Async(blob);
             } catch (error) {
-                console.error('Image adding skipped', error);
-                return;
+                const reason = error instanceof Error ? error.message : String(error);
+                console.error(`Failed to load attached image (${rawImageUrl}):`, error);
+                if (!dryRun) {
+                    toastr.error(t`Failed to load attached image (${rawImageUrl}): ${reason}`, '', { preventDuplicates: true });
+                }
+                return false;
             }
         }
 
-        image = await this.compressImage(image);
+        // Preserve exact lossless bytes for Gemini-generated assistant images
+        // already present in `this.native_parts` when targeting Gemini so
+        // `convertGooglePrompt` can replay verbatim per-Part `thoughtSignature`s
+        // without canvas re-encoding mismatch (e.g. 2K/4K PNG outputs > 2 MiB).
+        const isGeminiSource = oai_settings.chat_completion_source === chat_completion_sources.MAKERSUITE
+            || oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
+        const matchesNativeGeminiImage = isGeminiSource
+            && this.role === 'assistant'
+            && matchesNativePartsImageRef(this.native_parts, { url: rawImageUrl, dataUrl: image });
 
-        const quality = oai_settings.inline_image_quality || default_settings.inline_image_quality;
+        if (!matchesNativeGeminiImage) {
+            image = await this.compressImage(image);
+        }
+
+        this.content = this.ensureContentIsArray();
+        const quality = inlineImageQuality || oai_settings.inline_image_quality || default_settings.inline_image_quality;
         this.content.push({ type: 'image_url', image_url: { 'url': image, 'detail': quality } });
 
         try {
@@ -5507,30 +5673,42 @@ class Message {
             this.tokens += Message.tokensPerImage;
             console.error('Failed to get image token cost', error);
         }
+        return true;
     }
 
     /**
      * Adds a video to the message.
      * @param {string} video Video URL or Data URL.
-     * @returns {Promise<void>}
+     * @param {object} [options]
+     * @param {boolean} [options.dryRun=false] Suppress error toasts during dry-run token counting.
+     * @param {string|null} [options.inlineImageQuality=null] Optional per-call media detail override.
+     * @returns {Promise<boolean>} True if the video was attached to the message.
      */
-    async addVideo(video) {
-        this.content = this.ensureContentIsArray();
+    async addVideo(video, { dryRun = false, inlineImageQuality = null } = {}) {
         const isDataUrl = isDataURL(video);
+        const rawVideoUrl = isDataUrl ? '' : String(video || '');
         if (!isDataUrl) {
             try {
-                const response = await fetch(video, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) throw new Error('Failed to fetch video');
+                const fetchUrl = encodeRelativeMediaUrl(rawVideoUrl);
+                const response = await fetch(fetchUrl, { method: 'GET', cache: 'force-cache' });
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`);
+                }
                 const blob = await response.blob();
                 video = await getBase64Async(blob);
             } catch (error) {
-                console.error('Video adding skipped', error);
-                return;
+                const reason = error instanceof Error ? error.message : String(error);
+                console.error(`Failed to load attached video (${rawVideoUrl}):`, error);
+                if (!dryRun) {
+                    toastr.error(t`Failed to load attached video (${rawVideoUrl}): ${reason}`, '', { preventDuplicates: true });
+                }
+                return false;
             }
         }
 
+        this.content = this.ensureContentIsArray();
         // Note: No compression for videos (unlike images)
-        const quality = oai_settings.inline_image_quality || default_settings.inline_image_quality;
+        const quality = inlineImageQuality || oai_settings.inline_image_quality || default_settings.inline_image_quality;
         this.content.push({ type: 'video_url', video_url: { 'url': video, 'detail': quality } });
 
         try {
@@ -5542,28 +5720,39 @@ class Message {
             this.tokens += 263 * 40; // ~40 second video (60 seconds max)
             console.error('Failed to get video token cost', error);
         }
+        return true;
     }
 
     /**
      * Adds a audio to the message.
      * @param {string} audio Audio URL or Data URL.
-     * @returns {Promise<void>}
+     * @param {object} [options]
+     * @param {boolean} [options.dryRun=false] Suppress error toasts during dry-run token counting.
+     * @returns {Promise<boolean>} True if the audio was attached to the message.
      */
-    async addAudio(audio) {
-        this.content = this.ensureContentIsArray();
+    async addAudio(audio, { dryRun = false } = {}) {
         const isDataUrl = isDataURL(audio);
+        const rawAudioUrl = isDataUrl ? '' : String(audio || '');
         if (!isDataUrl) {
             try {
-                const response = await fetch(audio, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) throw new Error('Failed to fetch audio');
+                const fetchUrl = encodeRelativeMediaUrl(rawAudioUrl);
+                const response = await fetch(fetchUrl, { method: 'GET', cache: 'force-cache' });
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`);
+                }
                 const blob = await response.blob();
                 audio = await getBase64Async(blob);
             } catch (error) {
-                console.error('Audio adding skipped', error);
-                return;
+                const reason = error instanceof Error ? error.message : String(error);
+                console.error(`Failed to load attached audio (${rawAudioUrl}):`, error);
+                if (!dryRun) {
+                    toastr.error(t`Failed to load attached audio (${rawAudioUrl}): ${reason}`, '', { preventDuplicates: true });
+                }
+                return false;
             }
         }
 
+        this.content = this.ensureContentIsArray();
         this.content.push({ type: 'audio_url', audio_url: { 'url': audio } });
 
         try {
@@ -5576,6 +5765,7 @@ class Message {
             this.tokens += tokens;
             console.error('Failed to get audio token cost', error);
         }
+        return true;
     }
 
     /**
@@ -5694,7 +5884,7 @@ class MessageCollection {
         // in chat-message-shape.js — see shapeChatMessagePayload for the rationale.
         const isClaude = oai_settings.chat_completion_source === chat_completion_sources.CLAUDE;
         return this.collection.reduce((acc, message) => {
-            if (message.content || message.tool_calls) {
+            if (message.content || message.tool_calls || hasNativeReplayPayload(message)) {
                 acc.push(shapeChatMessagePayload(message, isClaude));
             }
             return acc;
@@ -5899,7 +6089,7 @@ export class ChatCompletion {
         this.checkTokenBudget(message, message.identifier);
 
         const index = this.findMessageIndex(identifier);
-        if (message.content || message.tool_calls) {
+        if (message.content || message.tool_calls || hasNativeReplayPayload(message)) {
             if ('start' === position) this.messages.collection[index].collection.unshift(message);
             else if ('end' === position) this.messages.collection[index].collection.push(message);
             else if (typeof position === 'number') this.messages.collection[index].collection.splice(position, 0, message);
@@ -5982,7 +6172,7 @@ export class ChatCompletion {
         for (let item of this.messages.collection) {
             if (item instanceof MessageCollection) {
                 chat.push(...item.getChat());
-            } else if (item instanceof Message && (item.content || item.tool_calls)) {
+            } else if (item instanceof Message && (item.content || item.tool_calls || hasNativeReplayPayload(item))) {
                 chat.push(shapeChatMessagePayload(item, isClaude));
             } else {
                 this.log(`Skipping invalid or empty message in collection: ${JSON.stringify(item)}`);
@@ -6170,22 +6360,69 @@ function migrateChatCompletionSettings(settings) {
     }
 }
 
+function setOpenAIPresetSelectValueSilently(selectValue) {
+    const normalized = String(selectValue ?? '');
+    if (!normalized) {
+        return;
+    }
+    const $select = $('#settings_preset_openai');
+    if ($select.length === 0) {
+        return;
+    }
+    $select.val(normalized);
+    $select.find(`option[value="${CSS.escape(normalized)}"]`).prop('selected', true);
+    if ($select.data('select2')) {
+        $select.trigger('change.select2');
+    }
+}
+
+function syncOpenAIPresetSelectOptionValues() {
+    const $select = $('#settings_preset_openai');
+    if ($select.length === 0) {
+        return;
+    }
+    const wasCardBoundSelected = isCharacterBoundPresetOptionSelected();
+    const selectedTextBefore = wasCardBoundSelected
+        ? ''
+        : String($select.find('option:selected').text() || '').replace(/^[\u00A0]+/, '').trim();
+    $select.find('option').each(function () {
+        const el = /** @type {HTMLOptionElement} */ (this);
+        if (el.getAttribute('data-luker-char-bound') === '1' || el.dataset?.presetGroupHeader) {
+            return;
+        }
+        const optionName = String(el.textContent || '').replace(/^[\u00A0]+/, '').trim();
+        const nextIndex = openai_setting_names?.[optionName];
+        if (Number.isInteger(nextIndex)) {
+            el.value = String(nextIndex);
+        }
+    });
+    if (!wasCardBoundSelected && selectedTextBefore) {
+        const updatedSelectedIndex = openai_setting_names?.[selectedTextBefore];
+        if (Number.isInteger(updatedSelectedIndex)) {
+            const nextSelectVal = String(updatedSelectedIndex);
+            $select.val(nextSelectVal);
+            lastOpenAIPresetSelectValue = nextSelectVal;
+        }
+    }
+}
+
 /**
  * Load OpenAI settings from backend data
  * @param {any} data Settings data from backend
  * @param {ChatCompletionSettings} settings Saved settings from backend
  */
-export function hydrateOpenAIPresetData(data = {}) {
-    openai_setting_names = buildPresetNameIndexMap(data.openai_setting_names ?? openai_setting_names);
-    openai_settings = Array.isArray(data.openai_settings)
-        ? data.openai_settings.map((item) => {
-            if (typeof item !== 'string') {
-                return null;
-            }
-            const parsed = JSON.parse(item);
-            return structuredClone(parsed);
-        })
-        : [];
+export function hydrateOpenAIPresetData(data = {}, options = {}) {
+    const hydrated = hydrateIndexedPresetEntries({
+        currentNames: openai_setting_names,
+        currentBodies: openai_settings,
+        nextNamesInput: data.openai_setting_names,
+        nextBodiesInput: data.openai_settings,
+        preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'openai', loadSync: readPresetDocumentSync },
+    });
+    openai_setting_names = hydrated.names;
+    openai_settings = hydrated.bodies;
+    syncOpenAIPresetSelectOptionValues();
 }
 
 function loadOpenAISettings(data, settings) {
@@ -6198,6 +6435,15 @@ function loadOpenAISettings(data, settings) {
         option.text = item;
         $('#settings_preset_openai').append(option);
     });
+
+    const rawSavedPresetName = String(settings?.preset_settings_openai ?? '').trim();
+    const rawSavedGlobalName = String(settings?.global_preset_settings_openai || rawSavedPresetName || default_settings.preset_settings_openai).trim();
+    const resolvedGlobalPresetName = resolveExistingOpenAIPresetName(rawSavedGlobalName)
+        || resolveExistingOpenAIPresetName(rawSavedPresetName)
+        || getOrderedPresetNames(openai_setting_names || {})[0]
+        || default_settings.preset_settings_openai;
+    const wasCharacterBoundSession = Boolean(settings?.character_bound_preset_active)
+        || Boolean(rawSavedPresetName && !resolveExistingOpenAIPresetName(rawSavedPresetName));
 
     migrateChatCompletionSettings(settings);
 
@@ -6229,12 +6475,17 @@ function loadOpenAISettings(data, settings) {
             }
         }
     }
+
+    oai_settings.global_preset_settings_openai = resolvedGlobalPresetName;
+    oai_settings.preset_settings_openai = resolvedGlobalPresetName;
+    oai_settings.character_bound_preset_active = false;
+
     // Preserve preset-body alias keys that the active preset (or programmatic
     // callers) mirrored onto oai_settings before save. default_settings only
     // covers runtime keys (e.g. `temp_openai`), so without this any extra
     // alias (e.g. `temperature`) is dropped on reload — leaving callers that
     // read via the preset-body shape with undefined after a restart.
-    if (settings && typeof settings === 'object') {
+    if (!wasCharacterBoundSession && settings && typeof settings === 'object') {
         for (const key of Object.keys(settings)) {
             if (key in default_settings) {
                 continue;
@@ -6248,14 +6499,66 @@ function loadOpenAISettings(data, settings) {
             oai_settings[key] = settings[key];
         }
     }
-    // Fall back to the active preset body for any alias key still missing.
-    // settings.json is debounced and may lag behind the persisted preset file
-    // when a switch happens immediately before a process restart — in that
-    // window settings.json carries the previous preset's runtime keys but
-    // the preset cache (just hydrated above) carries the canonical body.
+
     const activePresetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
-    const activePresetBody = Number.isInteger(activePresetIndex) ? openai_settings?.[activePresetIndex] : null;
-    if (activePresetBody && typeof activePresetBody === 'object') {
+    const activePresetBody = Number.isInteger(activePresetIndex) ? peekPresetSlot(openai_settings, activePresetIndex) : null;
+    if (wasCharacterBoundSession && activePresetBody && typeof activePresetBody === 'object') {
+        // When the previous session ended on a character-bound preset, settings.json
+        // holds that card slot's fields and extensions (including regex_scripts).
+        // Restore the selected global preset's own body at startup so a cold reload
+        // without an active character never strands card-bound data on the global preset.
+        const restoredPreset = structuredClone(activePresetBody);
+        migrateChatCompletionSettings(restoredPreset);
+        for (const key of Object.keys(oai_settings)) {
+            if (!(key in default_settings) && Object.hasOwn(settingsToUpdate, key)) {
+                delete oai_settings[key];
+            }
+        }
+        for (const [presetKey, [selector, setting, isCheckbox, isConnection]] of Object.entries(settingsToUpdate)) {
+            if (isConnectionProfileOnlyPresetField(presetKey) || isConnection) {
+                continue;
+            }
+            if (presetKey === 'extensions') {
+                oai_settings.extensions = restoredPreset.extensions || {};
+                continue;
+            }
+            if (restoredPreset[presetKey] !== undefined) {
+                oai_settings[setting] = restoredPreset[presetKey];
+                if (presetKey !== setting) {
+                    oai_settings[presetKey] = restoredPreset[presetKey];
+                }
+            } else if (setting in default_settings) {
+                oai_settings[setting] = structuredClone(default_settings[setting]);
+            }
+            if (!selector || selector === '#NULL_SELECTOR') {
+                continue;
+            }
+            const $element = $(selector);
+            if ($element.length === 0) {
+                continue;
+            }
+            if (isCheckbox || $element.is('input[type="checkbox"]')) {
+                $element.prop('checked', Boolean(oai_settings[setting]));
+            } else if ($element.is('select')) {
+                $element.val(oai_settings[setting]);
+                $element.find(`option[value="${CSS.escape(String(oai_settings[setting]))}"]`).prop('selected', true);
+            } else {
+                $element.val(oai_settings[setting]);
+                if ($element.is('input[type="range"]')) {
+                    const id = $element.attr('id');
+                    const $counter = $(`input[type="number"][data-for="${id}"]`);
+                    if ($counter.length > 0) {
+                        $counter.val(Number(oai_settings[setting]));
+                    }
+                }
+            }
+        }
+    } else if (activePresetBody && typeof activePresetBody === 'object') {
+        // Fall back to the active preset body for any alias key still missing.
+        // settings.json is debounced and may lag behind the persisted preset file
+        // when a switch happens immediately before a process restart — in that
+        // window settings.json carries the previous preset's runtime keys but
+        // the preset cache (just hydrated above) carries the canonical body.
         for (const [presetKey, value] of Object.entries(activePresetBody)) {
             const mapping = settingsToUpdate[presetKey];
             if (!mapping) {
@@ -6270,6 +6573,7 @@ function loadOpenAISettings(data, settings) {
             }
         }
     }
+    syncLiveReasoningEffortFromPreset(activePresetBody);
     oai_settings.chat_completion_custom_models = normalizeCustomModels(oai_settings.chat_completion_custom_models);
     // Migration: the previous per-source `custom_models_by_source` map is
     // gone — each connection profile now owns its own custom-models list.
@@ -6282,6 +6586,9 @@ function loadOpenAISettings(data, settings) {
         $(`#settings_preset_openai option[value="${selectedOpenAIPresetValue}"]`).prop('selected', true);
     }
     lastOpenAIPresetSelectValue = String($('#settings_preset_openai').val() ?? selectedOpenAIPresetValue ?? '');
+    characterBoundPresetState.appliedContextKey = '';
+    characterBoundPresetState.runtimeOptions.clear();
+    characterBoundPresetState.active = false;
     updateCharacterBoundPresetBadge(false);
     $('#openai_external_category').toggle(oai_settings.show_external_models);
     $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '' || oai_settings.base_url !== '');
@@ -6401,7 +6708,6 @@ async function syncOpenAIPresetUiAfterApply() {
     if (!CSS.supports('field-sizing', 'content')) {
         const autoHeightSelectors = [
             '#send_if_empty_textarea',
-            '#impersonation_prompt_textarea',
             '#newchat_prompt_textarea',
             '#newgroupchat_prompt_textarea',
             '#newexamplechat_prompt_textarea',
@@ -6411,7 +6717,6 @@ async function syncOpenAIPresetUiAfterApply() {
             '#personality_format_textarea',
             '#group_nudge_prompt_textarea',
             '#claude_assistant_prefill',
-            '#claude_assistant_impersonation',
             '#kimi_partial_content',
             '#continue_postifx',
         ];
@@ -6477,13 +6782,17 @@ function getSelectedNonCharacterBoundPresetName() {
 
 function resolveExistingOpenAIPresetName(name = '') {
     const presetNames = getOrderedPresetNames(openai_setting_names || {});
-    return findCanonicalNameInList(presetNames, name) || '';
+    return findCanonicalNameInList(presetNames, name, { caseInsensitive: true }) || '';
+}
+
+function getStoredGlobalOpenAIPresetName() {
+    return String(oai_settings.global_preset_settings_openai || oai_settings.preset_settings_openai || '').trim();
 }
 
 function resolveOpenAIPresetRestoreTarget(preferredName = '') {
     return resolveExistingOpenAIPresetName(preferredName)
         || resolveExistingOpenAIPresetName(getSelectedNonCharacterBoundPresetName())
-        || resolveExistingOpenAIPresetName(String(oai_settings.preset_settings_openai ?? '').trim())
+        || resolveExistingOpenAIPresetName(getStoredGlobalOpenAIPresetName())
         || getOrderedPresetNames(openai_setting_names || {})[0]
         || '';
 }
@@ -6495,23 +6804,49 @@ function removeCharacterBoundRuntimeOptions() {
     updateCharacterBoundPresetBadge(false);
 }
 
-function restoreOpenAIPresetAfterCharacterBound(preferredName = '') {
+async function triggerOpenAIPresetChangeAndAwait(selectValue = undefined) {
+    const $select = $('#settings_preset_openai');
+    const previousApplication = presetApplicationPromise;
+    if (selectValue !== undefined) {
+        $select.val(selectValue);
+    }
+    $select.trigger('change');
+    if (presetApplicationPromise !== previousApplication) {
+        await presetApplicationPromise;
+    }
+}
+
+async function restoreOpenAIPresetAfterCharacterBound(preferredName = '') {
     const targetPresetName = resolveOpenAIPresetRestoreTarget(preferredName);
     removeCharacterBoundRuntimeOptions();
 
     if (!targetPresetName) {
         $('#settings_preset_openai').prop('selectedIndex', -1);
         oai_settings.preset_settings_openai = '';
+        oai_settings.global_preset_settings_openai = '';
+        oai_settings.character_bound_preset_active = false;
         lastOpenAIPresetSelectValue = '';
         updateCharacterBoundPresetBadge(false);
         return false;
     }
 
+    const previousApplication = presetApplicationPromise;
     const restored = applyPresetByName(targetPresetName, { forceChange: true });
     if (!restored) {
         console.warn(`Failed to restore chat completion preset after removing character binding: ${targetPresetName}`);
+    } else if (presetApplicationPromise !== previousApplication) {
+        await presetApplicationPromise;
     }
     return restored;
+}
+
+function getCharacterBoundContextKey(character) {
+    const avatar = String(character?.avatar || '').trim();
+    if (!avatar) {
+        return '';
+    }
+    const chatId = String(getCurrentChatId() ?? '').trim();
+    return `${avatar}\0${chatId}`;
 }
 
 /**
@@ -6523,36 +6858,74 @@ function restoreOpenAIPresetAfterCharacterBound(preferredName = '') {
  * decoded on the read side by st-context.js:getSelectedPresetRef and on
  * apply by onSettingsPresetChange via the runtimeOptions map.
  *
+ * Restores the previous ghost selection silently when the selected slot still
+ * exists, avoiding a DOM fallback to the first global option that would
+ * otherwise trigger redundant preset change events on subsequent refreshes.
+ *
  * @param {object} character
  * @param {Array<{name:string, preset:object}>} presets
- * @returns {boolean} true if at least one option was rendered
+ * @returns {{ prepared: boolean, selectedValue: string, selectedRestored: boolean, selectedBodyChanged: boolean }}
  */
 function upsertCharacterBoundRuntimeOptions(character, presets) {
-    removeCharacterBoundRuntimeOptions();
     if (!character || !character.avatar || !Array.isArray(presets) || presets.length === 0) {
-        return false;
+        removeCharacterBoundRuntimeOptions();
+        return { prepared: false, selectedValue: '', selectedRestored: false, selectedBodyChanged: false };
     }
     const $sel = $('#settings_preset_openai');
+    const previousSelectedValue = String($sel.val() ?? '');
+    // Rebuild the DOM options, but re-use the cached body objects. Callers
+    // hold `getPresetList().presets[i]` across a save, so replacing a body
+    // would make their mutations invisible.
+    const previousBodies = new Map(characterBoundPresetState.runtimeOptions);
+    $('#settings_preset_openai option[data-luker-char-bound="1"]').remove();
+    $('#settings_preset_openai optgroup[data-luker-card-bound="1"]').remove();
+    characterBoundPresetState.runtimeOptions.clear();
+    updateCharacterBoundPresetBadge(false);
     const optgroup = document.createElement('optgroup');
     optgroup.label = t`Card-bound`;
     optgroup.setAttribute('data-luker-card-bound', '1');
+    let selectedBodyChanged = false;
     for (const p of presets) {
         const name = String(p?.name || '').trim();
         if (!name || !p?.preset || typeof p.preset !== 'object') continue;
-        const body = stripOpenAIConnectionFieldsFromPreset(structuredClone(p.preset));
         const value = encodeCardBoundOptionValue(character.avatar, name);
+        const cached = previousBodies.get(value);
+        const body = cached?.body && typeof cached.body === 'object' ? cached.body : {};
+        const nextBody = stripOpenAIConnectionFieldsFromPreset(structuredClone(p.preset));
+        if (value === previousSelectedValue && cached?.body && !lodash.isEqual(cached.body, nextBody)) {
+            selectedBodyChanged = true;
+        }
+        for (const key of Object.keys(body)) delete body[key];
+        Object.assign(body, nextBody);
         const opt = document.createElement('option');
         opt.value = value;
         opt.textContent = name;
         opt.setAttribute('data-luker-char-bound', '1');
+        if (value === previousSelectedValue) {
+            opt.selected = true;
+        }
         optgroup.appendChild(opt);
         characterBoundPresetState.runtimeOptions.set(value, { name, body });
     }
     if (optgroup.children.length === 0) {
-        return false;
+        return { prepared: false, selectedValue: '', selectedRestored: false, selectedBodyChanged: false };
     }
     $sel.prepend(optgroup);
-    return true;
+    const selectedRestored = Boolean(
+        previousSelectedValue && characterBoundPresetState.runtimeOptions.has(previousSelectedValue),
+    );
+    if (selectedRestored) {
+        setOpenAIPresetSelectValueSilently(previousSelectedValue);
+        updateCharacterBoundPresetBadge(true);
+    } else if ($sel.data('select2')) {
+        $sel.trigger('change.select2');
+    }
+    return {
+        prepared: true,
+        selectedValue: String($sel.val() ?? ''),
+        selectedRestored,
+        selectedBodyChanged,
+    };
 }
 
 function getSelectedCardBoundEntry() {
@@ -6576,38 +6949,44 @@ function getCurrentPresetBodyForBinding() {
 
     const currentPreset = String(oai_settings.preset_settings_openai ?? '').trim();
     const presetIndex = openai_setting_names?.[currentPreset];
-    if (Number.isInteger(presetIndex) && openai_settings[presetIndex]) {
-        return structuredClone(openai_settings[presetIndex]);
+    const currentBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
+    if (currentBody) {
+        return structuredClone(currentBody);
     }
 
     return getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
 }
 
-async function maybeApplyCharacterBoundPreset() {
+async function maybeApplyCharacterBoundPreset({ preserveSelectionForSameContext = false } = {}) {
     if (!openai_setting_names || Object.keys(openai_setting_names).length === 0) {
         updateCharacterBoundPresetBadge(false);
         return;
     }
 
     if (selected_group) {
-        if (characterBoundPresetState.previousPreset) {
-            const restored = restoreOpenAIPresetAfterCharacterBound(characterBoundPresetState.previousPreset);
-            if (!restored && characterBoundPresetState.previousPreset) {
-                console.warn(`Failed to restore previous chat completion preset: ${characterBoundPresetState.previousPreset}`);
-            }
+        const shouldRestoreBoundFallback = Boolean(
+            characterBoundPresetState.previousPreset
+            && (characterBoundPresetState.active || isCharacterBoundPresetOptionSelected() || characterBoundPresetState.legacyDefaultApplied),
+        );
+        if (shouldRestoreBoundFallback) {
+            const previousPreset = characterBoundPresetState.previousPreset;
             characterBoundPresetState.active = false;
+            characterBoundPresetState.legacyDefaultApplied = false;
             characterBoundPresetState.previousPreset = '';
+            characterBoundPresetState.appliedContextKey = '';
+            updateCharacterBoundPresetBadge(false);
+            const restored = await restoreOpenAIPresetAfterCharacterBound(previousPreset);
+            if (!restored && previousPreset) {
+                console.warn(`Failed to restore previous chat completion preset: ${previousPreset}`);
+            }
         } else {
-            // Fall-through: no restore target, but we still strip ghost DOM.
-            // removeCharacterBoundRuntimeOptions() removes the ghost <option>,
-            // so isCharacterBoundPresetOptionSelected() becomes false and
-            // Invariant I demands active follow suit. Without this clear,
-            // a stranded active=true after a ghost auto-apply with an
-            // unresolvable stale name would violate Invariant I.
             removeCharacterBoundRuntimeOptions();
             clearCharacterBoundActiveAfterRemoval(characterBoundPresetState);
+            characterBoundPresetState.legacyDefaultApplied = false;
+            characterBoundPresetState.previousPreset = '';
+            characterBoundPresetState.appliedContextKey = '';
+            updateCharacterBoundPresetBadge(false);
         }
-        updateCharacterBoundPresetBadge(false);
         return;
     }
 
@@ -6623,47 +7002,81 @@ async function maybeApplyCharacterBoundPreset() {
     const defaultName = String(boundState?.defaultPresetName || '').trim();
 
     if (boundList.length === 0 && !defaultName) {
-        if (characterBoundPresetState.previousPreset) {
-            const restored = restoreOpenAIPresetAfterCharacterBound(characterBoundPresetState.previousPreset);
-            if (!restored && characterBoundPresetState.previousPreset) {
-                console.warn(`Failed to restore previous chat completion preset: ${characterBoundPresetState.previousPreset}`);
-            }
+        const shouldRestoreBoundFallback = Boolean(
+            characterBoundPresetState.previousPreset
+            && (characterBoundPresetState.active || isCharacterBoundPresetOptionSelected() || characterBoundPresetState.legacyDefaultApplied),
+        );
+        if (shouldRestoreBoundFallback) {
+            const previousPreset = characterBoundPresetState.previousPreset;
             characterBoundPresetState.active = false;
+            characterBoundPresetState.legacyDefaultApplied = false;
             characterBoundPresetState.previousPreset = '';
+            characterBoundPresetState.appliedContextKey = '';
+            updateCharacterBoundPresetBadge(false);
+            const restored = await restoreOpenAIPresetAfterCharacterBound(previousPreset);
+            if (!restored && previousPreset) {
+                console.warn(`Failed to restore previous chat completion preset: ${previousPreset}`);
+            }
         } else {
-            // Fall-through: no restore target, but we still strip ghost DOM.
-            // Same rationale as the selected_group branch above — Invariant I
-            // requires active to follow the ghost DOM signal, and
-            // removeCharacterBoundRuntimeOptions() has just made that signal
-            // false. Without this clear, a character switch from a card-bound
-            // char (whose ghost auto-applied against an unresolvable stale
-            // global name) to a non-bound char would strand active=true.
             removeCharacterBoundRuntimeOptions();
             clearCharacterBoundActiveAfterRemoval(characterBoundPresetState);
+            characterBoundPresetState.legacyDefaultApplied = false;
+            characterBoundPresetState.previousPreset = '';
+            characterBoundPresetState.appliedContextKey = '';
+            updateCharacterBoundPresetBadge(false);
         }
-        updateCharacterBoundPresetBadge(false);
         return;
     }
 
-    if (!characterBoundPresetState.active) {
-        characterBoundPresetState.previousPreset = resolveExistingOpenAIPresetName(getSelectedNonCharacterBoundPresetName())
-            || resolveExistingOpenAIPresetName(String(oai_settings.preset_settings_openai ?? '').trim());
-        characterBoundPresetState.active = true;
-    }
+    const contextKey = getCharacterBoundContextKey(character);
+    const isSameContext = Boolean(
+        preserveSelectionForSameContext
+        && contextKey
+        && characterBoundPresetState.appliedContextKey === contextKey,
+    );
+
+    const stashPreviousPresetIfNeeded = () => {
+        if (!characterBoundPresetState.active && !characterBoundPresetState.legacyDefaultApplied) {
+            characterBoundPresetState.previousPreset = resolveExistingOpenAIPresetName(getSelectedNonCharacterBoundPresetName())
+                || resolveExistingOpenAIPresetName(getStoredGlobalOpenAIPresetName())
+                || characterBoundPresetState.previousPreset;
+        }
+    };
 
     if (boundList.length > 0) {
         // Render ghost optgroup with one option per card-bound preset.
-        const prepared = upsertCharacterBoundRuntimeOptions(character, boundList);
+        const { prepared, selectedValue, selectedBodyChanged } = upsertCharacterBoundRuntimeOptions(character, boundList);
         if (!prepared) {
+            characterBoundPresetState.active = false;
+            characterBoundPresetState.appliedContextKey = contextKey;
             updateCharacterBoundPresetBadge(false);
             return;
         }
+        characterBoundPresetState.appliedContextKey = contextKey;
+
+        if (isSameContext) {
+            if (selectedBodyChanged && selectedValue) {
+                await triggerOpenAIPresetChangeAndAwait(selectedValue);
+            } else {
+                const ghostSelected = isCharacterBoundPresetOptionSelected();
+                characterBoundPresetState.active = ghostSelected;
+                updateCharacterBoundPresetBadge(ghostSelected);
+            }
+            return;
+        }
+
         // Only auto-select an option when the card has a default; otherwise
         // leave the current selection alone so the user's manual pick
         // survives a re-render (e.g. after saveSettingsDebounced).
         const targetName = defaultName || '';
         if (!targetName) {
-            updateCharacterBoundPresetBadge(false);
+            if (selectedBodyChanged && selectedValue) {
+                await triggerOpenAIPresetChangeAndAwait(selectedValue);
+            } else {
+                const ghostSelected = isCharacterBoundPresetOptionSelected();
+                characterBoundPresetState.active = ghostSelected;
+                updateCharacterBoundPresetBadge(ghostSelected);
+            }
             return;
         }
         const targetValue = encodeCardBoundOptionValue(character.avatar, targetName);
@@ -6672,8 +7085,10 @@ async function maybeApplyCharacterBoundPreset() {
         // the body from characterBoundPresetState.runtimeOptions via the
         // getSelectedCardBoundBody() helper.
         if (characterBoundPresetState.runtimeOptions.has(targetValue)) {
-            if ($('#settings_preset_openai').val() !== targetValue) {
-                $('#settings_preset_openai').val(targetValue).trigger('change');
+            stashPreviousPresetIfNeeded();
+            characterBoundPresetState.active = true;
+            if ($('#settings_preset_openai').val() !== targetValue || selectedBodyChanged) {
+                await triggerOpenAIPresetChangeAndAwait(targetValue);
             } else {
                 updateCharacterBoundPresetBadge(true);
             }
@@ -6690,14 +7105,82 @@ async function maybeApplyCharacterBoundPreset() {
     if (boundList.length === 0) {
         removeCharacterBoundRuntimeOptions();
     }
+    characterBoundPresetState.appliedContextKey = contextKey;
+    if (isSameContext) {
+        return;
+    }
+    stashPreviousPresetIfNeeded();
+    const previousApplication = presetApplicationPromise;
     const changed = applyPresetByName(defaultName);
+    characterBoundPresetState.legacyDefaultApplied = Boolean(changed);
     if (!changed) {
         toastr.warning(t`Bound chat completion preset '${defaultName}' was not found.`, t`Preset Not Found`);
+        return;
+    }
+    if (presetApplicationPromise !== previousApplication) {
+        await presetApplicationPromise;
     }
 }
 
-let syncCharacterBoundPresetFromSettingsInFlight = false;
-let syncCharacterBoundPresetFromSettingsQueued = false;
+const cardCacheLineage = createPresetLineage();
+const cardBodyLineage = createPresetLineage();
+
+export function captureCharacterBoundSettingsSave(settings, owner = null) {
+    const ghost = getActiveCardBoundGhostSnapshot();
+    const character = characters[Number(this_chid)];
+    const name = ghost?.name;
+    const boundState = character ? readCharacterBoundStateRaw(character) : null;
+    const slot = boundState?.presets?.find(preset => preset.name === name);
+    if (!ghost || !slot) return null;
+    const cached = characterBoundPresetState.runtimeOptions.get(ghost.ghostValue);
+    if (!cached?.body) return null;
+    return {
+        character, id: Number(this_chid), name, ghostValue: ghost.ghostValue, cached, cacheIdentity: cardCacheLineage.capture(cached.body), bodyIdentity: cardBodyLineage.capture(slot.preset),
+        before: cloneAsJsonWire(slot.preset),
+        body: cloneAsJsonWire(stripOpenAIConnectionFieldsFromPreset(getChatCompletionPreset(settings, { includeConnectionFields: false }))),
+        owner: owner ? { source: structuredClone(owner.source) } : null,
+    };
+}
+
+export function refreshCharacterBoundPresetCache(target, body) {
+    const cached = characterBoundPresetState.runtimeOptions.get(target.ghostValue);
+    if (characters[target.id] === target.character && cached === target.cached && cached?.name === target.name && cardCacheLineage.owns(cached.body, target.cacheIdentity)) {
+        // Keep the cached object identity: callers hold it through
+        // getPresetList(). Replacing the reference would hide the saved
+        // values from consumers that mutate and save the same body.
+        const next = structuredClone(body);
+        const live = cached.body;
+        for (const key of Object.keys(live)) delete live[key];
+        Object.assign(live, next);
+        cardCacheLineage.acknowledge(live, target.cacheIdentity);
+    }
+}
+
+export async function persistCapturedCharacterBoundSettings(target, { path, value } = {}) {
+    if (characters[target.id] !== target.character) throw new Error('Character-bound preset target changed');
+    const before = structuredClone(target.before);
+    const desired = structuredClone(target.body);
+    let written;
+    const ok = await getContext().writeExtensionField(target.id, 'luker', current => {
+        const binding = readCharacterBoundStateRaw({ data: { extensions: { luker: current } } });
+        const index = binding.presets.findIndex(preset => preset.name === target.name);
+        if (index < 0) throw new Error('Character-bound preset no longer exists');
+        if (target.owner && binding.defaultPresetName !== target.owner.source.defaultPresetName) throw new Error('Character-bound preset source changed');
+        const live = binding.presets[index].preset;
+        const actual = readCharacterBoundStateRaw(target.character).presets.find(preset => preset.name === target.name)?.preset;
+        written = preparePresetMutation(before, desired, live, { ownedPath: target.owner ? (path || '') : null, ownedValue: value, acknowledged: cardBodyLineage.owns(actual, target.bodyIdentity), normalize: cloneAsJsonWire });
+        written = cloneAsJsonWire(written);
+        const presets = binding.presets.slice();
+        presets[index] = { ...presets[index], preset: written };
+        return { ...current, chat_completion_preset: { presets, defaultPresetName: binding.defaultPresetName } };
+    });
+    if (!ok) throw new Error('Failed to save character-bound preset extensions');
+    const liveSlot = readCharacterBoundStateRaw(target.character).presets.find(preset => preset.name === target.name);
+    if (JSON.stringify(liveSlot?.preset) === JSON.stringify(written)) {
+        cardBodyLineage.acknowledge(liveSlot.preset, target.bodyIdentity);
+        refreshCharacterBoundPresetCache(target, written);
+    }
+}
 
 /**
  * Mirror the current oai_settings back into the selected card-bound preset
@@ -6708,79 +7191,22 @@ let syncCharacterBoundPresetFromSettingsQueued = false;
  * card and overwrites oai_settings.extensions, silently dropping the
  * user's work.
  *
- * Multi-slot (Task 3): writes to the specific preset the user has selected
- * in the ghost optgroup via Layer 1's updateCharacterBoundPreset. Sibling
- * slots and defaultPresetName are preserved by Layer 1's read-spread-overlay.
- *
- * Safe to call from SETTINGS_UPDATED: Layer 1 short-circuits equal-body
- * writes so the round-trip after onSettingsPresetChange does not loop.
+ * Settings events carry their invocation-time source and body. Conditional
+ * patches compose in the core character namespace queue without reacquiring
+ * the selected target after persistence. Field-owned operations perform their
+ * own combined card mutation after their remaining prerequisites.
  */
-async function syncCharacterBoundPresetFromSettings() {
-    if (!characterBoundPresetState.active) {
+async function syncCharacterBoundPresetFromSettings(outcome = null) {
+    if (outcome && Object.hasOwn(outcome, 'cardPresetSave')) {
+        const captured = outcome.cardPresetSave;
+        if (captured && !captured.owner) {
+            try { await persistCapturedCharacterBoundSettings(captured); } catch (error) { console.error('Failed to sync character-bound chat completion preset from settings', error); }
+        }
         return;
     }
-    if (!isCharacterBoundPresetOptionSelected()) {
-        return;
-    }
-    const presetName = getSelectedCardBoundName();
-    if (!presetName) {
-        return;
-    }
-    const characterId = Number(this_chid);
-    if (!Number.isInteger(characterId)) {
-        return;
-    }
-    // Layer 1's persistCharacterBoundState calls context.characters.indexOf
-    // to route the write through writeExtensionField(id, …). context.characters
-    // is a Proxy that yields per-item wrapping proxies with identity caching;
-    // indexOf compares by strict equality against those wrapped items. A raw
-    // `characters[id]` reference from the module scope would miss (indexOf
-    // returns -1 → Layer 1 throws), so grab the wrapped element through the
-    // context accessor instead.
-    const ctx = getContext();
-    const character = ctx.characters?.[characterId];
-    if (!character) {
-        return;
-    }
-
-    if (syncCharacterBoundPresetFromSettingsInFlight) {
-        syncCharacterBoundPresetFromSettingsQueued = true;
-        return;
-    }
-    syncCharacterBoundPresetFromSettingsInFlight = true;
-    try {
-        do {
-            syncCharacterBoundPresetFromSettingsQueued = false;
-            const presetBody = getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
-            const stripped = stripOpenAIConnectionFieldsFromPreset(structuredClone(presetBody));
-            // Confirm the target slot still exists on the card (may have
-            // been removed by another window / a card reimport). Layer 1
-            // throws if not — swallow that specific failure without
-            // clobbering settings, since the state has diverged from the
-            // card and re-applying the card would drop the user's live edits.
-            const before = getCharacterBoundPreset(character, presetName);
-            if (!before) {
-                console.warn(`syncCharacterBoundPresetFromSettings: preset '${presetName}' not present on card ${character.avatar}; skipping`);
-                break;
-            }
-            if (JSON.stringify(before.preset || null) !== JSON.stringify(stripped || null)) {
-                await updateCharacterBoundPreset(character, presetName, stripped);
-            }
-            // Refresh the runtime cache in place so consumers that already
-            // hold `getPresetList().presets[i]` keep observing the live body.
-            const selectedValue = String($('#settings_preset_openai').val() ?? '');
-            const cached = characterBoundPresetState.runtimeOptions.get(selectedValue);
-            if (cached?.body && typeof cached.body === 'object') {
-                for (const key of Object.keys(cached.body)) {
-                    delete cached.body[key];
-                }
-                Object.assign(cached.body, stripped);
-            }
-        } while (syncCharacterBoundPresetFromSettingsQueued);
-    } catch (error) {
-        console.error('Failed to sync character-bound chat completion preset from settings', error);
-    } finally {
-        syncCharacterBoundPresetFromSettingsInFlight = false;
+    const captured = captureCharacterBoundSettingsSave(oai_settings);
+    if (captured) {
+        try { await persistCapturedCharacterBoundSettings(captured); } catch (error) { console.error('Failed to sync character-bound chat completion preset from settings', error); }
     }
 }
 
@@ -6790,10 +7216,10 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
         toastr.warning(t`No character selected.`);
         return;
     }
-    // Layer 1's persistCharacterBoundState calls context.characters.indexOf,
+    // Layer 1's mutateCharacterBoundState calls context.characters.indexOf,
     // which compares by strict equality against the proxy-wrapped items the
     // context accessor yields. A raw `characters[id]` module-scope reference
-    // would miss (see the matching comment in syncCharacterBoundPresetFromSettings).
+    // would miss.
     const ctx = getContext();
     const character = ctx.characters?.[id];
     if (!character) {
@@ -6828,14 +7254,17 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
     // OVERWRITING the card copy, not creating a new one. Otherwise the
     // additive Bind is what they expect.
     const existing = getCharacterBoundPreset(character, currentPreset);
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
+    const escapedPresetName = escapeHtml(currentPreset);
     const confirmation = existing
         ? await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Preset '${currentPreset}' is already bound to '${character.name}'. Overwrite the card copy?`,
+            t`Preset '${escapedPresetName}' is already bound to '${escapedCharacterName}'. Overwrite the card copy?`,
         )
         : await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Bind current chat completion preset '${currentPreset}' to character '${character.name}'?`,
+            t`Bind current chat completion preset '${escapedPresetName}' to character '${escapedCharacterName}'?`,
         );
 
     if (!confirmation) {
@@ -6858,7 +7287,7 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
         toastr.error(t`Failed to bind character preset.`);
         return;
     }
-    toastr.success(t`Bound preset '${currentPreset}' to '${character.name}'.`, t`Character Preset Bound`);
+    toastr.success(t`Bound preset '${escapedPresetName}' to '${escapedCharacterName}'.`, t`Character Preset Bound`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -6899,9 +7328,11 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
     // presets[]). There is nothing to salvage in that case — the binding
     // is a plain name reference to a global preset the user retains
     // control of. Just confirm and wipe.
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
     const confirmation = await Popup.show.confirm(
         t`Clear Character Preset`,
-        t`Clear ALL bound chat completion presets from '${character.name}'?`,
+        t`Clear ALL bound chat completion presets from '${escapedCharacterName}'?`,
     );
 
     if (!confirmation) {
@@ -6915,7 +7346,7 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
         toastr.error(t`Failed to clear character preset.`);
         return;
     }
-    toastr.success(t`Cleared all bound presets from '${character.name}'.`, t`Character Preset Cleared`);
+    toastr.success(t`Cleared all bound presets from '${escapedCharacterName}'.`, t`Character Preset Cleared`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -6930,6 +7361,25 @@ const REASONING_HINT_TEXT = {
     uniform: 'All models on this provider support the listed reasoning efforts.',
     always_on: 'Models on this provider always think and cannot disable it.',
 };
+
+function getActiveOpenAIPresetBody() {
+    const ghost = getSelectedCardBoundEntry();
+    if (ghost?.body && typeof ghost.body === 'object') {
+        return ghost.body;
+    }
+    const presetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
+    const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
+    return presetBody && typeof presetBody === 'object' ? presetBody : null;
+}
+
+function syncLiveReasoningEffortFromPreset(presetBody = getActiveOpenAIPresetBody()) {
+    if (presetBody && typeof presetBody === 'object' && presetBody.reasoning_effort !== undefined) {
+        oai_settings.reasoning_effort = presetBody.reasoning_effort;
+        return;
+    }
+    const source = String(oai_settings.chat_completion_source || '');
+    oai_settings.reasoning_effort = normalizeReasoningToken(oai_settings.reasoning_effort_by_source?.[source] ?? 'auto');
+}
 
 function syncReasoningEffortUI() {
     const source = String(oai_settings.chat_completion_source || '');
@@ -7010,6 +7460,11 @@ async function getStatusOpenInner() {
         base_url: oai_settings.base_url,
         chat_completion_source: oai_settings.chat_completion_source,
     };
+
+    const networkProxy = getNetworkProxy();
+    if (networkProxy) {
+        data.network_proxy = networkProxy;
+    }
 
     const validateProxySources = [
         chat_completion_sources.CLAUDE,
@@ -7171,10 +7626,12 @@ async function saveOpenAIPresetBody(name, presetBody, triggerUi = true) {
     const existingName = findCanonicalNameInList(Object.keys(openai_setting_names || {}), data.name);
     if (existingName) {
         const value = openai_setting_names[existingName];
-        openai_settings[value] = mergeStoredOpenAIPreset(openai_settings[value], structuredClone(presetBody));
+        openai_settings[value] = mergeStoredOpenAIPreset(peekPresetSlot(openai_settings, value), structuredClone(presetBody));
 
         if (triggerUi) {
             oai_settings.preset_settings_openai = existingName;
+            oai_settings.global_preset_settings_openai = existingName;
+            oai_settings.character_bound_preset_active = false;
             $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
             $('#settings_preset_openai').trigger('change');
         }
@@ -7204,7 +7661,7 @@ async function saveOpenAIPresetBody(name, presetBody, triggerUi = true) {
  * @returns {Promise<void>}
  */
 async function saveOpenAIPreset(name, settings, triggerUi = true) {
-    const presetBody = getChatCompletionPreset(settings, { clone: false, includeConnectionFields: false });
+    const presetBody = cloneAsJsonWire(getChatCompletionPreset(settings, { clone: false, includeConnectionFields: false }));
 
     // Origin dispatch: when the DOM selector currently points at a
     // card-bound ghost option AND the caller asked to save under the same
@@ -7227,9 +7684,12 @@ async function saveOpenAIPreset(name, settings, triggerUi = true) {
         // internally, so we don't strip again here. It also read-spread-overlays
         // sibling luker.* fields so writeExtensionField's REPLACE semantics
         // don't clobber e.g. luker.prompt_groups (see public/scripts/character/
-        // presets.js:persistCharacterBoundState).
+        // presets.js:mutateCharacterBoundState).
+        const snapshot = getActiveCardBoundGhostSnapshot();
         await updateCharacterBoundPreset(character, decision.name, presetBody);
-        refreshCharacterBoundPresetRuntimeBody(decision.name, presetBody);
+        if (snapshot) {
+            refreshCharacterBoundPresetRuntimeBody(snapshot, presetBody);
+        }
         // Skip the selector `.trigger('change')` — the card-bound option is
         // already the current selection, and firing change would re-enter
         // onSettingsPresetChange → getSelectedCardBoundBody → re-apply loop.
@@ -7431,10 +7891,11 @@ async function onExportPresetClick() {
         }
         preset = hit.preset;
     } else {
-        preset = getOpenAIPresetByName(presetName);
-        if (!preset) {
-            await ensureFullSettingsLoaded();
-            preset = getOpenAIPresetByName(presetName);
+        try {
+            preset = await ensureOpenAIPresetHydrated(presetName);
+        } catch (error) {
+            console.error(`Failed to hydrate preset "${presetName}" for export`, error);
+            preset = null;
         }
         if (!preset || typeof preset !== 'object') {
             toastr.error(t`Failed to resolve preset for export`);
@@ -7528,14 +7989,28 @@ async function onDeletePresetClick() {
     }
 
     const nameToDelete = oai_settings.preset_settings_openai;
-    const value = openai_setting_names[oai_settings.preset_settings_openai];
-    const presetBodyToDelete = structuredClone(openai_settings[value] || {});
+    let value = openai_setting_names[nameToDelete];
+    if (Number.isInteger(value) && !peekPresetSlot(openai_settings, value)) {
+        try {
+            await ensureOpenAIPresetHydrated(nameToDelete);
+        } catch (error) {
+            console.warn(`Could not hydrate preset "${nameToDelete}" before delete`, error);
+        }
+        value = openai_setting_names[nameToDelete];
+    }
+    const presetBodyToDelete = structuredClone(peekPresetSlot(openai_settings, value) || {});
     $(`#settings_preset_openai option[value="${value}"]`).remove();
     delete openai_setting_names[oai_settings.preset_settings_openai];
+    if (Number.isInteger(value)) {
+        setPresetSlotHydrated(openai_settings, value, undefined);
+    }
     oai_settings.preset_settings_openai = null;
+    oai_settings.global_preset_settings_openai = '';
+    oai_settings.character_bound_preset_active = false;
 
     if (Object.keys(openai_setting_names).length) {
         oai_settings.preset_settings_openai = Object.keys(openai_setting_names)[0];
+        oai_settings.global_preset_settings_openai = oai_settings.preset_settings_openai;
         const newValue = openai_setting_names[oai_settings.preset_settings_openai];
         $(`#settings_preset_openai option[value="${newValue}"]`).prop('selected', true);
         $('#settings_preset_openai').trigger('change');
@@ -7807,6 +8282,7 @@ async function confirmOpenAIPresetSwitch(presetNameBefore) {
  * @type {Promise<void>}
  */
 let presetApplicationPromise = Promise.resolve();
+let presetSwitchQueueDepth = 0;
 
 /**
  * Gets a promise that resolves when the currently pending preset application completes.
@@ -7816,222 +8292,280 @@ export function getPresetApplicationPromise() {
     return presetApplicationPromise;
 }
 
-// Load OpenAI preset settings
-async function onSettingsPresetChange(event) {
-    const presetNameBefore = oai_settings.preset_settings_openai;
-    const previousSelectValue = lastOpenAIPresetSelectValue;
-    const currentSelectValue = String($('#settings_preset_openai').val() ?? '');
-    // Multi-slot (Task 3): the previous option was card-bound iff its value
-    // decoded via the ghost-option prefix. Fixes the pre-Task-3 check that
-    // compared against the single sentinel string.
-    const wasCharacterBoundPreset = Boolean(decodeCardBoundOptionValue(previousSelectValue));
-    const selectedOption = $('#settings_preset_openai').find(':selected');
-    const usingCharacterBoundPreset = selectedOption.attr('data-luker-char-bound') === '1';
-    const presetName = selectedOption.text();
+function getCachedOpenAIPresetClone(presetName) {
+    const canonical = resolveExistingOpenAIPresetName(presetName) || String(presetName ?? '').trim();
+    const idx = openai_setting_names?.[canonical];
+    const entry = Number.isInteger(idx) ? peekPresetSlot(openai_settings, idx) : null;
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        return structuredClone(entry);
+    }
+    return null;
+}
 
-    if (Boolean(event?.originalEvent) && !wasCharacterBoundPreset && !usingCharacterBoundPreset && presetNameBefore && presetName !== presetNameBefore && hasUnsavedOpenAIPresetChanges(presetNameBefore, { selectValue: previousSelectValue })) {
-        try {
-            const shouldSwitch = await confirmOpenAIPresetSwitch(presetNameBefore);
-            if (!shouldSwitch) {
+export async function ensureOpenAIPresetHydrated(presetName, { signal } = {}) {
+    const requested = String(presetName ?? '').trim();
+    if (!requested || isCurrentPresetSentinel(requested)) {
+        return null;
+    }
+    if (isAnyBuiltinPresetRefSyntax(requested)) {
+        return await ensureBuiltinPresetLoaded(requested, { signal });
+    }
+
+    const canonicalBefore = resolveExistingOpenAIPresetName(requested) || requested;
+    const existingIdx = openai_setting_names?.[canonicalBefore];
+    const existingBody = Number.isInteger(existingIdx) ? peekPresetSlot(openai_settings, existingIdx) : null;
+    if (existingBody && typeof existingBody === 'object' && !Array.isArray(existingBody)) {
+        return existingBody;
+    }
+
+    const fetched = await readPresetDocument('openai', canonicalBefore, { signal });
+    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+        throw new Error(`Preset "${canonicalBefore}" payload is not a JSON object`);
+    }
+
+    const canonicalAfter = resolveExistingOpenAIPresetName(canonicalBefore) || canonicalBefore;
+    let idx = openai_setting_names?.[canonicalAfter];
+    if (!Number.isInteger(idx)) {
+        openai_settings.push(structuredClone(fetched));
+        idx = openai_settings.length - 1;
+        openai_setting_names[canonicalAfter] = idx;
+    } else {
+        const current = peekPresetSlot(openai_settings, idx);
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
+            openai_settings[idx] = structuredClone(fetched);
+        }
+    }
+    syncOpenAIPresetSelectOptionValues();
+    return openai_settings[idx];
+}
+
+async function resolveHydratedOpenAIPresetByName(presetName) {
+    const existing = getCachedOpenAIPresetClone(presetName);
+    if (existing) {
+        return { ok: true, preset: existing };
+    }
+
+    try {
+        const hydrated = await ensureOpenAIPresetHydrated(presetName);
+        if (!hydrated || typeof hydrated !== 'object' || Array.isArray(hydrated)) {
+            throw new Error(`Preset "${presetName}" payload is not a JSON object`);
+        }
+        return { ok: true, preset: structuredClone(hydrated) };
+    } catch (error) {
+        return { ok: false, error };
+    }
+}
+
+// Load OpenAI preset settings
+function onSettingsPresetChange(event) {
+    const isUserInitiated = Boolean(event?.originalEvent);
+    const requestedSelectValue = String($('#settings_preset_openai').val() ?? '');
+    const requestedOption = $('#settings_preset_openai').find(':selected');
+    const requestedUsingCharacterBound = requestedOption.attr('data-luker-char-bound') === '1';
+    const requestedPresetName = String(requestedOption.text() || '').replace(/^[\u00A0]+/, '');
+
+    // If an earlier preset switch is still in flight, keep the DOM <select>
+    // aligned with the currently committed preset until this queued switch's
+    // turn arrives.
+    if (presetSwitchQueueDepth > 0 && lastOpenAIPresetSelectValue) {
+        setOpenAIPresetSelectValueSilently(lastOpenAIPresetSelectValue);
+    }
+
+    presetSwitchQueueDepth += 1;
+    const nextApplication = presetApplicationPromise
+        .catch(() => {})
+        .then(async () => {
+            const presetNameBefore = oai_settings.preset_settings_openai;
+            const previousSelectValue = lastOpenAIPresetSelectValue;
+            const previousGlobalPresetName = getStoredGlobalOpenAIPresetName();
+            const wasCharacterBoundPreset = Boolean(decodeCardBoundOptionValue(previousSelectValue));
+
+            const needsUnsavedConfirm = isUserInitiated
+                && !wasCharacterBoundPreset
+                && !requestedUsingCharacterBound
+                && Boolean(presetNameBefore)
+                && requestedPresetName !== presetNameBefore
+                && hasUnsavedOpenAIPresetChanges(presetNameBefore, { selectValue: previousSelectValue });
+
+            let preset = requestedUsingCharacterBound
+                ? structuredClone(characterBoundPresetState.runtimeOptions.get(requestedSelectValue)?.body || null)
+                : getCachedOpenAIPresetClone(requestedPresetName);
+
+            // Hold #settings_preset_openai on the committed selection across any
+            // async confirmation dialog or lazy network hydration so callers
+            // reading PresetManager.getSelectedPresetName() never observe a
+            // split-brain preset name before oai_settings has been updated.
+            if ((needsUnsavedConfirm || !preset) && previousSelectValue) {
+                setOpenAIPresetSelectValueSilently(previousSelectValue);
+            }
+
+            if (needsUnsavedConfirm) {
+                try {
+                    const shouldSwitch = await confirmOpenAIPresetSwitch(presetNameBefore);
+                    if (!shouldSwitch) {
+                        if (previousSelectValue) {
+                            setOpenAIPresetSelectValueSilently(previousSelectValue);
+                        }
+                        return;
+                    }
+                } catch (error) {
+                    console.error('Failed to resolve unsaved preset switch confirmation', error);
+                    if (previousSelectValue) {
+                        setOpenAIPresetSelectValueSilently(previousSelectValue);
+                    }
+                    return;
+                }
+            }
+
+            if (!requestedUsingCharacterBound && (!preset || typeof preset !== 'object')) {
+                const resolved = await resolveHydratedOpenAIPresetByName(requestedPresetName);
+                if (!resolved.ok || !resolved.preset || typeof resolved.preset !== 'object') {
+                    const detail = resolved.error?.message || String(resolved.error || 'empty preset payload');
+                    console.error(`Failed to load chat completion preset "${requestedPresetName}":`, resolved.error);
+                    toastr.error(`${t`Failed to load preset`} "${requestedPresetName}": ${detail}`);
+                    if (previousSelectValue) {
+                        setOpenAIPresetSelectValueSilently(previousSelectValue);
+                    }
+                    return;
+                }
+                preset = resolved.preset;
+            }
+
+            if (!preset || typeof preset !== 'object') {
+                const message = `Failed to load chat completion preset "${requestedPresetName}": missing preset body`;
+                console.error(message);
+                toastr.error(`${t`Failed to load preset`} "${requestedPresetName}"`);
                 if (previousSelectValue) {
-                    $('#settings_preset_openai').val(previousSelectValue);
+                    setOpenAIPresetSelectValueSilently(previousSelectValue);
                 }
                 return;
             }
-        } catch (error) {
-            console.error('Failed to resolve unsaved preset switch confirmation', error);
-            if (previousSelectValue) {
-                $('#settings_preset_openai').val(previousSelectValue);
+
+            const canonicalGlobalName = !requestedUsingCharacterBound
+                ? (resolveExistingOpenAIPresetName(requestedPresetName) || requestedPresetName)
+                : '';
+            const resolvedIndex = !requestedUsingCharacterBound
+                ? openai_setting_names?.[canonicalGlobalName]
+                : undefined;
+            const committedSelectValue = requestedUsingCharacterBound
+                ? requestedSelectValue
+                : (Number.isInteger(resolvedIndex) ? String(resolvedIndex) : requestedSelectValue);
+
+            setOpenAIPresetSelectValueSilently(committedSelectValue);
+            lastOpenAIPresetSelectValue = committedSelectValue;
+
+            oai_settings.preset_settings_openai = requestedPresetName;
+            if (requestedUsingCharacterBound) {
+                oai_settings.character_bound_preset_active = true;
+            } else {
+                oai_settings.global_preset_settings_openai = requestedPresetName;
+                oai_settings.character_bound_preset_active = false;
             }
-            return;
-        }
-    }
-
-    if (!usingCharacterBoundPreset) {
-        oai_settings.preset_settings_openai = presetName;
-    }
-    let preset = usingCharacterBoundPreset
-        ? structuredClone(getSelectedCardBoundBody() || {})
-        : structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
-    if (!usingCharacterBoundPreset && (!preset || typeof preset !== 'object')) {
-        await ensureFullSettingsLoaded();
-        preset = structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
-    }
-    updateCharacterBoundPresetBadge(usingCharacterBoundPreset);
-    // Invariant I: keep characterBoundPresetState.active ≡ ghost DOM-selected
-    // (see public/scripts/character/character-bound-preset-state-sync.js).
-    // Also stashes the stale global name into previousPreset on first entry
-    // into ghost selection so the restore path inside
-    // maybeApplyCharacterBoundPreset has a target.
-    updateCharacterBoundPresetActiveState({
-        state: characterBoundPresetState,
-        usingCharacterBoundPreset,
-        oaiSettingsPresetName: oai_settings.preset_settings_openai,
-        resolveExistingOpenAIPresetName,
-    });
-
-    if (!preset || typeof preset !== 'object') {
-        lastOpenAIPresetSelectValue = currentSelectValue;
-        return;
-    }
-
-    migrateChatCompletionSettings(preset);
-
-    const updateInput = (selector, value) => $(selector).val(value);
-    const updateCheckbox = (selector, value) => $(selector).prop('checked', value);
-
-    // Allow subscribers to alter the preset before applying deltas
-    presetApplicationPromise = (async () => {
-        try {
-            await eventSource.emit(event_types.OAI_PRESET_CHANGED_BEFORE, {
-                preset: preset,
-                presetName: presetName,
-                settingsToUpdate: settingsToUpdate,
-                settings: oai_settings,
-                savePreset: saveOpenAIPreset,
-                presetNameBefore: presetNameBefore,
+            if (isUserInitiated || requestedUsingCharacterBound) {
+                characterBoundPresetState.legacyDefaultApplied = false;
+            }
+            updateCharacterBoundPresetBadge(requestedUsingCharacterBound);
+            updateCharacterBoundPresetActiveState({
+                state: characterBoundPresetState,
+                usingCharacterBoundPreset: requestedUsingCharacterBound,
+                oaiSettingsPresetName: previousGlobalPresetName,
+                resolveExistingOpenAIPresetName,
             });
-        } finally {
-            if (oai_settings.bind_preset_to_connection) {
-                $('.model_custom_select').empty();
-            }
 
-            for (const [key, [selector, setting, isCheckbox, isConnection]] of Object.entries(settingsToUpdate)) {
-                if (isConnectionProfileOnlyPresetField(key)) {
-                    continue;
-                }
-                if (isConnection) {
-                    // Luker decouples chat-completion presets from API connection/profile state.
-                    continue;
+            migrateChatCompletionSettings(preset);
+
+            const updateInput = (selector, value) => $(selector).val(value);
+            const updateCheckbox = (selector, value) => $(selector).prop('checked', value);
+
+            try {
+                await eventSource.emit(event_types.OAI_PRESET_CHANGED_BEFORE, {
+                    preset: preset,
+                    presetName: requestedPresetName,
+                    settingsToUpdate: settingsToUpdate,
+                    settings: oai_settings,
+                    savePreset: saveOpenAIPreset,
+                    presetNameBefore: presetNameBefore,
+                });
+            } finally {
+                if (oai_settings.bind_preset_to_connection) {
+                    $('.model_custom_select').empty();
                 }
 
-                // Extensions don't need UI updates and shouldn't fallback to current settings
-                if (key === 'extensions') {
-                    oai_settings.extensions = preset.extensions || {};
-                    continue;
-                }
-
-                if (preset[key] !== undefined) {
-                    oai_settings[setting] = preset[key];
-                    // Mirror the preset-body key onto oai_settings as well when it
-                    // differs from the runtime settings key (e.g. preset body uses
-                    // `temperature`, runtime uses `temp_openai`). Without this,
-                    // reads via the preset-body alias return whatever the previous
-                    // session left behind, which can disagree with the active
-                    // preset after a switch-away/back cycle.
-                    if (key !== setting) {
-                        oai_settings[key] = preset[key];
+                for (const [key, [selector, setting, isCheckbox, isConnection]] of Object.entries(settingsToUpdate)) {
+                    if (isConnectionProfileOnlyPresetField(key)) {
+                        continue;
                     }
-
-                    if (!selector || selector === '#NULL_SELECTOR') {
+                    if (isConnection) {
+                        // Luker decouples chat-completion presets from API connection/profile state.
                         continue;
                     }
 
-                    if (isCheckbox) {
-                        updateCheckbox(selector, preset[key]);
-                    } else {
-                        updateInput(selector, preset[key]);
+                    // Extensions don't need UI updates and shouldn't fallback to current settings
+                    if (key === 'extensions') {
+                        oai_settings.extensions = preset.extensions || {};
+                        continue;
+                    }
+
+                    if (preset[key] !== undefined) {
+                        oai_settings[setting] = preset[key];
+                        if (key !== setting) {
+                            oai_settings[key] = preset[key];
+                        }
+
+                        if (!selector || selector === '#NULL_SELECTOR') {
+                            continue;
+                        }
+
+                        if (isCheckbox) {
+                            updateCheckbox(selector, preset[key]);
+                        } else {
+                            updateInput(selector, preset[key]);
+                        }
                     }
                 }
+                syncLiveReasoningEffortFromPreset(preset);
+
+                // These cannot be changed via preset if unbound to connection
+                if (oai_settings.bind_preset_to_connection) {
+                    $('#chat_completion_source').trigger('change');
+                    $('#openrouter_providers_chat').trigger('change');
+                    $('#openrouter_quantizations_chat').trigger('change');
+                    $('#nanogpt_provider').trigger('change');
+                }
+
+                await syncOpenAIPresetUiAfterApply();
+                saveSettingsDebounced(0, { directSave: true });
+                await eventSource.emit(event_types.OAI_PRESET_CHANGED_AFTER);
+                await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'openai', name: requestedPresetName });
             }
+        })
+        .finally(() => {
+            presetSwitchQueueDepth = Math.max(0, presetSwitchQueueDepth - 1);
+        });
 
-            // These cannot be changed via preset if unbound to connection
-            if (oai_settings.bind_preset_to_connection) {
-                $('#chat_completion_source').trigger('change');
-                $('#openrouter_providers_chat').trigger('change');
-                $('#openrouter_quantizations_chat').trigger('change');
-                $('#nanogpt_provider').trigger('change');
-            }
-
-            await syncOpenAIPresetUiAfterApply();
-            saveSettingsDebounced(0, { directSave: true });
-            scheduleOpenAIPresetChangeNotifications(presetName);
-        }
-    })();
-
-    lastOpenAIPresetSelectValue = String($('#settings_preset_openai').val() ?? currentSelectValue);
+    presetApplicationPromise = nextApplication;
+    return nextApplication;
 }
 
 /**
- * Get the maximum context size for the OpenAI model
- * @param {string} value Model identifier
- * @returns {number} Maximum context size in tokens
- */
-function getMaxContextOpenAI(value) {
-    if (oai_settings.max_context_unlocked) {
-        return unlocked_max;
-    }
-
-    /** @type {[RegExp, number][]} */
-    const contextMap = [
-        [/^gpt-6-astra/, max_1050k],
-        [/^gpt-5\.6/, max_1050k],
-        [/^gpt-5\.[45]/, max_1mil],
-        [/^gpt-5/, max_400k],
-        [/gpt-4\.1/, max_1mil],
-        [/gpt-audio/, max_128k],
-        [/^o1/, max_128k],
-        [/^o[34]/, max_200k],
-        [/chatgpt-4o-latest|gpt-4-turbo|gpt-4o|gpt-4-1106|gpt-4-0125|gpt-4-vision/, max_128k],
-        [/gpt-3\.5-turbo-1106/, max_16k],
-        [/^(gpt-4|gpt-4-0314|gpt-4-0613)$/, max_8k],
-        [/^(gpt-4-32k|gpt-4-32k-0314|gpt-4-32k-0613)$/, max_32k],
-        [/gpt-realtime/, max_32k],
-        [/^(gpt-3\.5-turbo-16k|gpt-3\.5-turbo-16k-0613)$/, max_16k],
-        [/^code-davinci-002$/, max_8k],
-        [/^(text-curie-001|text-babbage-001|text-ada-001)$/, max_2k],
-        [/gpt-3/, max_4k],
-    ];
-
-    for (const [regex, max] of contextMap) {
-        if (regex.test(value)) {
-            return max;
-        }
-    }
-
-    // Safe default for most modern models
-    return max_128k;
-}
-
-/**
- * Get the maximum context size for Gemini models based on model identifier and optional model list.
+ * Get the maximum context size for a source/model via the unified capability table
+ * and dynamic model list metadata.
+ * @param {string} source Chat completion source
  * @param {string} model Model identifier
  * @param {boolean} isUnlocked Whether context limits are unlocked
+ * @param {number} [defaultWindow] Fallback context window when neither dynamic list nor table specifies one
  * @returns {number} Maximum context size in tokens
  */
-function getGeminiMaxContext(model, isUnlocked) {
+function getCapabilityMaxContext(source, model, isUnlocked, defaultWindow = max_128k) {
     if (isUnlocked) {
         return unlocked_max;
     }
 
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.inputTokenLimit;
-        if (Number.isFinite(contextLength) && contextLength > 0) {
-            return contextLength;
-        }
-    }
-
-    /** @type {[RegExp, number][]} */
-    const contextMap = [
-        [/gemini-2\.5-flash-image/, max_32k],
-        [/gemini-3\.1-flash-image/, max_128k],
-        [/gemini-3-pro-image/, max_64k],
-        [/gemini-(?:3[.\d]*|2\.(?:5|0))-(pro|flash)/, max_1mil],
-        [/gemini-4/, max_1mil],
-        [/(gemini-exp|learnlm-2\.0-flash|gemini-robotics)/, max_1mil],
-        [/gemma-3-27b-it/, max_128k],
-        [/gemma-3n-e4b-it/, max_8k],
-        [/gemma-3/, max_32k],
-        [/gemma-4/, max_256k],
-    ];
-
-    for (const [regex, max] of contextMap) {
-        if (regex.test(model)) {
-            return max;
-        }
-    }
-
-    return max_128k;
+    return resolveModelContextWindow(model, {
+        source,
+        modelList: model_list,
+        defaultWindow,
+    });
 }
 
 /**
@@ -8047,11 +8581,7 @@ function getGeminiMaxTemp(model) {
         }
     }
 
-    if (/(vision|ultra|gemma)/.test(model)) {
-        return 1.0;
-    }
-
-    return 2.0;
+    return resolveModelCapabilities(model, { source: chat_completion_sources.MAKERSUITE }).bounds.temperature?.max ?? 2.0;
 }
 
 /**
@@ -8061,101 +8591,7 @@ function getGeminiMaxTemp(model) {
  * @returns {number} Maximum context size in tokens
  */
 function getMistralMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.max_context_length;
-        if (contextLength) {
-            return contextLength;
-        }
-    }
-
-    // Return context size if model found, otherwise default to 32k
-    return max_32k;
-}
-
-/**
- * Get the maximum context size for the Groq model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getGroqMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.context_window;
-        if (contextLength) {
-            return contextLength;
-        }
-    }
-
-    const contextMap = {
-        'gemma2-9b-it': max_8k,
-        'llama-3.3-70b-versatile': max_128k,
-        'llama-3.1-8b-instant': max_128k,
-        'llama3-70b-8192': max_8k,
-        'llama3-8b-8192': max_8k,
-        'llama-guard-3-8b': max_8k,
-        'mixtral-8x7b-32768': max_32k,
-        'deepseek-r1-distill-llama-70b': max_128k,
-        'llama-3.3-70b-specdec': max_8k,
-        'llama-3.2-1b-preview': max_128k,
-        'llama-3.2-3b-preview': max_128k,
-        'llama-3.2-11b-vision-preview': max_128k,
-        'llama-3.2-90b-vision-preview': max_128k,
-        'qwen-2.5-32b': max_128k,
-        'deepseek-r1-distill-qwen-32b': max_128k,
-        'deepseek-r1-distill-llama-70b-specdec': max_128k,
-        'mistral-saba-24b': max_32k,
-        'meta-llama/llama-4-scout-17b-16e-instruct': max_128k,
-        'meta-llama/llama-4-maverick-17b-128e-instruct': max_128k,
-        'compound-beta': max_128k,
-        'compound-beta-mini': max_128k,
-        'qwen/qwen3-32b': max_128k,
-    };
-
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
-}
-
-/**
- * Get the maximum context size for the Z.AI model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getZaiMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    const contextMap = {
-        'glm-5.2': max_1mil,
-        'glm-5.1': max_200k,
-        'glm-5-turbo': max_200k,
-        'glm-5v-turbo': max_200k,
-        'glm-5': max_200k,
-        'glm-4.7': max_200k,
-        'glm-4.7-flash': max_200k,
-        'glm-4.7-flashx': max_200k,
-        'glm-4.6v': max_128k,
-        'glm-4.6v-flash': max_128k,
-        'glm-4.6v-flashx': max_128k,
-        'glm-4.6': max_200k,
-        'glm-4.5': max_128k,
-        'glm-4-32b-0414-128k': max_128k,
-        'glm-4.5-air': max_128k,
-        'glm-4.5v': max_64k,
-        'autoglm-phone-multilingual': max_64k,
-    };
-
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
+    return getCapabilityMaxContext(chat_completion_sources.MISTRALAI, model, isUnlocked, max_32k);
 }
 
 /**
@@ -8210,46 +8646,6 @@ function getSiliconflowMaxContext(model, isUnlocked) {
         'zai-org/GLM-4.5-Air': max_128k,
         'zai-org/GLM-4.5V': max_64k,
         'zai-org/GLM-4.6': max_200k,
-    };
-
-    // Return context size if model found, otherwise default to 32k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_32k;
-}
-
-/**
- * Get the maximum context size for the Moonshot model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getMoonshotMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-    }
-
-    const contextMap = {
-        'moonshot-v1-8k': max_8k,
-        'moonshot-v1-32k': max_32k,
-        'moonshot-v1-128k': max_128k,
-        'moonshot-v1-auto': max_128k,
-        'moonshot-v1-8k-vision-preview': max_8k,
-        'moonshot-v1-32k-vision-preview': max_32k,
-        'moonshot-v1-128k-vision-preview': max_128k,
-        'kimi-k2-0711-preview': max_32k,
-        'kimi-latest': max_256k,
-        'kimi-thinking-preview': max_32k,
-        'kimi-k2.5': max_256k,
-        'kimi-k2-0905-preview': max_256k,
-        'kimi-k2-turbo-preview': max_256k,
-        'kimi-k2-thinking': max_256k,
-        'kimi-k2-thinking-turbo': max_256k,
     };
 
     // Return context size if model found, otherwise default to 32k
@@ -8577,7 +8973,7 @@ async function onModelChange() {
     }
 
     if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(oai_settings.chat_completion_source)) {
-        const contextSize = getGeminiMaxContext(value, oai_settings.max_context_unlocked);
+        const contextSize = getCapabilityMaxContext(oai_settings.chat_completion_source, value, oai_settings.max_context_unlocked, max_128k);
         const maxTemp = getGeminiMaxTemp(value);
         $('#openai_max_context').attr('max', contextSize);
         oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
@@ -8612,15 +9008,8 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (/^claude-(sonnet-4-5|sonnet-4-6|sonnet-5|opus-4-6|opus-4-7|opus-4-8|opus-5|fable)/.test(value)) {
-            $('#openai_max_context').attr('max', max_1mil);
-        } else if (/^claude-(3|opus|haiku|sonnet)/.test(value)) {
-            $('#openai_max_context').attr('max', max_200k);
-        } else {
-            $('#openai_max_context').attr('max', max_200k);
-        }
+        const claudeMaxContext = getCapabilityMaxContext(chat_completion_sources.CLAUDE, value, oai_settings.max_context_unlocked, 200000);
+        $('#openai_max_context').attr('max', claudeMaxContext);
 
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8632,7 +9021,7 @@ async function onModelChange() {
     }
 
     if ([chat_completion_sources.AZURE_OPENAI, chat_completion_sources.OPENAI].includes(oai_settings.chat_completion_source)) {
-        $('#openai_max_context').attr('max', getMaxContextOpenAI(value));
+        $('#openai_max_context').attr('max', getCapabilityMaxContext(oai_settings.chat_completion_source, value, oai_settings.max_context_unlocked, max_128k));
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
 
@@ -8652,40 +9041,16 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.COHERE) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (['command-light-nightly', 'command-light', 'command'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_4k);
-        } else if (oai_settings.cohere_model.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_128k);
-        } else if (['command-a-03-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else if (['c4ai-aya-23-8b', 'c4ai-aya-expanse-8b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_8k);
-        } else if (['c4ai-aya-vision-8b', 'c4ai-aya-vision-32b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_16k);
-        } else {
-            $('#openai_max_context').attr('max', max_4k);
-        }
+        const cohereMaxContext = getCapabilityMaxContext(chat_completion_sources.COHERE, oai_settings.cohere_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', cohereMaxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
         $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.PERPLEXITY) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (['sonar', 'sonar-reasoning', 'sonar-reasoning-pro', 'r1-1776'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 127000);
-        } else if (['sonar-pro'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 200000);
-        } else if (oai_settings.perplexity_model.includes('llama-3.1')) {
-            const isOnline = oai_settings.perplexity_model.includes('online');
-            const contextSize = isOnline ? 128 * 1024 - 4000 : 128 * 1024;
-            $('#openai_max_context').attr('max', contextSize);
-        } else {
-            $('#openai_max_context').attr('max', max_128k);
-        }
+        const perplexityMaxContext = getCapabilityMaxContext(chat_completion_sources.PERPLEXITY, oai_settings.perplexity_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', perplexityMaxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
         oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
@@ -8693,7 +9058,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.GROQ) {
-        const maxContext = getGroqMaxContext(oai_settings.groq_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.GROQ, oai_settings.groq_model, oai_settings.max_context_unlocked, max_128k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8764,7 +9129,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : max_1mil;
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.DEEPSEEK, oai_settings.deepseek_model, oai_settings.max_context_unlocked, 1000000);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8795,20 +9160,8 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.XAI) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (oai_settings.xai_model.includes('grok-2-vision')) {
-            $('#openai_max_context').attr('max', max_32k);
-        } else if (oai_settings.xai_model.includes('grok-4-fast')) {
-            $('#openai_max_context').attr('max', max_2mil);
-        } else if (oai_settings.xai_model.includes('grok-4')) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else if (oai_settings.xai_model.includes('grok-code')) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else {
-            // grok 2 and grok 3
-            $('#openai_max_context').attr('max', max_128k);
-        }
+        const xaiMaxContext = getCapabilityMaxContext(chat_completion_sources.XAI, oai_settings.xai_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', xaiMaxContext);
 
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8850,7 +9203,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        const maxContext = getMoonshotMaxContext(oai_settings.moonshot_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.MOONSHOT, oai_settings.moonshot_model, oai_settings.max_context_unlocked, max_32k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8875,7 +9228,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.MINIMAX) {
-        const maxContext = oai_settings.minimax_model === 'M2-her' ? 65536 : 204800;
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.MINIMAX, oai_settings.minimax_model, oai_settings.max_context_unlocked, 204800);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8884,7 +9237,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.ZAI) {
-        const maxContext = getZaiMaxContext(oai_settings.zai_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.ZAI, oai_settings.zai_model, oai_settings.max_context_unlocked, max_128k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -8926,6 +9279,7 @@ function onReverseProxyInput() {
     oai_settings.reverse_proxy = String($(this).val());
     $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy != '' || oai_settings.base_url != '');
     updateReverseProxyConflictWarning();
+    updateFeatureSupportFlags();
     saveSettingsDebounced();
 }
 
@@ -9123,225 +9477,38 @@ async function onCustomizeParametersClick() {
  * Check if the model supports image inlining
  * @returns {boolean} True if the model supports image inlining
  */
-export function isImageInliningSupported() {
-    if (main_api !== 'openai') {
-        return false;
-    }
-
-    if (!oai_settings.media_inlining) {
-        return false;
-    }
-
-    // gultra just isn't being offered as multimodal, thanks google.
-    const visionSupportedModels = [
-        // OpenAI
-        'chatgpt-4o-latest',
-        'gpt-4-turbo',
-        'gpt-4-vision',
-        'gpt-4.1',
-        'gpt-4.5-preview',
-        'gpt-4o',
-        'gpt-6-astra',
-        'gpt-5',
-        'o1',
-        'o3',
-        'o4-mini',
-        // Claude
-        'claude-3',
-        'claude-fable',
-        'claude-opus-4',
-        'claude-opus-5',
-        'claude-sonnet-4',
-        'claude-sonnet-5',
-        'claude-haiku-4',
-        // Cohere
-        'c4ai-aya-vision',
-        'command-a-vision',
-        // Google AI Studio
-        'gemini-2.0',
-        'gemini-2.5',
-        'gemini-3',
-        'gemini-4',
-        'gemini-exp-1206',
-        'learnlm',
-        'gemini-robotics',
-        'gemma-3-27b',
-        'gemma-3-12b',
-        'gemma-3-4b',
-        'gemma-4',
-        // MistralAI
-        'mistral-small-2503',
-        'mistral-small-2506',
-        'mistral-small-latest',
-        'mistral-medium-latest',
-        'mistral-medium-2505',
-        'mistral-medium-2508',
-        'pixtral',
-        // xAI (Grok)
-        'grok-4',
-        'grok-2-vision',
-        // Moonshot
-        'moonshot-v1-8k-vision-preview',
-        'moonshot-v1-32k-vision-preview',
-        'moonshot-v1-128k-vision-preview',
-        'kimi-k2.5',
-        'kimi-latest',
-        // DeepSeek
-        'deepseek-v4-flash-vision-exp',
-        // Z.AI (GLM)
-        'glm-4.5v',
-        'glm-4.6v',
-        'glm-5v-turbo',
-        'autoglm-phone',
-        // SiliconFlow
-        'Qwen/Qwen3-VL-32B-Instruct',
-        'Qwen/Qwen3-VL-8B-Instruct',
-        'Qwen/Qwen3-VL-235B-A22B-Instruct',
-        'Qwen/Qwen3-VL-30B-A3B-Instruct',
-        'zai-org/GLM-4.5V',
-    ];
-
-    switch (oai_settings.chat_completion_source) {
-        case chat_completion_sources.OPENAI:
-        case chat_completion_sources.AZURE_OPENAI: {
-            const modelToCheck = oai_settings.chat_completion_source === chat_completion_sources.AZURE_OPENAI
-                ? oai_settings.azure_openai_model
-                : oai_settings.openai_model;
-            return visionSupportedModels.some(model =>
-                modelToCheck.includes(model)
-                && ['gpt-4-turbo-preview', 'o1-mini', 'o3-mini'].some(x => !modelToCheck.includes(x)),
-            );
-        }
-        case chat_completion_sources.MAKERSUITE:
-            return visionSupportedModels.some(model => oai_settings.google_model.includes(model));
-        case chat_completion_sources.VERTEXAI:
-            return visionSupportedModels.some(model => oai_settings.vertexai_model.includes(model));
-        case chat_completion_sources.CLAUDE:
-            return visionSupportedModels.some(model => oai_settings.claude_model.includes(model));
-        case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
-        case chat_completion_sources.OPENAI_RESPONSES:
-        case chat_completion_sources.CUSTOM:
-            return true;
-        case chat_completion_sources.MISTRALAI:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.mistralai_model)?.capabilities?.vision);
-        case chat_completion_sources.COHERE:
-            return visionSupportedModels.some(model => oai_settings.cohere_model.includes(model));
-        case chat_completion_sources.XAI:
-            // TODO: xAI's /models endpoint doesn't return modality info
-            return visionSupportedModels.some(model => oai_settings.xai_model.includes(model));
-        case chat_completion_sources.AIMLAPI:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.aimlapi_model)?.features?.includes('openai/chat-completion.vision'));
-        case chat_completion_sources.CHUTES:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.chutes_model)?.input_modalities?.includes('image'));
-        case chat_completion_sources.ELECTRONHUB:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.electronhub_model)?.metadata?.vision);
-        case chat_completion_sources.POLLINATIONS:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.pollinations_model)?.input_modalities?.includes('image'));
-        case chat_completion_sources.COMETAPI:
-            return true;
-        case chat_completion_sources.MOONSHOT:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.moonshot_model)?.supports_image_in);
-        case chat_completion_sources.NANOGPT:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.nanogpt_model)?.capabilities?.vision);
-        case chat_completion_sources.ZAI:
-            return visionSupportedModels.some(model => oai_settings.zai_model.includes(model));
-        case chat_completion_sources.SILICONFLOW:
-            return visionSupportedModels.some(model => oai_settings.siliconflow_model.includes(model));
-        case chat_completion_sources.DEEPSEEK:
-            return visionSupportedModels.some(model => oai_settings.deepseek_model.includes(model));
-        case chat_completion_sources.WORKERS_AI: {
-            const waiModel = Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.workers_ai_model);
-            return Boolean(waiModel && Array.isArray(waiModel.properties) && waiModel.properties.some(p => p.property_id === 'vision' && p.value === 'true'));
-        }
-        case chat_completion_sources.FIREWORKS:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.fireworks_model)?.supports_image_input);
-        default:
-            return false;
-    }
+export function isImageInliningSupported(settings = oai_settings) {
+    return isImageInliningAllowed({
+        mainApi: main_api,
+        settings,
+        modelList: model_list,
+    });
 }
 
 /**
  * Check if the model supports video inlining
+ * @param {ChatCompletionSettings} [settings=oai_settings]
  * @returns {boolean} True if the model supports video inlining
  */
-export function isVideoInliningSupported() {
-    if (main_api !== 'openai') {
-        return false;
-    }
-
-    if (!oai_settings.media_inlining) {
-        return false;
-    }
-
-    const videoSupportedModels = [
-        // Gemini
-        'gemini-2.0',
-        'gemini-2.5',
-        'gemini-exp-1206',
-        'gemini-3',
-        'gemini-4',
-        'gemma-4',
-        // Z.AI (GLM)
-        'glm-4.5v',
-        'glm-4.6v',
-        'glm-5v-turbo',
-    ];
-
-    switch (oai_settings.chat_completion_source) {
-        case chat_completion_sources.MAKERSUITE:
-            return videoSupportedModels.some(model => oai_settings.google_model.includes(model));
-        case chat_completion_sources.VERTEXAI:
-            return videoSupportedModels.some(model => oai_settings.vertexai_model.includes(model));
-        case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('video'));
-        case chat_completion_sources.ZAI:
-            return videoSupportedModels.some(model => oai_settings.zai_model.includes(model));
-        default:
-            return false;
-    }
+export function isVideoInliningSupported(settings = oai_settings) {
+    return isVideoInliningAllowed({
+        mainApi: main_api,
+        settings,
+        modelList: model_list,
+    });
 }
 
 /**
- * Check if the model supports video inlining
+ * Check if the model supports audio inlining
+ * @param {ChatCompletionSettings} [settings=oai_settings]
  * @returns {boolean} True if the model supports audio inlining
  */
-export function isAudioInliningSupported() {
-    if (main_api !== 'openai') {
-        return false;
-    }
-
-    if (!oai_settings.media_inlining) {
-        return false;
-    }
-
-    const audioSupportedModels = [
-        'gemini-2.0',
-        'gemini-2.5',
-        'gemini-3',
-        'gemini-exp-1206',
-        'gpt-4o-audio',
-        'gpt-4o-realtime',
-        'gpt-4o-mini-audio',
-        'gpt-4o-mini-realtime',
-        'gpt-audio',
-        'gpt-realtime',
-    ];
-
-    switch (oai_settings.chat_completion_source) {
-        case chat_completion_sources.OPENAI:
-            return audioSupportedModels.some(model => oai_settings.openai_model.includes(model));
-        case chat_completion_sources.MAKERSUITE:
-            return audioSupportedModels.some(model => oai_settings.google_model.includes(model));
-        case chat_completion_sources.VERTEXAI:
-            return audioSupportedModels.some(model => oai_settings.vertexai_model.includes(model));
-        case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
-        case chat_completion_sources.CUSTOM:
-            return true;
-        default:
-            return false;
-    }
+export function isAudioInliningSupported(settings = oai_settings) {
+    return isAudioInliningAllowed({
+        mainApi: main_api,
+        settings,
+        modelList: model_list,
+    });
 }
 
 /**
@@ -9868,10 +10035,10 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
     };
     const clampPlainTextRetryAttempts = (value) => {
         const numeric = Number(value);
-        if (!Number.isFinite(numeric)) {
-            throw new Error(t`Value must be a number between 1 and 10.`);
+        if (!Number.isFinite(numeric) || numeric < 1) {
+            throw new Error(t`Value must be a number of at least 1.`);
         }
-        return Math.min(Math.max(Math.round(numeric), 1), 10);
+        return Math.max(Math.round(numeric), 1);
     };
 
     for (const definition of definitions) {
@@ -10217,6 +10384,10 @@ function registerConnectionProfileAdditionalParameterSlashCommands() {
 }
 
 export function initOpenAI() {
+    void ensureAllBuiltinPresetsLoaded().catch((err) => {
+        console.warn('[openai] Built-in preset preload failed:', err);
+    });
+
     registerConnectionProfileAdditionalParameterSlashCommands();
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -10318,11 +10489,6 @@ export function initOpenAI() {
         saveSettingsDebounced();
     });
 
-    $('#impersonation_prompt_textarea').on('input', function () {
-        oai_settings.impersonation_prompt = String($('#impersonation_prompt_textarea').val());
-        saveSettingsDebounced();
-    });
-
     $('#newchat_prompt_textarea').on('input', function () {
         oai_settings.new_chat_prompt = String($('#newchat_prompt_textarea').val());
         saveSettingsDebounced();
@@ -10378,12 +10544,6 @@ export function initOpenAI() {
         await saveOpenAIPreset(name, oai_settings, false);
         saveSettingsDebounced(0, { directSave: true });
         toastr.success(t`Preset updated`);
-    });
-
-    $('#impersonation_prompt_restore').on('click', function () {
-        oai_settings.impersonation_prompt = default_impersonation_prompt;
-        $('#impersonation_prompt_textarea').val(oai_settings.impersonation_prompt);
-        saveSettingsDebounced();
     });
 
     $('#newchat_prompt_restore').on('click', function () {
@@ -10449,6 +10609,7 @@ export function initOpenAI() {
         reconnectOpenAi();
         forceCharacterEditorTokenize();
         updateFeatureSupportFlags();
+        syncLiveReasoningEffortFromPreset();
         syncReasoningEffortUI();
         eventSource.emit(event_types.CHATCOMPLETION_SOURCE_CHANGED, oai_settings.chat_completion_source);
     });
@@ -10491,6 +10652,7 @@ export function initOpenAI() {
         oai_settings.base_url = String($(this).val()).trim();
         $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy != '' || oai_settings.base_url != '');
         updateReverseProxyConflictWarning();
+        updateFeatureSupportFlags();
         saveSettingsDebounced();
         reconnectOpenAi();
     });
@@ -10503,11 +10665,6 @@ export function initOpenAI() {
 
     $('#claude_assistant_prefill').on('input', function () {
         oai_settings.assistant_prefill = String($(this).val());
-        saveSettingsDebounced();
-    });
-
-    $('#claude_assistant_impersonation').on('input', function () {
-        oai_settings.assistant_impersonation = String($(this).val());
         saveSettingsDebounced();
     });
 
@@ -10699,8 +10856,10 @@ export function initOpenAI() {
 
     $('#openai_reasoning_effort').on('input', function () {
         const source = String(oai_settings.chat_completion_source || '');
+        const token = normalizeReasoningToken(String($(this).val()));
         oai_settings.reasoning_effort_by_source ??= {};
-        oai_settings.reasoning_effort_by_source[source] = normalizeReasoningToken(String($(this).val()));
+        oai_settings.reasoning_effort_by_source[source] = token;
+        oai_settings.reasoning_effort = token;
         syncReasoningEffortUI();
         saveSettingsDebounced();
     });
@@ -10936,5 +11095,5 @@ export function initOpenAI() {
 }
 
 async function onOpenAIChatChanged() {
-    await maybeApplyCharacterBoundPreset();
+    await maybeApplyCharacterBoundPreset({ preserveSelectionForSameContext: true });
 }

@@ -1,15 +1,19 @@
-import { createDefaultPresets, makeIllustrationId } from './presets.js';
+import {
+    DEFAULT_ILLUSTRATION_PROMPT,
+    DEFAULT_NATURAL_ILLUSTRATION_PROMPT,
+    DEFAULT_STUDIO_PROMPT,
+    DEFAULT_NATURAL_STUDIO_PROMPT,
+    LEGACY_DEFAULT_ILLUSTRATION_PROMPT,
+    LEGACY_DEFAULT_NATURAL_ILLUSTRATION_PROMPT,
+    V1_DEFAULT_ILLUSTRATION_PROMPT,
+    V1_DEFAULT_NATURAL_ILLUSTRATION_PROMPT,
+    createDefaultPresets,
+    getDefaultPromptValues,
+    makeIllustrationId,
+} from './presets.js';
+import { DEFAULT_EXPLORATION_PROMPT, V1_DEFAULT_EXPLORATION_PROMPT } from '../exploration/prompts.js';
 
-export const IMAGE_CONFIG_KEYS = Object.freeze([
-    'source', 'model', 'sampler', 'scheduler', 'vae', 'steps', 'scale', 'width', 'height',
-    'prompt_prefix', 'negative_prompt', 'style', 'restore_faces', 'enable_hr', 'adetailer_face',
-    'hr_upscaler', 'hr_scale', 'denoising_strength', 'hr_second_pass_steps', 'clip_skip',
-    'novel_anlas_guard', 'novel_sm', 'novel_sm_dyn', 'novel_decrisper', 'novel_variety_boost',
-    'openai_style', 'openai_quality', 'openai_quality_gpt', 'openai_duration', 'comfy_type',
-    'comfy_url', 'comfy_runpod_url', 'comfy_workflow', 'pollinations_enhance',
-    'stability_style_preset', 'bfl_upsampling', 'google_api', 'google_enhance', 'google_duration',
-    'horde', 'horde_nsfw', 'horde_karras', 'horde_sanitize',
-]);
+const PROMPT_FIELDS = ['illustrationPrompt', 'studioPrompt', 'explorationPrompt'];
 
 export const DEFAULT_ILLUSTRATION_SETTINGS = Object.freeze({
     enabled: false,
@@ -17,49 +21,18 @@ export const DEFAULT_ILLUSTRATION_SETTINGS = Object.freeze({
     initialized: false,
     currentPresetId: '',
     presets: [],
-    maxPromptsPerMessage: 5,
     contextMessageCount: 10,
     maxConcurrentGenerations: 1,
     minGenerationInterval: 0,
     imageDisplayWidth: 100,
-    studioSessions: {},
 });
 
 export const ILLUSTRATION_NUMBER_RULES = Object.freeze({
-    maxPromptsPerMessage: { min: 1, max: 30, fallback: 5, integer: true },
     contextMessageCount: { min: 0, max: 50, fallback: 10, integer: true },
     maxConcurrentGenerations: { min: 1, max: 5, fallback: 1, integer: true },
     minGenerationInterval: { min: 0, max: 10000, fallback: 0, integer: true },
     imageDisplayWidth: { min: 10, max: 100, fallback: 100, integer: true },
 });
-
-export function readImageConfig(sd) {
-    const config = {};
-    for (const key of IMAGE_CONFIG_KEYS) {
-        config[key] = sd?.[key];
-    }
-    return config;
-}
-
-export function applyImageConfig(sd, config) {
-    const applied = [];
-    for (const key of IMAGE_CONFIG_KEYS) {
-        if (!Object.hasOwn(config || {}, key) || config[key] === undefined) {
-            continue;
-        }
-        sd[key] = config[key];
-        applied.push(key);
-    }
-    return applied;
-}
-
-export function imageConfigFingerprint(config) {
-    const entries = Object.keys(config || {})
-        .filter(key => config[key] !== undefined)
-        .sort()
-        .map(key => [key, config[key]]);
-    return JSON.stringify(entries);
-}
 
 export function getPresetById(settings, id) {
     const target = String(id || '');
@@ -78,6 +51,62 @@ function clampNumber(value, rule) {
     return Math.min(rule.max, Math.max(rule.min, rounded));
 }
 
+function normalizePendingCharacterDesignPrompts(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const presetId = String(item.presetId || '').trim();
+        const text = typeof item.text === 'string' ? item.text : '';
+        if (!presetId || !text.trim() || seen.has(presetId)) continue;
+        seen.add(presetId);
+        out.push({
+            presetId,
+            presetName: String(item.presetName || presetId),
+            text,
+        });
+    }
+    return out;
+}
+
+export function exportPendingCharacterDesignPromptsContent(entries) {
+    const list = normalizePendingCharacterDesignPrompts(entries);
+    return list.map(entry => [
+        `=== ${entry.presetName} (${entry.presetId}) ===`,
+        entry.text,
+    ].join('\n')).join('\n\n');
+}
+
+export function clearPendingCharacterDesignPrompts(settings, presetIds = null) {
+    if (!settings || typeof settings !== 'object') return;
+    if (presetIds === null) {
+        delete settings.pendingCharacterDesignPrompts;
+        return;
+    }
+    const removeSet = new Set(Array.isArray(presetIds) ? presetIds.map(id => String(id || '').trim()) : []);
+    const remaining = normalizePendingCharacterDesignPrompts(settings.pendingCharacterDesignPrompts)
+        .filter(entry => !removeSet.has(entry.presetId));
+    if (remaining.length > 0) {
+        settings.pendingCharacterDesignPrompts = remaining;
+    } else {
+        delete settings.pendingCharacterDesignPrompts;
+    }
+}
+
+function deepEqual(a, b) {
+    if (Object.is(a, b)) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a)) {
+        return a.length === b.length && a.every((item, idx) => deepEqual(item, b[idx]));
+    }
+    const keysA = Object.keys(a).filter(k => a[k] !== undefined);
+    const keysB = Object.keys(b).filter(k => b[k] !== undefined);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(k => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));
+}
+
 function normalizePreset(raw, now) {
     if (!raw || typeof raw !== 'object') {
         return null;
@@ -86,29 +115,113 @@ function normalizePreset(raw, now) {
     if (!id) {
         return null;
     }
-    return {
+    const preset = {
         id,
         name: String(raw.name || ''),
         createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now,
         updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : now,
-        illustrationPrompt: String(raw.illustrationPrompt || ''),
+        illustrationPrompt: String(raw.illustrationPrompt ?? ''),
         studioPrompt: String(raw.studioPrompt || ''),
+        explorationPrompt: String(raw.explorationPrompt || ''),
         llm: {
             apiPresetName: String(raw.llm?.apiPresetName || ''),
             llmPresetName: String(raw.llm?.llmPresetName || ''),
         },
-        image: raw.image && typeof raw.image === 'object' ? structuredClone(raw.image) : {},
+        explorationLlm: {
+            apiPresetName: String(raw.explorationLlm?.apiPresetName || ''),
+            llmPresetName: String(raw.explorationLlm?.llmPresetName || ''),
+        },
+        visualInspection: Boolean(raw.visualInspection),
+        promptDefaultsInitialized: raw.promptDefaultsInitialized === true,
+    };
+    return preset;
+}
+
+function exactLegacyPromptStyle(preset) {
+    const styles = [];
+    if ([DEFAULT_ILLUSTRATION_PROMPT, V1_DEFAULT_ILLUSTRATION_PROMPT, LEGACY_DEFAULT_ILLUSTRATION_PROMPT].includes(preset.illustrationPrompt)
+        || preset.studioPrompt === DEFAULT_STUDIO_PROMPT) styles.push('tag');
+    if ([DEFAULT_NATURAL_ILLUSTRATION_PROMPT, V1_DEFAULT_NATURAL_ILLUSTRATION_PROMPT, LEGACY_DEFAULT_NATURAL_ILLUSTRATION_PROMPT].includes(preset.illustrationPrompt)
+        || preset.studioPrompt === DEFAULT_NATURAL_STUDIO_PROMPT) styles.push('natural');
+    return styles.length === 1 ? styles[0] : undefined;
+}
+
+export function migrateIllustrationPromptSettings(raw, options = {}) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const existingPending = normalizePendingCharacterDesignPrompts(source.pendingCharacterDesignPrompts);
+    const pendingById = new Map(existingPending.map(entry => [entry.presetId, entry]));
+    if (Array.isArray(source.presets)) {
+        for (const rawPreset of source.presets) {
+            if (!rawPreset || typeof rawPreset !== 'object') continue;
+            const presetId = String(rawPreset.id || '').trim();
+            const rawDesign = typeof rawPreset.characterDesignPrompt === 'string' ? rawPreset.characterDesignPrompt : '';
+            if (!presetId || !rawDesign.trim() || pendingById.has(presetId)) continue;
+            pendingById.set(presetId, {
+                presetId,
+                presetName: String(rawPreset.name || presetId),
+                text: rawDesign,
+            });
+        }
+    }
+
+    const settings = normalizeIllustrationSettings(raw, options);
+    for (const preset of settings.presets) {
+        if (preset.illustrationPrompt === V1_DEFAULT_ILLUSTRATION_PROMPT) {
+            preset.illustrationPrompt = DEFAULT_ILLUSTRATION_PROMPT;
+        } else if (preset.illustrationPrompt === V1_DEFAULT_NATURAL_ILLUSTRATION_PROMPT) {
+            preset.illustrationPrompt = DEFAULT_NATURAL_ILLUSTRATION_PROMPT;
+        }
+        if (preset.explorationPrompt === V1_DEFAULT_EXPLORATION_PROMPT) {
+            preset.explorationPrompt = DEFAULT_EXPLORATION_PROMPT;
+        }
+        if (preset.promptDefaultsInitialized) continue;
+        const style = exactLegacyPromptStyle(preset);
+        if (preset.illustrationPrompt === LEGACY_DEFAULT_ILLUSTRATION_PROMPT) {
+            preset.illustrationPrompt = DEFAULT_ILLUSTRATION_PROMPT;
+        } else if (preset.illustrationPrompt === LEGACY_DEFAULT_NATURAL_ILLUSTRATION_PROMPT) {
+            preset.illustrationPrompt = DEFAULT_NATURAL_ILLUSTRATION_PROMPT;
+        }
+        const defaults = style ? getDefaultPromptValues(style) : { explorationPrompt: DEFAULT_EXPLORATION_PROMPT };
+        for (const field of PROMPT_FIELDS) {
+            if (preset[field].trim()) continue;
+            if (Object.hasOwn(defaults, field)) preset[field] = defaults[field];
+        }
+        preset.promptDefaultsInitialized = true;
+    }
+
+    const pendingCharacterDesignPrompts = [...pendingById.values()];
+    if (pendingCharacterDesignPrompts.length > 0) {
+        settings.pendingCharacterDesignPrompts = pendingCharacterDesignPrompts;
+    } else {
+        delete settings.pendingCharacterDesignPrompts;
+    }
+    const changed = !raw || typeof raw !== 'object' || !deepEqual(raw, settings);
+    return {
+        settings,
+        pendingCharacterDesignPrompts,
+        changed,
     };
 }
 
-export function normalizeIllustrationSettings(raw, { imageConfig = {}, llm = {}, now = Date.now(), presetNames } = {}) {
+export function normalizeIllustrationSettings(raw, { llm = {}, now = Date.now(), presetNames } = {}) {
     const source = raw && typeof raw === 'object' ? raw : {};
     const settings = {
         ...DEFAULT_ILLUSTRATION_SETTINGS,
         ...source,
         presets: Array.isArray(source.presets) ? source.presets.map(preset => normalizePreset(preset, now)).filter(Boolean) : [],
-        studioSessions: source.studioSessions && typeof source.studioSessions === 'object' ? source.studioSessions : {},
     };
+    if (Object.hasOwn(source, 'studioSessions') && source.studioSessions && typeof source.studioSessions === 'object') {
+        settings.studioSessions = source.studioSessions;
+    } else {
+        delete settings.studioSessions;
+    }
+    const pendingLegacy = normalizePendingCharacterDesignPrompts(source.pendingCharacterDesignPrompts);
+    if (pendingLegacy.length > 0) {
+        settings.pendingCharacterDesignPrompts = pendingLegacy;
+    } else {
+        delete settings.pendingCharacterDesignPrompts;
+    }
+    delete settings.maxPromptsPerMessage;
 
     settings.enabled = Boolean(settings.enabled);
     settings.autoGenerate = Boolean(settings.autoGenerate);
@@ -117,7 +230,7 @@ export function normalizeIllustrationSettings(raw, { imageConfig = {}, llm = {},
     }
 
     if (!source.initialized) {
-        settings.presets = createDefaultPresets({ imageConfig, llm, now, names: presetNames });
+        settings.presets = createDefaultPresets({ llm, now, names: presetNames });
         settings.initialized = true;
     } else {
         settings.initialized = true;
@@ -128,20 +241,33 @@ export function normalizeIllustrationSettings(raw, { imageConfig = {}, llm = {},
     return settings;
 }
 
-export function addPresetFromCurrent(settings, { name, imageConfig = {}, llm = {}, now = Date.now() } = {}) {
+export function addPresetFromCurrent(settings, { name, promptStyle, llm = {}, now = Date.now() } = {}) {
     const template = getPresetById(settings, settings?.currentPresetId) || settings?.presets?.[0];
+    const illustrationPrompt = String(template?.illustrationPrompt || '');
+    const studioPrompt = String(template?.studioPrompt || '');
+    const explorationPrompt = String(template?.explorationPrompt || '');
+    const needsStyleDefaults = !illustrationPrompt.trim() || !studioPrompt.trim();
+    const defaults = needsStyleDefaults
+        ? getDefaultPromptValues(promptStyle)
+        : { explorationPrompt: DEFAULT_EXPLORATION_PROMPT };
     const preset = {
         id: makeIllustrationId('preset'),
         name: String(name || ''),
+        promptDefaultsInitialized: true,
         createdAt: now,
         updatedAt: now,
-        illustrationPrompt: String(template?.illustrationPrompt || ''),
-        studioPrompt: String(template?.studioPrompt || ''),
+        illustrationPrompt: illustrationPrompt.trim() ? illustrationPrompt : defaults.illustrationPrompt,
+        studioPrompt: studioPrompt.trim() ? studioPrompt : defaults.studioPrompt,
+        explorationPrompt: explorationPrompt.trim() ? explorationPrompt : defaults.explorationPrompt,
         llm: {
             apiPresetName: String(llm?.apiPresetName || ''),
             llmPresetName: String(llm?.llmPresetName || ''),
         },
-        image: structuredClone(imageConfig),
+        explorationLlm: {
+            apiPresetName: String(template?.explorationLlm?.apiPresetName || ''),
+            llmPresetName: String(template?.explorationLlm?.llmPresetName || ''),
+        },
+        visualInspection: Boolean(template?.visualInspection),
     };
     settings.presets.push(preset);
     return preset;
@@ -152,18 +278,26 @@ export function updatePreset(settings, id, patch, now = Date.now()) {
     if (!preset) {
         throw new Error(`Preset not found: ${id}`);
     }
-    const allowed = ['name', 'illustrationPrompt', 'studioPrompt', 'llm', 'image'];
+    const allowed = [
+        'name',
+        'illustrationPrompt',
+        'studioPrompt',
+        'explorationPrompt',
+        'llm',
+        'explorationLlm',
+        'visualInspection',
+    ];
     for (const key of allowed) {
         if (!Object.hasOwn(patch || {}, key)) {
             continue;
         }
-        if (key === 'llm') {
-            preset.llm = {
-                apiPresetName: String(patch.llm?.apiPresetName || ''),
-                llmPresetName: String(patch.llm?.llmPresetName || ''),
+        if (key === 'llm' || key === 'explorationLlm') {
+            preset[key] = {
+                apiPresetName: String(patch[key]?.apiPresetName || ''),
+                llmPresetName: String(patch[key]?.llmPresetName || ''),
             };
-        } else if (key === 'image') {
-            preset.image = structuredClone(patch.image || {});
+        } else if (key === 'visualInspection') {
+            preset.visualInspection = Boolean(patch.visualInspection);
         } else {
             preset[key] = String(patch[key] ?? '');
         }

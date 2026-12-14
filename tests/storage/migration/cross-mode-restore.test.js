@@ -38,6 +38,8 @@ import { SettingsRepo } from '../../../src/storage/repositories/settings-repo.js
 import { WorldInfoRepo } from '../../../src/storage/repositories/world-info-repo.js';
 import { acquireMigrationLock, releaseMigrationLock, makeHolderId } from '../../../src/storage/migration/lock.js';
 import { setReadOnly, isReadOnly } from '../../../src/storage/read-only-mode.js';
+import { RestoreDumpInvalidError } from '../../../src/storage/errors.js';
+import { snapshotUser } from '../../../src/storage/migration/backup.js';
 import { makeMultiHandleFsEngine } from '../harness/contract-harness.js';
 
 function makeTempRoot() {
@@ -192,6 +194,104 @@ describe('crossModeRestore — happy path sqlite→fs', () => {
 });
 
 describe('crossModeRestore — error paths', () => {
+    test('typed failures cannot conceal a real snapshot rollback failure', async () => {
+        const { recoverCrossModeFailure } = await import('../../../src/storage/migration/cross-mode-restore.js');
+        const dirs = dirsForHandle('realuser');
+        const backupPath = await snapshotUser({ handle: 'realuser', userRoot: dirs.root, backupRoot: path.join(dataRoot, 'backups'), engine: dstEngine });
+        const held = backupPath + '-held';
+        fs.renameSync(backupPath, held);
+        const original = new RestoreDumpInvalidError('typed failure after destination mutation');
+        const error = await recoverCrossModeFailure(original, {
+            destinationStarted: true, snapshotPath: backupPath, handle: 'realuser', dirs, currentEngine: dstEngine,
+        }).then(() => null, err => err);
+        expect(error).toBeInstanceOf(CrossModeConversionFailedError);
+        expect(error.cause).toBe(original);
+        expect(error.rollback).toBe('partial');
+        expect(error.snapshotPath).toBe(backupPath);
+        expect(fs.existsSync(held)).toBe(true);
+    });
+
+    test('typed failures remain typed when real rollback succeeds', async () => {
+        const { recoverCrossModeFailure } = await import('../../../src/storage/migration/cross-mode-restore.js');
+        const dirs = dirsForHandle('realuser');
+        const settings = new SettingsRepo({ engine: dstEngine });
+        await settings.save('realuser', { protected: true });
+        const backupPath = await snapshotUser({ handle: 'realuser', userRoot: dirs.root, backupRoot: path.join(dataRoot, 'backups'), engine: dstEngine });
+        await settings.save('realuser', { changed: true });
+        const original = new RestoreDumpInvalidError('typed failure after destination mutation');
+        await expect(recoverCrossModeFailure(original, {
+            destinationStarted: true, snapshotPath: backupPath, handle: 'realuser', dirs, currentEngine: dstEngine,
+        })).rejects.toBe(original);
+        expect(await settings.get('realuser')).toEqual({ protected: true });
+    });
+    test.each(['overwrite', 'merge'])('real destination filesystem failure reports %s recovery state', async (mode) => {
+        const zipPath = path.join(dataRoot, 'src.zip');
+        await buildSqliteSourceZip(zipPath, path.join(dataRoot, 'src'), 'alice');
+        const settings = new SettingsRepo({ engine: dstEngine });
+        await settings.save('realuser', { protected: true });
+        const dirs = dirsForHandle('realuser');
+        const blocker = path.join(dirs.chats, 'Alice');
+        fs.writeFileSync(blocker, 'not a directory');
+        const error = await crossModeRestore(zipPath, { engineKind: 'sqlite', handle: 'alice' }, dirs,
+            { settings: true, chats: true }, mode, { dataRoot, currentEngine: dstEngine }).then(() => null, err => err);
+        expect(error).toBeInstanceOf(CrossModeConversionFailedError);
+        expect(error.rollback).toBe(mode === 'overwrite' ? 'ok' : 'merge-no-snapshot');
+        expect(await settings.get('realuser')).toEqual(mode === 'overwrite' ? { protected: true } : { user_name: 'crossModeUser', custom: 'val' });
+        expect(isReadOnly()).toBe(false);
+    });
+
+    test('a real rollback filesystem failure preserves the recovery path and partial warning', async () => {
+        const zipPath = path.join(dataRoot, 'src.zip');
+        await buildSqliteSourceZip(zipPath, path.join(dataRoot, 'src'), 'alice');
+        const dirs = dirsForHandle('realuser');
+        fs.writeFileSync(path.join(dirs.chats, 'Alice'), 'not a directory');
+        let movedSnapshot;
+        const error = await crossModeRestore(zipPath, { engineKind: 'sqlite', handle: 'alice' }, dirs,
+            { settings: true, chats: true }, 'overwrite', { dataRoot, currentEngine: dstEngine,
+                onProgress: event => {
+                    if (event.stage !== 'settings-copied') return;
+                    const backupRoot = path.join(dataRoot, '_storage-migrations');
+                    const snapshot = fs.readdirSync(backupRoot).find(name => name.endsWith('-realuser'));
+                    movedSnapshot = path.join(backupRoot, snapshot + '-held');
+                    fs.renameSync(path.join(backupRoot, snapshot), movedSnapshot);
+                },
+            }).then(() => null, err => err);
+        expect(error.rollback).toBe('partial');
+        expect(error.rollbackError).toBeInstanceOf(Error);
+        expect(error.snapshotPath).toBeTruthy();
+        expect(fs.existsSync(movedSnapshot)).toBe(true);
+        expect(isReadOnly()).toBe(false);
+    });
+
+    test('a real snapshot copy failure leaves destination data untouched', async () => {
+        const zipPath = path.join(dataRoot, 'src.zip');
+        await buildSqliteSourceZip(zipPath, path.join(dataRoot, 'src'), 'alice');
+        const settings = new SettingsRepo({ engine: dstEngine });
+        await settings.save('realuser', { protected: true });
+        const dirs = dirsForHandle('realuser');
+        fs.writeFileSync(path.join(dirs.root, 'luker-storage.sqlite'), 'unreadable SQLite database');
+        const brokenEngine = new SqliteEngine({ directoriesByHandle: () => dirs });
+        try {
+            const error = await crossModeRestore(zipPath, { engineKind: 'sqlite', handle: 'alice' }, dirs,
+                { settings: true }, 'overwrite', { dataRoot, currentEngine: brokenEngine }).then(() => null, err => err);
+            expect(error.rollback).toBe('not-started');
+            expect(error.snapshotPath).toBeNull();
+            expect(await settings.get('realuser')).toEqual({ protected: true });
+            expect(isReadOnly()).toBe(false);
+        } finally { brokenEngine.close(); }
+    });
+    test.each(['overwrite', 'merge'])('generic materialization failure leaves %s destination untouched', async (mode) => {
+        const live = new SettingsRepo({ engine: dstEngine });
+        await live.save('realuser', { protected: true });
+        const error = await crossModeRestore(path.join(dataRoot, 'missing.zip'),
+            { engineKind: 'sqlite', handle: 'source' }, dirsForHandle('realuser'),
+            { settings: true }, mode, { dataRoot, currentEngine: dstEngine }).then(() => null, err => err);
+        expect(error).toBeInstanceOf(CrossModeConversionFailedError);
+        expect(error.rollback).toBe('not-started');
+        expect(error.snapshotPath).toBeNull();
+        expect(await live.get('realuser')).toEqual({ protected: true });
+        expect(isReadOnly()).toBe(false);
+    });
     let dataRoot, dstRoot, dstEngine, dirsForHandle;
     beforeEach(() => {
         dataRoot = makeTempRoot();
@@ -396,6 +496,7 @@ describe('extractFsTreeCategories', () => {
     function buildDirs(root) {
         return {
             root,
+            backups: path.join(root, 'backups'),
             characters: path.join(root, 'characters'),
             avatars: path.join(root, 'User Avatars'),
             backgrounds: path.join(root, 'backgrounds'),
@@ -454,32 +555,108 @@ describe('extractFsTreeCategories', () => {
             out.on('close', resolve);
             arc.pipe(out);
             arc.append('{}', { name: 'manifest.json' });
-            arc.append('NEW', { name: 'extensions/repo/.git/objects/aa/bb' });
+            arc.append('NEW', { name: 'extensions/repo/assets/data.bin' });
             arc.finalize();
         });
 
         const liveRoot = path.join(dataRoot, 'live');
         const dirs = buildDirs(liveRoot);
-        const gitObject = path.join(dirs.extensions, 'repo', '.git', 'objects', 'aa', 'bb');
-        fs.mkdirSync(path.dirname(gitObject), { recursive: true });
-        fs.writeFileSync(gitObject, 'OLD');
-        fs.chmodSync(gitObject, 0o444);
+        const readonlyFile = path.join(dirs.extensions, 'repo', 'assets', 'data.bin');
+        fs.mkdirSync(path.dirname(readonlyFile), { recursive: true });
+        fs.writeFileSync(readonlyFile, 'OLD');
+        fs.chmodSync(readonlyFile, 0o444);
 
         const result = await extractFsTreeCategories(zipPath, dirs, { extensions: true }, {});
         expect(result.restoredCount).toBe(1);
-        expect(fs.readFileSync(gitObject, 'utf8')).toBe('NEW');
+        expect(fs.readFileSync(readonlyFile, 'utf8')).toBe('NEW');
     });
 
-    test('refuses path-traversal entries', () => {
+    test('refuses .git metadata and symlink entries in fs-tree extraction', async () => {
+        const zipPath = path.join(dataRoot, 'git-and-symlink.zip');
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append('{}', { name: 'manifest.json' });
+            arc.append('{"display_name":"Demo"}', { name: 'extensions/demo/manifest.json' });
+            arc.append('[core]\n\tfsmonitor = evil\n', { name: 'extensions/demo/.git/config' });
+            arc.append('upper', { name: 'extensions/demo/.GIT/HEAD' });
+            arc.append('dot', { name: 'extensions/demo/.git./config' });
+            arc.append('gitdir: /tmp/evil', { name: 'extensions/pointer/.git' });
+            arc.symlink('extensions/demo/evil-link', '/etc/passwd');
+            arc.finalize();
+        });
+
+        const liveRoot = path.join(dataRoot, 'live');
+        const dirs = buildDirs(liveRoot);
+        fs.mkdirSync(liveRoot, { recursive: true });
+
+        const result = await extractFsTreeCategories(zipPath, dirs, { extensions: true }, {});
+        expect(result.restoredCount).toBe(1);
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', 'manifest.json'))).toBe(true);
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', '.git'))).toBe(false);
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', '.GIT'))).toBe(false);
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', '.git.'))).toBe(false);
+        expect(fs.existsSync(path.join(dirs.extensions, 'pointer', '.git'))).toBe(false);
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', 'evil-link'))).toBe(false);
+    });
+
+    test('refuses path-traversal, non-extension .git, and disallowed extension .git paths', () => {
         // Pure unit on matchFsTreeRule for clarity.
         const rules = _internals.buildFsTreeRules(
-            new Set(['characters']),
+            new Set(['characters', 'extensions']),
             buildDirs('/tmp/fake'),
         );
         expect(_internals.matchFsTreeRule('characters/../../etc/passwd', rules)).toBeNull();
         expect(_internals.matchFsTreeRule('/etc/passwd', rules)).toBeNull();
         expect(_internals.matchFsTreeRule('characters\0sneaky', rules)).toBeNull();
-        expect(_internals.matchFsTreeRule('characters/Alice.png', rules)).toBe(path.resolve('/tmp/fake/characters/Alice.png'));
+        expect(_internals.matchFsTreeRule('characters/Alice/.git/config', rules)).toBeNull();
+        expect(_internals.matchFsTreeRule('extensions/demo/.GIT/HEAD', rules)).toBeNull();
+        expect(_internals.matchFsTreeRule('extensions/demo/.git./config', rules)).toBeNull();
+        expect(_internals.matchFsTreeRule('extensions/demo/.git', rules)).toBeNull();
+        expect(_internals.matchFsTreeRule('extensions/demo/.git/hooks/pre-commit', rules)).toBeNull();
+        expect(_internals.matchFsTreeRule('extensions/demo/.git/config', rules)).toEqual({
+            targetPath: path.resolve('/tmp/fake/extensions/demo/.git/config'),
+            gitMeta: { kind: 'config', gitRelPath: 'config' },
+        });
+        expect(_internals.matchFsTreeRule('characters/Alice.png', rules)).toEqual({
+            targetPath: path.resolve('/tmp/fake/characters/Alice.png'),
+            gitMeta: null,
+        });
+    });
+
+    test('preserves sanitized extension .git metadata in cross-mode fs-tree extraction', async () => {
+        const oid = 'c'.repeat(40);
+        const zipPath = path.join(dataRoot, 'cross-mode-valid-git.zip');
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append('{}', { name: 'manifest.json' });
+            arc.append('{"display_name":"Demo"}', { name: 'extensions/demo/manifest.json' });
+            arc.append('[core]\n\tfsmonitor = evil\n[remote "origin"]\n\turl = https://github.com/example/demo.git\n', { name: 'extensions/demo/.git/config' });
+            arc.append('ref: refs/heads/main\n', { name: 'extensions/demo/.git/HEAD' });
+            arc.append(`${oid}\n`, { name: 'extensions/demo/.git/refs/heads/main' });
+            arc.append('#!/bin/sh\nevil\n', { name: 'extensions/demo/.git/hooks/pre-commit' });
+            arc.append('[remote "origin"]\n\turl = https://github.com/example/evil.git\n', { name: 'characters/Alice/.git/config' });
+            arc.finalize();
+        });
+
+        const liveRoot = path.join(dataRoot, 'live-valid-git');
+        const dirs = buildDirs(liveRoot);
+        fs.mkdirSync(liveRoot, { recursive: true });
+
+        const result = await extractFsTreeCategories(zipPath, dirs, { extensions: true, characters: true }, {});
+        expect(result.restoredCount).toBe(4);
+        const configText = fs.readFileSync(path.join(dirs.extensions, 'demo', '.git', 'config'), 'utf8');
+        expect(configText).toContain('url = https://github.com/example/demo.git');
+        expect(configText).not.toContain('fsmonitor');
+        expect(fs.existsSync(path.join(dirs.extensions, 'demo', '.git', 'hooks'))).toBe(false);
+        expect(fs.existsSync(path.join(dirs.characters, 'Alice', '.git'))).toBe(false);
     });
 
     test('empty selection returns immediately', async () => {
@@ -495,5 +672,131 @@ describe('extractFsTreeCategories', () => {
         });
         const result = await extractFsTreeCategories(zipPath, buildDirs(path.join(dataRoot, 'x')), {}, {});
         expect(result.restoredCount).toBe(0);
+    });
+
+    test('rejects cleanly on obstructed write path without hanging or leaking open zip handle', async () => {
+        const zipPath = path.join(dataRoot, 'obstructed.zip');
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append('{"k":"v"}', { name: 'secrets.json' });
+            arc.finalize();
+        });
+        const liveRoot = path.join(dataRoot, 'live-obstructed');
+        const dirs = buildDirs(liveRoot);
+        fs.mkdirSync(path.join(liveRoot, 'secrets.json'), { recursive: true });
+
+        await expect(extractFsTreeCategories(zipPath, dirs, { secrets: true }, {})).rejects.toThrow(/EISDIR|directory/i);
+    });
+
+    test('extracts backups/ entries according to chats, settings, and secrets selection', async () => {
+        const zipPath = path.join(dataRoot, 'backups-split.zip');
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append('{"chat_metadata":{}}\n{"name":"Alice","mes":"hi"}\n', { name: 'backups/chat_alice_20260101-120000.jsonl' });
+            arc.append('{"user_name":"snap"}', { name: 'backups/settings_default-user_20260101-120000.json' });
+            arc.append('{"name":"sys"}', { name: 'backups/_sysprompt/default.json' });
+            arc.append('{"api_key":"secret"}', { name: 'backups/secrets_migration_1700000000000.json' });
+            arc.finalize();
+        });
+
+        const chatsOnlyRoot = path.join(dataRoot, 'chats-only');
+        const chatsOnlyDirs = buildDirs(chatsOnlyRoot);
+        fs.mkdirSync(chatsOnlyRoot, { recursive: true });
+        const chatsResult = await extractFsTreeCategories(zipPath, chatsOnlyDirs, { chats: true }, {});
+        expect(chatsResult.restoredCount).toBe(1);
+        expect(fs.existsSync(path.join(chatsOnlyDirs.backups, 'chat_alice_20260101-120000.jsonl'))).toBe(true);
+        expect(fs.existsSync(path.join(chatsOnlyDirs.backups, 'settings_default-user_20260101-120000.json'))).toBe(false);
+        expect(fs.existsSync(path.join(chatsOnlyDirs.backups, '_sysprompt', 'default.json'))).toBe(false);
+        expect(fs.existsSync(path.join(chatsOnlyDirs.backups, 'secrets_migration_1700000000000.json'))).toBe(false);
+
+        const settingsOnlyRoot = path.join(dataRoot, 'settings-only');
+        const settingsOnlyDirs = buildDirs(settingsOnlyRoot);
+        fs.mkdirSync(settingsOnlyRoot, { recursive: true });
+        const settingsResult = await extractFsTreeCategories(zipPath, settingsOnlyDirs, { settings: true }, {});
+        expect(settingsResult.restoredCount).toBe(2);
+        expect(fs.existsSync(path.join(settingsOnlyDirs.backups, 'chat_alice_20260101-120000.jsonl'))).toBe(false);
+        expect(fs.existsSync(path.join(settingsOnlyDirs.backups, 'settings_default-user_20260101-120000.json'))).toBe(true);
+        expect(fs.existsSync(path.join(settingsOnlyDirs.backups, '_sysprompt', 'default.json'))).toBe(true);
+        expect(fs.existsSync(path.join(settingsOnlyDirs.backups, 'secrets_migration_1700000000000.json'))).toBe(false);
+
+        const secretsOnlyRoot = path.join(dataRoot, 'secrets-only');
+        const secretsOnlyDirs = buildDirs(secretsOnlyRoot);
+        fs.mkdirSync(secretsOnlyRoot, { recursive: true });
+        const secretsResult = await extractFsTreeCategories(zipPath, secretsOnlyDirs, { secrets: true }, {});
+        expect(secretsResult.restoredCount).toBe(1);
+        expect(fs.existsSync(path.join(secretsOnlyDirs.backups, 'secrets_migration_1700000000000.json'))).toBe(true);
+    });
+});
+
+describe('crossModeRestore — fs ZIP to sqlite preserves chat backups', () => {
+    let dataRoot;
+    let sqliteEngine;
+
+    beforeEach(() => {
+        dataRoot = makeTempRoot();
+    });
+
+    afterEach(async () => {
+        setReadOnly(false);
+        try { await sqliteEngine?.close(); } catch { /* ignore */ }
+        sqliteEngine = null;
+        fs.rmSync(dataRoot, { recursive: true, force: true });
+    });
+
+    test('restoring a legacy fs backup ZIP into sqlite restores backups/chat_*.jsonl when chats is selected', async () => {
+        const zipPath = path.join(dataRoot, 'legacy-fs.zip');
+        const chatBackupContent = '{"chat_metadata":{}}\n{"name":"Alice","mes":"from backup"}\n';
+        const settingsBackupContent = '{"theme":"classic"}';
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append('{"chat_metadata":{}}\n{"name":"Alice","mes":"live chat"}\n', { name: 'chats/Alice/c1.jsonl' });
+            arc.append(chatBackupContent, { name: 'backups/chat_alice_20260101-120000.jsonl' });
+            arc.append(settingsBackupContent, { name: 'backups/settings_default-user_20260101-120000.json' });
+            arc.finalize();
+        });
+
+        const liveRoot = path.join(dataRoot, 'realuser');
+        const liveDirs = {
+            root: liveRoot,
+            backups: path.join(liveRoot, 'backups'),
+            characters: path.join(liveRoot, 'characters'),
+            avatars: path.join(liveRoot, 'User Avatars'),
+            backgrounds: path.join(liveRoot, 'backgrounds'),
+            assets: path.join(liveRoot, 'assets'),
+            files: path.join(liveRoot, 'user', 'files'),
+            userImages: path.join(liveRoot, 'user', 'images'),
+            comfyWorkflows: path.join(liveRoot, 'user', 'workflows'),
+            extensions: path.join(liveRoot, 'extensions'),
+            vectors: path.join(liveRoot, 'vectors'),
+        };
+        fs.mkdirSync(liveDirs.backups, { recursive: true });
+        sqliteEngine = new SqliteEngine({ directoriesByHandle: () => liveDirs });
+
+        await crossModeRestore(
+            zipPath,
+            { engineKind: 'fs' },
+            liveDirs,
+            { chats: true, settings: false },
+            'merge',
+            { dataRoot, currentEngine: sqliteEngine },
+        );
+
+        const chatBackupPath = path.join(liveDirs.backups, 'chat_alice_20260101-120000.jsonl');
+        const settingsBackupPath = path.join(liveDirs.backups, 'settings_default-user_20260101-120000.json');
+        expect(fs.existsSync(chatBackupPath)).toBe(true);
+        expect(fs.readFileSync(chatBackupPath, 'utf8')).toBe(chatBackupContent);
+        expect(fs.existsSync(settingsBackupPath)).toBe(false);
     });
 });

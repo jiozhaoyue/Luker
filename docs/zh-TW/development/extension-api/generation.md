@@ -44,12 +44,13 @@ context.generateTask({
     apiPresetName?: string = '',                  // 連線設定名稱(例如 'claude')
     llmPresetName?: string = '',                  // chat completion preset 名稱(例如 'low-temp')
     tools?: Array | null = null,                  // OpenAI 風格的工具定義
-    toolChoice?: 'auto' | 'none' | object = 'auto',
+    toolChoice?: 'auto' | 'required' | 'none' | object = 'auto',
     jsonSchema?: object | null = null,            // 結構化輸出模式(與 tools 互斥)
-    functionCallMode?: 'auto' | 'native' | 'prompt_xml' | 'prompt_json' = 'auto',
+    functionCallMode?: 'auto' | 'native' | 'prompt_xml' = 'auto',
     functionCallOptions?: object | null = null,   // 例如 { protocolStyle, requiredFunctionName }
     abortSignal?: AbortSignal | null = null,
-    substituteMacros?: boolean = true,            // 解析 taskMessages.content 中的 {{...}};編輯器類流程需關閉
+    substituteMacros?: boolean = true,            // 解析 taskMessages.content 中的 {{...}}；編輯器類流程需關閉
+    activity?: boolean | object = true,           // 預設附帶全域隱式活動租約；傳入 false 退出或傳入物件覆寫設定
 }): Promise<{
     assistantText: string,
     toolCalls: Array<{ name, args, raw }>,
@@ -143,10 +144,9 @@ functionCallOptions: { requiredFunctionName: 'my_fn' },
 
 | 模式 | 何時選用 |
 |------|----------|
-| `'auto'`（預設） | 由執行時根據當前連線設定自動決定。 |
+| `'auto'` | 預設值。遵循解析後連線設定的純文字函式呼叫設定：提供 `apiPresetName` 時依對應設定，否則遵循目前連線；啟用時使用 `'prompt_xml'`，否則使用 `'native'`。 |
 | `'native'` | 強制使用原生工具呼叫（例如 OpenAI tools / Anthropic tool_use）。 |
-| `'prompt_xml'` | 把工具定義嵌入 system prompt 作為 XML —— 適合不支援原生工具呼叫的模型。 |
-| `'prompt_json'` | 把工具定義作為 JSON 嵌入 prompt。 |
+| `'prompt_xml'` | 強制使用純文字 XML 工具呼叫，將工具定義嵌入 system prompt —— 適合不支援原生工具呼叫的模型。 |
 
 ### 結構化輸出 （JSON Schema）
 
@@ -202,6 +202,7 @@ try {
 | `rate_limit` | 觸發限流（429）。 |
 | `invalid_input` | 選項不合法（例如同時傳了 `tools` 和 `jsonSchema`，或 `worldInfoSource:'custom'` 但未傳 `customWorldInfoMessages`）。 |
 | `unsupported_api` | 解析出的請求 API 在執行時不支援。 |
+| `capability_conflict` | 不可重試的服務商或模型能力衝突，例如解析後的模型不支援目前參數或功能組合，或發送方回傳了 `nonRetryable` 錯誤；同時設定 `error.nonRetryable = true`，並在存在時保留 `error.status`。 |
 | `stream_unavailable` | 解析後的請求 API 不支援透過 `generateTaskStream` 進行串流（kobold / koboldhorde / novel / textgenerationwebui）。 |
 | `tool_call_parse` | 模型回傳的 tool call `arguments` 無法 `JSON.parse`。 |
 | `json_schema_violation` | `jsonSchema` 模式驗證失敗。 |
@@ -254,7 +255,7 @@ return {
 
 ### 串流回應
 
-`generateTask` 不管走哪種傳輸均回傳終態結果。如果互動式場景需要在模型生成過程中即時渲染 token，請使用 `context.generateTaskStream`——它會回傳一對 split-stream：一個用於消費 delta 增量的 `AsyncIterable`，以及一個 `Promise` 取得與 `generateTask` 相同形態的終態結果。它始終走 OpenAI 族的串流 sender，不再讀預設的 `stream_openai` 欄位，因為「消費 chunk」本身就是呼叫方明確表達的訴求。
+`generateTask` 不管走哪種傳輸均回傳終態結果。如果互動式場景需要在模型生成過程中即時渲染 token，請使用 `context.generateTaskStream`——它會回傳一對 split-stream：一個用於消費 delta 增量的 `AsyncIterable`，以及一個 `Promise` 取得與 `generateTask` 相同形態的終態結果。它始終走 OpenAI 族的串流 sender，不讀取預設的 `stream_openai` 欄位，因為「消費 chunk」本身就是呼叫方明確表達的訴求。
 
 ```js
 const { stream, result } = context.generateTaskStream({
@@ -308,6 +309,57 @@ type StreamChunk =
 #### 不消費 stream 的情形
 
 直接 `await result` 也是合法的。在任何消費方掛接之前到達的增量會被丟棄（不為延遲消費快取），但內部累加器仍會構造出完整的終態 `result`。當你只想取得回應形態、不需要逐 token 渲染時使用此模式。
+
+### resolveTaskAi
+
+依 Luker 統一回退鏈路解析擴充套件 LLM 任務實際使用的連線設定檔（`apiPresetName`）與提示詞預設（`llmPresetName`），擴充套件無需直接讀取 `extensionSettings.connectionManager`。
+
+```ts
+context.resolveTaskAi(options?: {
+    role?: 'auxiliary' | 'main';     // 預設：'auxiliary'
+    ownConnection?: string;
+    ownPreset?: string;
+    pluginConnection?: string;
+    pluginPreset?: string;
+    fallbackConnection?: string;
+    fallbackPreset?: string;
+    defaultBuiltin?: string;
+}): {
+    apiPresetName: string;
+    llmPresetName: string;
+    connectionSource: 'own' | 'plugin' | 'fallback' | 'global' | 'main';
+    presetSource: 'own' | 'plugin' | 'fallback' | 'global' | 'builtin' | 'main';
+}
+```
+
+- **`role: 'auxiliary'`（預設）** —— 適用於背景輔助任務（記憶圖擷取、網路搜尋、AI 迭代等）：
+  - 連線依「單任務覆寫 `ownConnection` → 擴充套件預設 `pluginConnection` → 回退項 `fallbackConnection` → 全域背景輔助模型（`connectionManager.auxiliaryProfile`）→ 目前主對話連線（`''`，`connectionSource: 'main'`）」依序解析。
+  - 預設依「單任務覆寫 `ownPreset` → 擴充套件預設 `pluginPreset` → 回退項 `fallbackPreset` → 全域背景預設覆寫（`connectionManager.auxiliaryPreset`）→ 官方內建乾淨預設（`defaultBuiltin` 或 `plugin-only`）」依序解析，避免背景任務留空時誤用主對話 RP 預設。
+- **`role: 'main'`** —— 適用於主筆或導演任務：
+  - 連線依「`ownConnection` → `pluginConnection` → 目前主對話連線」解析，不繼承全域背景輔助模型。
+  - 預設依「`ownPreset` → `pluginPreset` → `defaultBuiltin`（若指定）或目前主對話預設（`''`）」解析。
+
+```js
+const ctx = Luker.getContext();
+const { apiPresetName, llmPresetName } = ctx.resolveTaskAi({
+    role: 'auxiliary',
+    ownConnection: settings.recallApiPresetName,
+    ownPreset: settings.recallPresetName,
+    pluginConnection: settings.defaultApiPresetName,
+    pluginPreset: settings.defaultPresetName,
+});
+const result = await ctx.generateTask({ apiPresetName, llmPresetName, taskMessages });
+```
+
+### 後台活動保護
+
+`generateTask` 與 `generateTaskStream` 均接受 `activity` 選項，預設為 `true`：
+
+- **`true`** —— 預設值。自動申請一條全域隱式活動租約，欄位為 `source: 'core:generate-task'`、`scope: 'global'`、`ambient: true`、`guardUnload: true`、`keepAlive: true`，在請求執行期間維持瀏覽器離開頁面提醒與行動端後台保活，但不觸發應用內切換聊天確認。
+- **`false`** —— 本次呼叫不自動申請活動租約。
+- **純物件** —— 覆寫預設租約選項中的任意欄位：`source`、`label`、`scope`、`guardUnload`、`guardChatSwitch`、`keepAlive`、`ambient`、`onCancel`。若傳入 `scope: 'chat'`，同時會納入應用內切換聊天確認保護。
+
+對於 `generateTaskStream`，租約從呼叫開始持續持有，直至終態 `result` 解決或拒絕為止。詳見[外掛整合 → 後台活動保護](/zh-TW/development/extension-api/plugin-integration#後台活動保護)。
 
 ## 訊息接管
 
@@ -456,7 +508,7 @@ context.unregisterFunctionTool('my_plugin_tool');
 
 ## 底層參考
 
-下面這些是 `generateTask` 背後的底層原語。除非你的場景 `generateTask` 真的覆蓋不了 —— 例如需要串流回應、需要在重試之間改寫請求、要接非標準管線 —— 否則不建議直接呼叫。
+下面這些是 `generateTask` 背後的底層原語。除非你的場景 `generateTask` 真的覆蓋不了 —— 例如需要在重試之間改寫請求或接入非標準管線 —— 否則不建議直接呼叫。
 
 ### 連線設定 （Connection Profile） 解析
 
@@ -494,7 +546,8 @@ const result = await sendOpenAIRequest('quiet', messages, signal, {
 
 | 參數 | 用途 |
 |------|------|
-| `llmPresetName` | 載入 chat completion preset 來覆寫**生成參數**（溫度、top_p、frequency_penalty、max_tokens 等）。不影響連線欄位。 |
+| `llmPresetName` | 載入 chat completion preset 來覆寫**生成參數**（溫度、top_p、frequency_penalty、max_tokens 等）。支援使用者預設名稱、內建預設參照（`context.presets.builtins.REFS.*`）或 `context.presets.builtins.CURRENT_PRESET_SENTINEL`。不影響連線欄位。 |
+| `llmPresetOverride` | 僅本次請求生效的內聯聊天補全預設物件，以唯讀方式覆寫生成參數並略過連線欄位；優先序高於 `llmPresetName`。 |
 | `apiPresetName` | 連線設定名稱。內部解析。如果同時傳了 `apiSettingsOverride`，以顯式 override 為準。 |
 | `apiSettingsOverride` | 直接用物件覆寫連線設定（通常來自 `connectionProfiles.resolve`）。優先序高於 `apiPresetName`。 |
 | `requestScope` | 設為 `'extension_internal'` 可跳過主聊天的 CHAT_COMPLETION 鉤子。 |
@@ -537,14 +590,15 @@ generateRaw(params: {
     llmPresetName?: string,
     apiPresetName?: string,
     apiSettingsOverride?: object | null,
+    activity?: boolean | object,
 }): Promise<string>
 ```
 
-把字面量 `prompt` 發到當前後端，不涉及聊天歷史、世界書、角色卡或擴充提示詞。回傳後處理過的回應文字。用於工具型呼叫——標題化、分類、改寫——這時你想對輸入有完全控制。
+把字面量 `prompt` 發到當前後端，不涉及聊天歷史、世界書、角色卡或擴充提示詞。回傳後處理過的回應文字。用於工具型呼叫——標題化、分類、改寫——這時你想對輸入有完全控制。`activity` 預設為 `true`，即 `source: 'core:generate-raw'` 的全域隱式租約；傳入 `false` 可退出，或傳入租約選項物件覆寫設定。
 
 ### generateRawData
 
-參數同 `generateRaw`，但回傳原始 API 回應物件而非後處理過的字串。當你需要 `generateRaw` 折疊掉的欄位（例如 `reasoning`）時使用。
+參數同 `generateRaw` 且同樣支援 `activity`，但回傳原始 API 回應物件而非後處理過的字串。當你需要 `generateRaw` 折疊掉的 `reasoning` 之類欄位時使用。
 
 ### generateQuietPrompt
 
@@ -560,6 +614,8 @@ generateQuietPrompt(params: {
     jsonSchema?: object | null,
     removeReasoning?: boolean,
     trimToSentence?: boolean,
+    llmPresetName?: string,
+    llmPresetOverride?: object | null,
 }): Promise<string>
 ```
 
@@ -577,6 +633,10 @@ generateQuietPrompt(params: {
 | `jsonSchema` | 結構化輸出 schema；結果會變成序列化 JSON |
 | `removeReasoning` | 依當前範本剝除推理區塊 |
 | `trimToSentence` | 截到最後一個完整句子 |
+| `llmPresetName` | 僅本次呼叫生效的唯讀聊天補全預設名稱或內建參照，用於提示詞組裝與請求發送，不修改全域設定 |
+| `llmPresetOverride` | 僅本次呼叫生效的內聯唯讀聊天補全預設物件，優先序高於 `llmPresetName`，不修改全域設定 |
+
+`context.generate(type, options, dryRun)` 同樣支援在 `options` 中傳入 `llmPresetName` 與 `llmPresetOverride`，`GENERATION_AFTER_COMMANDS` 監聽器亦可在 `params` 上為目前回合指定這兩個欄位。兩種方式均不修改全域 `oai_settings`、不操作 `#settings_preset_openai`，也不觸發預設變更事件。
 
 ### generateRaw vs generateQuietPrompt
 
@@ -627,24 +687,36 @@ class-as-namespace 輔助類別暴露不經 `Generate` 的請求生命週期。�
 
 ```ts
 ChatCompletionService.createRequestData(custom: object): object
-ChatCompletionService.sendRequest(data: object, extractData?: boolean, signal?: AbortSignal): Promise<{ content, reasoning } | object | AsyncGenerator>
-ChatCompletionService.processRequest(requestData: object, options: object, extractData?: boolean, signal?: AbortSignal): Promise<...>
+ChatCompletionService.sendRequest(
+    data: object,
+    extractData?: boolean,
+    signal?: AbortSignal,
+    requestOptions?: { activity?: boolean | object },
+): Promise<{ content, reasoning } | object | (() => AsyncGenerator)>
+ChatCompletionService.processRequest(
+    requestData: object,
+    options: { presetName?: string, activity?: boolean | object },
+    extractData?: boolean,
+    signal?: AbortSignal,
+): Promise<...>
 ```
 
 包裹 `/api/backends/chat-completions/generate` 端點。`processRequest` 透過 `getPresetManager('openai')` 加上具名預設應用。
 
 非串流回傳 `{ content, reasoning }`（`extractData: false` 時回傳原始 JSON）。串流回傳一個 async-generator factory，產出 `{ text, swipes, state }`。
 
+`sendRequest` 透過 `requestOptions`、`processRequest` 透過 `options.activity` 均預設附帶 `source: 'core:custom-request'` 的全域隱式租約，該引數不會序列化進請求體；傳入 `false` 可退出，傳入物件可覆寫租約欄位。串流請求分階段持有租約：建立 SSE 連線期間由 `sendRequest` 持有，隨後僅在呼叫並疊代回傳的 async-generator factory 時才申請租約並在 `finally` 中釋放。
+
 ### TextCompletionService
 
 ```ts
 TextCompletionService.createRequestData({ stream, prompt, ... }): object
-TextCompletionService.sendRequest(data, extractData?, signal?): Promise<...>
+TextCompletionService.sendRequest(data, extractData?, signal?, requestOptions?): Promise<...>
 TextCompletionService.constructPrompt(prompt: ChatMessage[], instructPreset, instructSettings): string
 TextCompletionService.processRequest(requestData, options, extractData?, signal?): Promise<...>
 ```
 
-`ChatCompletionService` 對 text-completion 後端的鏡像。`constructPrompt` 把聊天訊息陣列格式化為單一的 instruct 格式字串。
+`ChatCompletionService` 對 text-completion 後端的鏡像，具備相同的 `requestOptions.activity`、`processRequest` 的 `options.activity` 以及串流分段租約行為，`requestOptions` 不會進入請求體。`constructPrompt` 把聊天訊息陣列格式化為單一的 instruct 格式字串。
 
 ### ConnectionManagerRequestService
 

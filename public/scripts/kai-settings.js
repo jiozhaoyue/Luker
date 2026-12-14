@@ -1,5 +1,4 @@
 import {
-    ensureFullSettingsLoaded,
     getRequestHeaders,
     saveSettingsDebounced,
     getStoppingStrings,
@@ -17,16 +16,22 @@ import {
 import { t } from './i18n.js';
 import { autoSelectInstructPreset } from './instruct-mode.js';
 import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
+import { readPresetDocument } from './named-resource-read.js';
 
 import {
     power_user,
 } from './power-user.js';
 import { getEventSourceStream } from './sse-stream.js';
-import { buildPresetNameIndexMap, getOrderedPresetNames, getSortableDelay, versionCompare } from './utils.js';
+import { onLukerResponseMeta } from './ws-delivery.js';
+import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
+import { peekPresetSlot, readPresetDocumentSync } from './util/lazy-preset-slots.js';
+import { hydrateIndexedPresetEntries, trackPresetApplication } from './util/preset-hydration.js';
+import { getOrderedPresetNames, getSortableDelay, versionCompare } from './utils.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
 
 export let koboldai_settings;
 export let koboldai_setting_names;
+let koboldPresetSelectionToken = 0;
 
 export const kai_settings = {
     temp: 1,
@@ -97,11 +102,43 @@ function selectKoboldGuiPreset() {
         .trigger('change');
 }
 
-export function hydrateKoboldPresetData(data = {}) {
-    koboldai_setting_names = buildPresetNameIndexMap(data.koboldai_setting_names ?? koboldai_setting_names);
-    koboldai_settings = Array.isArray(data.koboldai_settings)
-        ? data.koboldai_settings.map((item) => typeof item === 'string' ? JSON.parse(item) : null)
-        : [];
+export function hydrateKoboldPresetData(data = {}, options = {}) {
+    const hydrated = hydrateIndexedPresetEntries({
+        currentNames: koboldai_setting_names,
+        currentBodies: koboldai_settings,
+        nextNamesInput: data.koboldai_setting_names,
+        nextBodiesInput: data.koboldai_settings,
+        preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'kobold', loadSync: readPresetDocumentSync },
+    });
+    koboldai_setting_names = hydrated.names;
+    koboldai_settings = hydrated.bodies;
+}
+
+export async function ensureKoboldPresetHydrated(name, { signal } = {}) {
+    const presetName = String(name ?? '').trim();
+    if (!presetName || presetName === 'gui') {
+        return null;
+    }
+    const existingIdx = koboldai_setting_names?.[presetName];
+    const existing = Number.isInteger(existingIdx) ? peekPresetSlot(koboldai_settings, existingIdx) : null;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        return existing;
+    }
+
+    const fetched = await readPresetDocument('kobold', presetName, { signal });
+    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+        throw new Error(`Kobold preset "${presetName}" payload is not a JSON object`);
+    }
+    const idx = koboldai_setting_names?.[presetName];
+    if (Number.isInteger(idx)) {
+        const current = peekPresetSlot(koboldai_settings, idx);
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
+            koboldai_settings[idx] = fetched;
+        }
+        return koboldai_settings[idx];
+    }
+    return fetched;
 }
 
 export function loadKoboldSettings(data, preset, settings) {
@@ -230,7 +267,7 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateKoboldWithStreaming(generate_data, signal, { onLukerMeta = null } = {}) {
+export async function generateKoboldWithStreaming(generate_data, signal, { onLukerMeta = null, onLukerMetaDisposer = null } = {}) {
     const response = await withProfileRetry(async () => {
         return await fetch('/api/backends/kobold/generate', {
             headers: getRequestHeaders(),
@@ -250,46 +287,49 @@ export async function generateKoboldWithStreaming(generate_data, signal, { onLuk
         },
     });
 
-    const generationId = response.headers.get('x-luker-generation-id');
-    if (generationId && typeof onLukerMeta === 'function') {
-        onLukerMeta({ generationId });
-    }
-    const persistedHeader = response.headers.get('x-luker-server-persisted');
-    if ((persistedHeader === '0' || persistedHeader === '1') && typeof onLukerMeta === 'function') {
-        onLukerMeta({ persisted: persistedHeader === '1' });
-    }
+    const { cleanup: cleanupLukerMeta, armAbortCleanup } = attachStreamingResponseMeta({
+        response,
+        expectedGenerationId: typeof generate_data?.luker_generation?.job_id === 'string'
+            ? generate_data.luker_generation.job_id
+            : '',
+        signal,
+        onLukerResponseMeta,
+        onLukerMeta,
+        onLukerMetaDisposer,
+    });
 
     if (!response.ok) {
+        cleanupLukerMeta();
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
-    const eventStream = getEventSourceStream();
-    response.body.pipeThrough(eventStream);
-    const reader = eventStream.readable.getReader();
+    armAbortCleanup();
+    let reader;
+    try {
+        const eventStream = getEventSourceStream();
+        response.body.pipeThrough(eventStream);
+        reader = eventStream.readable.getReader();
+    } catch (error) {
+        cleanupLukerMeta();
+        throw error;
+    }
 
     return async function* streamData() {
         let text = '';
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) return;
-            if (value.data === '[DONE]') continue;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                if (value.data === '[DONE]') continue;
 
-            const data = JSON.parse(value.data);
-            if (data?.luker && typeof data.luker === 'object') {
-                if (typeof onLukerMeta === 'function') {
-                    if (typeof data.luker.generation_id === 'string' && data.luker.generation_id) {
-                        onLukerMeta({ generationId: data.luker.generation_id });
-                    }
-                    if (typeof data.luker.persisted === 'boolean') {
-                        onLukerMeta({ persisted: data.luker.persisted });
-                    }
+                const data = JSON.parse(value.data);
+                if (data?.token) {
+                    text += data.token;
                 }
-                continue;
+                yield { text, swipes: [], toolCalls: [], state: {} };
             }
-            if (data?.token) {
-                text += data.token;
-            }
-            yield { text, swipes: [], toolCalls: [], state: {} };
+        } finally {
+            cleanupLukerMeta();
         }
     };
 }
@@ -546,35 +586,47 @@ export function initKoboldSettings() {
         saveSettingsDebounced();
     });
 
-    $('#settings_preset').on('change', async function () {
-        if ($('#settings_preset').find(':selected').val() != 'gui') {
-            kai_settings.preset_settings = $('#settings_preset').find(':selected').text();
-            let preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-            if (!preset) {
-                await ensureFullSettingsLoaded();
-                preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-            }
-            if (!preset) {
-                return;
-            }
-            loadKoboldSettingsFromPreset(preset);
-            setGenerationParamsFromPreset(preset);
-            $('#kobold_api-settings').find('input').prop('disabled', false);
-            $('#kobold_api-settings').css('opacity', 1.0);
-            $('#kobold_order')
-                .css('opacity', 1)
-                .sortable('enable');
-        } else {
-            kai_settings.preset_settings = 'gui';
+    $('#settings_preset').on('change', function () {
+        const selectionToken = ++koboldPresetSelectionToken;
+        return trackPresetApplication('kobold', (async () => {
+            if ($('#settings_preset').find(':selected').val() != 'gui') {
+                const selectedName = $('#settings_preset').find(':selected').text();
+                kai_settings.preset_settings = selectedName;
+                let preset = peekPresetSlot(koboldai_settings, koboldai_setting_names[selectedName]);
+                if (!preset) {
+                    try {
+                        preset = await ensureKoboldPresetHydrated(selectedName);
+                    } catch (error) {
+                        console.error(`Failed to load Kobold preset "${selectedName}"`, error);
+                        toastr.error(t`Failed to load preset.`);
+                        return;
+                    }
+                    if (selectionToken !== koboldPresetSelectionToken || $('#settings_preset').find(':selected').text() !== selectedName) {
+                        return;
+                    }
+                }
+                if (!preset) {
+                    return;
+                }
+                loadKoboldSettingsFromPreset(preset);
+                setGenerationParamsFromPreset(preset);
+                $('#kobold_api-settings').find('input').prop('disabled', false);
+                $('#kobold_api-settings').css('opacity', 1.0);
+                $('#kobold_order')
+                    .css('opacity', 1)
+                    .sortable('enable');
+            } else {
+                kai_settings.preset_settings = 'gui';
 
-            $('#kobold_api-settings').find('input').prop('disabled', true);
-            $('#kobold_api-settings').css('opacity', 0.5);
+                $('#kobold_api-settings').find('input').prop('disabled', true);
+                $('#kobold_api-settings').css('opacity', 0.5);
 
-            $('#kobold_order')
-                .css('opacity', 0.5)
-                .sortable('disable');
-        }
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+                $('#kobold_order')
+                    .css('opacity', 0.5)
+                    .sortable('disable');
+            }
+            saveSettingsDebounced();
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+        })());
     });
 }

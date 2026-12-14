@@ -203,6 +203,13 @@ The CardApp context object provides the following APIs:
 | `ctx.updateWorldBookEntry(bookName, uid, patch)` | Update a world book entry (shallow merge) |
 | `ctx.deleteWorldBookEntry(bookName, uid)` | Delete a world book entry |
 
+#### Built-in Presets
+
+| API | Description |
+|-----|-------------|
+| `ctx.builtinPresets` | Read-only mirror of [`getContext().presets.builtins`](/development/extension-api/presets-and-prompts#presets-builtins) exposing `IDS`, `REFS`, `CURRENT_PRESET_SENTINEL`, `list()`, `getMeta(refOrId)`, `isBuiltinRef(value)`, `isCurrentPresetSentinel(value)`, `resolvePluginPreset(rawValue, opts?)`, `load(refOrId, opts?)`, `getSync(refOrId)`, and `ensureLoaded(refOrId, opts?)` (omitting `copyToLibrary`). |
+| `ctx.listPresetGroups(collection?)` | Read-only mirror of [`getContext().presets.getGroups`](/development/extension-api/presets-and-prompts#presets-getgroups), returning cloned `{ id, name, parentId, presets }` group records for the collection. |
+
 #### Events & Lifecycle
 
 | API | Description |
@@ -212,6 +219,24 @@ The CardApp context object provides the following APIs:
 | `ctx.setInterval(fn, ms)` | `setInterval` whose handle is cleared automatically on dispose. |
 | `ctx.setTimeout(fn, ms)` | `setTimeout` whose handle is cleared automatically on dispose. |
 | `ctx.onDispose(fn)` | Register a cleanup callback that runs when the CardApp unmounts (chat switch, hot reload, character switch). |
+| `ctx.activityGuard` | Lifecycle-aware [Background Activity Guard](/development/extension-api/plugin-integration#background-activity-guard) wrapper exposing `acquire`, `run`, `hasUnloadGuard`, `hasChatSwitchGuard`, `hasKeepAliveHold`, `list`, and `subscribe`. `acquire` and `run` default `scope` to `'chat'` (enabling chat-switch confirmation by default; pass `scope: 'global'` for cross-chat tasks), and active leases plus `subscribe` listeners are automatically released when the CardApp unmounts. |
+
+Example — guard an async CardApp task against unload, mobile suspension, and accidental chat switches:
+
+```javascript
+const controller = new AbortController();
+
+await ctx.activityGuard.run({
+    source: 'my-cardapp:turn-sim',
+    label: 'Simulating turn',
+    onCancel: () => controller.abort(),
+}, async () => {
+    await ctx.lukerContext.generateTask({
+        taskMessages: [{ role: 'user', content: 'Compute next turn state.' }],
+        abortSignal: controller.signal,
+    });
+});
+```
 
 Example — refresh a panel when the chat or active swipe changes:
 

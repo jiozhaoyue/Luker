@@ -68,9 +68,11 @@ const PRESET_CATEGORY_IDS = ['openai-presets', 'novelai-presets', 'koboldai-pres
  * @type {readonly GatedRoute[]}
  */
 export const GATED_ROUTES = Object.freeze([
+    route(/^\/api\/chats\/rename-character$/i, ['chats', 'characters']),
     route(/^\/api\/chats\/(save|append|patch|merge|split|meta|meta\/patch|state\/patch|state\/delete|rename|delete|import|group\/save|group\/append|group\/patch|group\/merge|group\/split|group\/meta|group\/meta\/patch|group\/import|group\/delete)$/i, ['chats']),
     route(/^\/api\/groups\/(create|edit|delete)$/i, ['chats']),
     route(/^\/api\/settings\/(save|patch|make-snapshot|restore-snapshot|load-snapshot)$/i, ['settings']),
+    route(/^\/api\/state\/(set|patch|delete)$/i, ['global-states']),
     route(/^\/api\/users\/me\/settings\/save$/i, ['settings']),
     route(/^\/api\/users\/reset-settings$/i, ['settings']),
     route(/^\/api\/users\/(reset-step2|restore-backup|restore-backup\/uploads\/[^/]+\/finalize|import\/data-zip|lan-migration\/import)$/i, ALL_CATEGORY_IDS, { wholesale: true }),
@@ -79,11 +81,11 @@ export const GATED_ROUTES = Object.freeze([
     route(/^\/api\/instruct\/(save|delete)$/i, ['instruct']),
     route(/^\/api\/context\/(save|delete)$/i, ['context']),
     route(/^\/api\/reasoning\/(save|delete)$/i, ['reasoning']),
-    route(/^\/api\/themes\/(save|delete)$/i, ['themes']),
+    route(/^\/api\/themes\/(save|patch|delete)$/i, ['themes']),
     route(/^\/api\/quick-replies\/(save|delete)$/i, ['quickreplies']),
     route(/^\/api\/moving-ui\/save$/i, ['movingUI']),
     route(/^\/api\/worldinfo\/(edit|patch|delete|import)$/i, ['worlds']),
-    route(/^\/api\/characters\/(create|rename|edit|edit-avatar|edit-attribute|merge-attributes|delete|import|duplicate|state\/set|state\/patch|state\/delete)$/i, ['characters', 'chats']),
+    route(/^\/api\/characters\/(create|rename|edit|patch|edit-avatar|edit-attribute|merge-attributes|delete|import|duplicate|state\/set|state\/patch|state\/delete)$/i, ['characters', 'chats']),
     route(/^\/api\/sprites\/(delete|upload-zip|upload)$/i, ['characters']),
     route(/^\/api\/card-app\/[^/]+\/.+$/i, ['card-apps']),
     route(/^\/api\/skills\/(pack-for-embed|extract-embed\/preview)$/i, ['skills'], { dirty: false }),
@@ -335,12 +337,6 @@ export function getGateState(userRoot) {
         waitingReaders: gate?.readerWaiters.length ?? 0,
         waitingWriters: gate?.writerWaiters.length ?? 0,
     };
-}
-
-/** Test-only: forget every gate and the dirty listener. */
-export function _resetGateForTests() {
-    GATES.clear();
-    dirtyListener = null;
 }
 
 /**

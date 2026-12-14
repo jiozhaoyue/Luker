@@ -24,6 +24,7 @@
 import { readSelectedPresetRef } from './save-dispatch.js';
 import { getCharacterBoundPreset } from './presets.js';
 import { getContext } from '/scripts/st-context.js';
+import { peekPresetSlot } from '../util/lazy-preset-slots.js';
 
 /**
  * @param {string} presetName
@@ -55,7 +56,7 @@ export function hasUnsavedOpenAIPresetChanges(presetName, options, deps) {
     // Explicit `options.selectValue` wins so callers that already know the
     // ghost-value they care about (typically because they captured it before
     // the DOM mutated) do not race the dropdown. Fallback path reads the
-    // dropdown so third-party callers (director-preset-swap, ext scripts via
+    // dropdown so external callers (for example extension scripts via
     // ctx.openai.hasUnsavedChanges) get origin-aware behaviour automatically.
     const selectValueRaw = (options && typeof options.selectValue === 'string')
         ? options.selectValue
@@ -93,7 +94,7 @@ export function hasUnsavedOpenAIPresetChanges(presetName, options, deps) {
     //     card slot).
     const presetIndex = deps.openaiSettingNames?.[normalizedName];
     if (!Number.isInteger(presetIndex)) return false;
-    const savedPresetBody = deps.openaiSettings?.[presetIndex];
+    const savedPresetBody = peekPresetSlot(deps.openaiSettings, presetIndex);
     if (!savedPresetBody || typeof savedPresetBody !== 'object') return false;
     return !deps.areComparableOpenAIPresetBodiesEqual(
         deps.getChatCompletionPreset(deps.oaiSettings, { clone: false }),

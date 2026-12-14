@@ -1,4 +1,7 @@
+import { afterAll, afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,11 +9,12 @@ import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 
 import { ENDPOINT_HARNESSES, makeEndpointHarness } from '../harness/endpoint-harness.js';
+import { diskCache } from '../../../src/characters/cache.js';
 import { router as charactersRouter } from '../../../src/endpoints/characters.js';
 import { write as writeCardChunk, read as readCard } from '../../../src/character-card-parser.js';
 import { getChatRepo } from '../../../src/storage/index.js';
-import { diskCache } from '../../../src/endpoints/characters.js';
 import { assembleCharacterRaw } from '../../../src/character-resource-view.js';
+import { assembleRuntimeCharacter } from '../../../public/scripts/character/runtime-projection.js';
 
 const seedPath = fileURLToPath(new URL('../../../default/content/default_Seraphina.png', import.meta.url));
 
@@ -63,6 +67,7 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
     beforeEach(async () => {
         harness = await makeEndpointHarness({
             mode,
+            handle: randomUUID(),
             mount: (app) => app.use('/api/characters', charactersRouter),
         });
         seedCard(harness.dirs.characters, 'Alice', CARD);
@@ -71,15 +76,24 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
         if (harness) await harness.cleanup();
     });
 
-    test('reconstructs a legacy character from field and projection resources', async () => {
+    test('reconstructs a complete character from field resources, runtime meta, and shared local projection', async () => {
         const directoryResponse = await request(harness.server)
             .get('/api/characters/fields')
             .query({ account: harness.handle, avatar: 'Alice.png' })
             .expect(200);
         const directory = directoryResponse.body;
-        assert.equal(typeof directory.projection.etag, 'string');
+        assert.equal(directory.projection, undefined);
         assert.ok(Array.isArray(directory.rawLayout));
         assert.ok(Array.isArray(directory.fields));
+
+        const metaResponse = await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: harness.handle, avatar: 'Alice.png' })
+            .expect(200);
+        assert.equal(typeof metaResponse.body.date_added, 'number');
+        assert.equal(typeof metaResponse.body.date_last_chat, 'number');
+        assert.equal(typeof metaResponse.body.chat_size, 'number');
+        assert.equal(typeof metaResponse.headers.etag, 'string');
 
         const values = new Map();
         for (const field of directory.fields) {
@@ -100,21 +114,29 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
         assert.equal(raw, legacyResponse.body.json_data);
         assert.equal(raw, readCard(fs.readFileSync(path.join(harness.dirs.characters, 'Alice.png'))));
 
-        const projectionResponse = await request(harness.server)
-            .get('/api/characters/projection')
-            .query({ account: harness.handle, avatar: 'Alice.png' })
-            .expect(200);
-        assert.equal(projectionResponse.body.patch.length > 0, true);
-        assert.deepEqual(projectionResponse.body.keyOrder, Object.keys(legacyResponse.body));
+        const rebuilt = assembleRuntimeCharacter({
+            parsed: JSON.parse(raw),
+            raw,
+            avatar: 'Alice.png',
+            meta: metaResponse.body,
+        });
+        assert.deepEqual(JSON.parse(JSON.stringify(rebuilt)), legacyResponse.body);
+        assert.deepEqual(Object.keys(rebuilt), Object.keys(legacyResponse.body));
     });
 
-    test('reconstructs a V1 card from the same raw source contract', async () => {
+    test('reconstructs a V1 card locally from the same raw source and runtime meta contract', async () => {
         seedCard(harness.dirs.characters, 'Legacy', V1_CARD);
 
-        const directory = await request(harness.server)
-            .get('/api/characters/fields')
-            .query({ account: harness.handle, avatar: 'Legacy.png' })
-            .expect(200);
+        const [directory, metaResponse] = await Promise.all([
+            request(harness.server)
+                .get('/api/characters/fields')
+                .query({ account: harness.handle, avatar: 'Legacy.png' })
+                .expect(200),
+            request(harness.server)
+                .get('/api/characters/meta')
+                .query({ account: harness.handle, avatar: 'Legacy.png' })
+                .expect(200),
+        ]);
         const values = new Map();
         for (const field of directory.body.fields) {
             const fieldResponse = await request(harness.server)
@@ -129,8 +151,16 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
             .send({ avatar_url: 'Legacy.png' })
             .expect(200);
         assert.equal(raw, legacy.body.json_data);
-        assert.equal(legacy.body.data.name, 'Legacy Alice');
-        assert.deepEqual(legacy.body.data.extensions.legacy_fixture, { keep: true });
+
+        const rebuilt = assembleRuntimeCharacter({
+            parsed: JSON.parse(raw),
+            raw,
+            avatar: 'Legacy.png',
+            meta: metaResponse.body,
+        });
+        assert.deepEqual(JSON.parse(JSON.stringify(rebuilt)), legacy.body);
+        assert.equal(rebuilt.data.name, 'Legacy Alice');
+        assert.deepEqual(rebuilt.data.extensions.legacy_fixture, { keep: true });
     });
 
     test('keeps unchanged field validators after an ordinary data edit', async () => {
@@ -172,17 +202,63 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
         assert.equal(broken.body.code, 'invalid_resource');
     });
 
-    test('refreshes the projection when chat statistics change', async () => {
-        const first = await request(harness.server)
+    test('updates /meta when chat statistics change while keeping /fields 304 and zero ChatRepo reads on /fields and /field', async () => {
+        const firstDir = await request(harness.server)
             .get('/api/characters/fields')
             .query({ account: harness.handle, avatar: 'Alice.png' })
             .expect(200);
+        const firstMeta = await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: harness.handle, avatar: 'Alice.png' })
+            .expect(200);
+        assert.equal(firstMeta.body.date_last_chat, 0);
+
         await getChatRepo().save(harness.handle, 'Alice', 'chat', {}, [], null);
-        const second = await request(harness.server)
-            .get('/api/characters/fields')
+
+        const secondMeta = await request(harness.server)
+            .get('/api/characters/meta')
             .query({ account: harness.handle, avatar: 'Alice.png' })
             .expect(200);
-        assert.notEqual(second.body.projection.etag, first.body.projection.etag);
+        assert.notEqual(secondMeta.headers.etag, firstMeta.headers.etag);
+        assert.ok(secondMeta.body.date_last_chat > 0);
+
+        const listSpy = jest.spyOn(getChatRepo(), 'listForCharacter');
+        const hashSpy = jest.spyOn(crypto, 'createHash');
+        try {
+            await request(harness.server)
+                .get('/api/characters/fields')
+                .query({ account: harness.handle, avatar: 'Alice.png' })
+                .set('If-None-Match', firstDir.headers.etag)
+                .expect(304);
+
+            await request(harness.server)
+                .get('/api/characters/field')
+                .query({ account: harness.handle, avatar: 'Alice.png', path: '/data/description' })
+                .expect(200);
+
+            expect(listSpy).not.toHaveBeenCalled();
+            expect(hashSpy).not.toHaveBeenCalled();
+        } finally {
+            listSpy.mockRestore();
+            hashSpy.mockRestore();
+        }
+    });
+
+    test('enforces account scope, missing card 404, and path validation on /meta', async () => {
+        await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: 'wrong-account', avatar: 'Alice.png' })
+            .expect(403);
+
+        await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: harness.handle, avatar: 'Missing.png' })
+            .expect(404);
+
+        await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: harness.handle, avatar: '../Alice.png' })
+            .expect(400);
     });
 
     test('returns 404 for an unknown field and 400 for an escaped container path', async () => {
@@ -194,5 +270,108 @@ describe.each(ENDPOINT_HARNESSES)('character resource reads on $name', ({ mode }
             .get('/api/characters/field')
             .query({ account: harness.handle, avatar: 'Alice.png', path: '/data' })
             .expect(400);
+    });
+
+    test.each([
+        [' Alice', 'Alice'],
+        ['Alice:Prime', 'AlicePrime'],
+    ])('reads the exact existing filename %s rather than its normalized sibling', async (name, sibling) => {
+        seedCard(harness.dirs.characters, sibling, CARD);
+        seedCard(harness.dirs.characters, name, {
+            ...CARD,
+            data: { ...CARD.data, description: 'Exact filename target' },
+        });
+        const response = await request(harness.server)
+            .get('/api/characters/field')
+            .query({ account: harness.handle, avatar: `${name}.png`, path: '/data/description' })
+            .expect(200);
+        assert.equal(JSON.parse(response.text), 'Exact filename target');
+    });
+
+    test.each([
+        [' Alice', 'Alice'],
+        ['Alice:Prime', 'AlicePrime'],
+    ])('patches the exact existing filename %s without changing its sibling', async (name, sibling) => {
+        seedCard(harness.dirs.characters, sibling, CARD);
+        seedCard(harness.dirs.characters, name, CARD);
+        const siblingPath = path.join(harness.dirs.characters, `${sibling}.png`);
+        const siblingBytes = fs.readFileSync(siblingPath);
+        await request(harness.server)
+            .post('/api/characters/patch')
+            .send({
+                avatar_url: `${name}.png`,
+                operations: [{ op: 'replace', path: '/data/description', value: 'Patched exact target' }],
+            })
+            .expect(200);
+        const saved = JSON.parse(readCard(fs.readFileSync(path.join(harness.dirs.characters, `${name}.png`))));
+        assert.equal(saved.data.description, 'Patched exact target');
+        assert.deepEqual(fs.readFileSync(siblingPath), siblingBytes);
+    });
+
+    test('reads an advertised field whose root property name is empty', async () => {
+        seedCard(harness.dirs.characters, 'EmptyKey', { ...CARD, '': { preserved: true } });
+        const directory = await request(harness.server)
+            .get('/api/characters/fields')
+            .query({ account: harness.handle, avatar: 'EmptyKey.png' })
+            .expect(200);
+        const field = directory.body.fields.find(candidate => candidate.path === '/');
+        assert.ok(field);
+        const response = await request(harness.server)
+            .get('/api/characters/field')
+            .query({ account: harness.handle, avatar: 'EmptyKey.png', path: '/' })
+            .expect(200);
+        assert.equal(response.headers.etag, field.etag);
+        assert.deepEqual(response.body, { preserved: true });
+    });
+
+    test.each(['../Alice.png', '/Alice.png', '.', '..'])('rejects an avatar path %s without mutating cards', async avatar => {
+        const before = fs.readFileSync(path.join(harness.dirs.characters, 'Alice.png'));
+        await request(harness.server)
+            .get('/api/characters/fields')
+            .query({ account: harness.handle, avatar })
+            .expect(400);
+        await request(harness.server)
+            .post('/api/characters/patch')
+            .send({ avatar_url: avatar, operations: [{ op: 'replace', path: '/data/description', value: 'escaped' }] })
+            .expect(400);
+        assert.deepEqual(fs.readFileSync(path.join(harness.dirs.characters, 'Alice.png')), before);
+    });
+
+    test('reuses cached representations across /fields and /field when the character view is unchanged', async () => {
+        const directory = await request(harness.server)
+            .get('/api/characters/fields')
+            .query({ account: harness.handle, avatar: 'Alice.png' })
+            .expect(200);
+        const meta = await request(harness.server)
+            .get('/api/characters/meta')
+            .query({ account: harness.handle, avatar: 'Alice.png' })
+            .expect(200);
+
+        const hashSpy = jest.spyOn(crypto, 'createHash');
+        try {
+            hashSpy.mockClear();
+
+            const field = await request(harness.server)
+                .get('/api/characters/field')
+                .query({ account: harness.handle, avatar: 'Alice.png', path: '/data/description' })
+                .expect(200);
+            expect(JSON.parse(field.text)).toBe(CARD.data.description);
+
+            await request(harness.server)
+                .get('/api/characters/fields')
+                .query({ account: harness.handle, avatar: 'Alice.png' })
+                .set('If-None-Match', directory.headers.etag)
+                .expect(304);
+
+            expect(hashSpy).not.toHaveBeenCalled();
+
+            await request(harness.server)
+                .get('/api/characters/meta')
+                .query({ account: harness.handle, avatar: 'Alice.png' })
+                .set('If-None-Match', meta.headers.etag)
+                .expect(304);
+        } finally {
+            hashSpy.mockRestore();
+        }
     });
 });

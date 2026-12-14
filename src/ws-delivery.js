@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { WebSocketServer } from 'ws';
+import { getUserDirectories } from './users.js';
+import { closeTransientOwnerSessions, closeTransientSession, createTransientSession } from './transient-sessions.js';
 import {
     getTaskByRequestId,
     subscribeToJob,
 } from './endpoints/backends/luker-generation.js';
 
 const TICKET_PROTOCOL_PREFIX = 'luker-ws-ticket.';
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 
 // App-level heartbeat cadence. We don't rely on TCP keepalive (Linux default
 // 2h) or WebSocket protocol ping (browser doesn't expose the pong to JS,
@@ -37,7 +40,7 @@ function sendJson(ws, obj) {
     }
 }
 
-function eventToFrame(requestId, entry) {
+function eventToFrame(requestId, entry, job = null) {
     const data = entry?.data;
     if (!data || typeof data !== 'object') {
         // Should not happen after commit 24a299d0e restored envelope shape.
@@ -60,6 +63,23 @@ function eventToFrame(requestId, entry) {
             payload = Buffer.from(payload).toString('base64');
         }
         return { type: 'chunk', request_id: requestId, seq: entry.seq, data: payload };
+    }
+    if (data.kind === 'meta') {
+        const metaPayload = (data.data && typeof data.data === 'object') ? { ...data.data } : {};
+        if (job && (!metaPayload.generation_id || metaPayload.generation_id === job.id)) {
+            if (job.persisted) {
+                metaPayload.persisted = true;
+            }
+            if (metaPayload.status === 'awaiting_ack' && TERMINAL_JOB_STATUSES.has(String(job.status || ''))) {
+                metaPayload.status = job.status;
+            }
+        }
+        return {
+            type: 'meta',
+            request_id: requestId,
+            seq: entry.seq,
+            meta: metaPayload,
+        };
     }
     if (data.kind === 'end') {
         return { type: 'end', request_id: requestId, seq: entry.seq };
@@ -85,6 +105,24 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
     // window where the server has zombie subscribers the client couldn't
     // help cleaning up.
     const activeSubscriptions = new Map();
+
+    async function openMediaSession(ws) {
+        try {
+            const session = await createTransientSession({
+                userHandle: ws.userHandle,
+                directories: getUserDirectories(ws.userHandle),
+                owner: ws,
+            });
+            if (ws.readyState !== ws.OPEN) {
+                await closeTransientSession(session);
+                return;
+            }
+            sendJson(ws, { type: 'session_opened', session_id: session.id });
+        } catch (error) {
+            console.error('Cannot open temporary media session:', error);
+            sendJson(ws, { type: 'session_error', code: error.code || 'TRANSIENT_SESSION_FAILED', message: error.message });
+        }
+    }
 
     function activeSubsKey(userHandle, requestId) {
         return `${userHandle}\u0000${requestId}`;
@@ -139,10 +177,21 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
             try { msg = JSON.parse(String(raw)); } catch { return; }
             if (!msg || typeof msg !== 'object') return;
 
-            // App-level heartbeat: client echoes back our ping. Bump lastPongAt
-            // so the reaper below leaves this connection alone.
+            // App-level heartbeat: client echoes back our ping, or sends a
+            // client-initiated liveness probe which we answer immediately.
             if (msg.type === 'pong') {
                 ws.lastPongAt = Date.now();
+                return;
+            }
+
+            if (msg.type === 'ping') {
+                ws.lastPongAt = Date.now();
+                sendJson(ws, { type: 'pong', ts: msg.ts });
+                return;
+            }
+
+            if (msg.type === 'session_open') {
+                void openMediaSession(ws);
                 return;
             }
 
@@ -150,7 +199,7 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                 const requestId = String(msg.request_id || '');
                 if (!requestId) return;
                 let job;
-                try { job = getTaskByRequestId(requestId, ws.userHandle); } catch (err) {
+                try { job = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id); } catch (err) {
                     console.warn(`[ws-delivery] subscribe forbidden user=${ws.userHandle} request_id=${requestId}`);
                     sendJson(ws, { type: 'error', request_id: requestId, code: 'forbidden', message: 'access denied' });
                     return;
@@ -160,12 +209,21 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                     sendJson(ws, { type: 'error', request_id: requestId, code: 'not_found', message: 'task not found' });
                     return;
                 }
-                if (ws.subscriptions.has(requestId)) return;  // already subscribed
+                const key = activeSubsKey(ws.userHandle, requestId);
+                // Retire any existing subscription on this socket so recycled
+                // job_ids (retry loops) and explicit re-resumes never stall
+                // behind a stale entry in ws.subscriptions.
+                const existingOnSocket = ws.subscriptions.get(requestId);
+                if (existingOnSocket) {
+                    try { existingOnSocket(); } catch { /* ignore */ }
+                    ws.subscriptions.delete(requestId);
+                    const current = activeSubscriptions.get(key);
+                    if (current && current.ws === ws) activeSubscriptions.delete(key);
+                }
                 // Cross-socket dedup: if another socket owned by the SAME
                 // user already holds a live subscription for this request,
                 // retire it before registering ours. See activeSubscriptions
                 // comment above for the class of bug this prevents.
-                const key = activeSubsKey(ws.userHandle, requestId);
                 const prior = activeSubscriptions.get(key);
                 if (prior && prior.ws !== ws) {
                     console.info(`[ws-delivery] evicting older subscription user=${ws.userHandle} request_id=${requestId}`);
@@ -175,13 +233,165 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                 }
                 const fromSeq = msg.type === 'resume' ? Number(msg.from_seq || 0) : 0;
                 console.info(`[ws-delivery] ${msg.type} user=${ws.userHandle} request_id=${requestId} from_seq=${fromSeq}`);
-                const unsub = subscribeToJob(requestId, (payload) => {
+
+                // Detect released/evicted replay buffers before subscribing so
+                // neither `resume` nor `subscribe` on a released terminal job
+                // parks the client stream indefinitely or emits an empty `end`.
+                const events = Array.isArray(job.events) ? job.events : [];
+                const lastSeq = Number(job.lastSeq || 0);
+                const status = String(job.status || '');
+                const firstBufferedSeq = events.length > 0 ? Number(events[0].seq || 0) : null;
+                const hasReplayGap = fromSeq > 0
+                    ? (lastSeq > 0
+                        && fromSeq <= lastSeq
+                        && (events.length === 0 || (firstBufferedSeq !== null && fromSeq < firstBufferedSeq)))
+                    : (TERMINAL_JOB_STATUSES.has(status) && lastSeq > 0 && events.length === 0);
+                if (hasReplayGap) {
+                    if (job.persisted) {
+                        sendJson(ws, {
+                            type: 'meta',
+                            request_id: requestId,
+                            meta: {
+                                generation_id: job.id,
+                                persisted: true,
+                                status: status || 'completed',
+                            },
+                        });
+                        sendJson(ws, {
+                            type: 'error',
+                            request_id: requestId,
+                            seq: lastSeq,
+                            code: 'replay_persisted',
+                            message: 'Generation completed and persisted on server; reload chat to sync.',
+                        });
+                        return;
+                    }
+                    if (status === 'cancelled') {
+                        sendJson(ws, {
+                            type: 'error',
+                            request_id: requestId,
+                            seq: lastSeq,
+                            code: 'aborted',
+                            message: job.error || 'Cancelled',
+                        });
+                        return;
+                    }
+                    if (status === 'failed') {
+                        sendJson(ws, {
+                            type: 'error',
+                            request_id: requestId,
+                            seq: lastSeq,
+                            code: 'failed',
+                            message: job.error || 'Generation failed',
+                        });
+                        return;
+                    }
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: lastSeq,
+                        code: 'replay_unavailable',
+                        message: 'Generation replay buffer is no longer available.',
+                    });
+                    return;
+                }
+
+                let deliveredTerminal = false;
+                let sentPersistedMeta = false;
+                let rawUnsub = null;
+                const cleanupSub = () => {
+                    if (rawUnsub) {
+                        const fn = rawUnsub;
+                        rawUnsub = null;
+                        try { fn(); } catch { /* subscriber already gone */ }
+                    }
+                    if (ws.subscriptions.get(requestId) === cleanupSub) {
+                        ws.subscriptions.delete(requestId);
+                    }
+                    const current = activeSubscriptions.get(key);
+                    if (current && current.ws === ws && current.unsub === cleanupSub) {
+                        activeSubscriptions.delete(key);
+                    }
+                };
+                rawUnsub = subscribeToJob(requestId, (payload) => {
+                    if (deliveredTerminal) return;
                     if (payload.type !== 'event') return;
-                    const frame = eventToFrame(requestId, payload.entry);
-                    if (frame) sendJson(ws, frame);
-                }, { fromSeq });
-                ws.subscriptions.set(requestId, unsub);
-                activeSubscriptions.set(key, { ws, unsub });
+                    const frame = eventToFrame(requestId, payload.entry, job);
+                    if (!frame) return;
+                    if (frame.type === 'meta'
+                        && frame.meta?.persisted === true
+                        && (!frame.meta.generation_id || frame.meta.generation_id === job.id)) {
+                        sentPersistedMeta = true;
+                    }
+                    if (frame.type === 'end' && job.persisted && !sentPersistedMeta) {
+                        // A client resuming past the pre-persistence `meta` frame
+                        // (e.g. missed only `end`) still needs an un-sequenced
+                        // `meta.persisted: true` refresh before `end`.
+                        sendJson(ws, {
+                            type: 'meta',
+                            request_id: requestId,
+                            meta: {
+                                generation_id: job.id,
+                                persisted: true,
+                                status: 'completed',
+                            },
+                        });
+                        sentPersistedMeta = true;
+                    }
+                    sendJson(ws, frame);
+                    if (frame.type === 'end' || frame.type === 'error') {
+                        deliveredTerminal = true;
+                        cleanupSub();
+                    }
+                }, { fromSeq, bindAttempt: true });
+
+                if (deliveredTerminal) {
+                    cleanupSub();
+                    return;
+                }
+
+                // If the job is already terminal and replay emitted no terminal
+                // frame (e.g. failed/cancelled without appending an error event,
+                // or `fromSeq > lastSeq`), terminate the client deterministically.
+                const postStatus = String(job.status || '');
+                if (TERMINAL_JOB_STATUSES.has(postStatus)) {
+                    cleanupSub();
+                    const postLastSeq = Number(job.lastSeq || 0);
+                    if (postStatus === 'cancelled') {
+                        sendJson(ws, {
+                            type: 'error',
+                            request_id: requestId,
+                            seq: postLastSeq,
+                            code: 'aborted',
+                            message: job.error || 'Cancelled',
+                        });
+                    } else if (postStatus === 'failed') {
+                        sendJson(ws, {
+                            type: 'error',
+                            request_id: requestId,
+                            seq: postLastSeq,
+                            code: 'failed',
+                            message: job.error || 'Generation failed',
+                        });
+                    } else {
+                        if (job.persisted && !sentPersistedMeta) {
+                            sendJson(ws, {
+                                type: 'meta',
+                                request_id: requestId,
+                                meta: {
+                                    generation_id: job.id,
+                                    persisted: true,
+                                    status: 'completed',
+                                },
+                            });
+                        }
+                        sendJson(ws, { type: 'end', request_id: requestId, seq: postLastSeq });
+                    }
+                    return;
+                }
+
+                ws.subscriptions.set(requestId, cleanupSub);
+                activeSubscriptions.set(key, { ws, unsub: cleanupSub });
             } else if (msg.type === 'unsubscribe') {
                 const requestId = String(msg.request_id || '');
                 const unsub = ws.subscriptions.get(requestId);
@@ -208,6 +418,9 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
                 if (current && current.ws === ws) activeSubscriptions.delete(key);
             }
             ws.subscriptions.clear();
+            void closeTransientOwnerSessions(ws).catch(error => {
+                console.error('Temporary media cleanup after socket close failed:', error);
+            });
         });
     });
 
@@ -236,7 +449,17 @@ export function createDeliveryServer({ httpServer, verifyTicket, path = '/api/ws
         close() {
             clearInterval(heartbeatTimer);
             httpServer.off('upgrade', onUpgrade);
-            wss.close();
+            const closing = [];
+            for (const client of wss.clients) {
+                if (client.readyState !== client.CLOSED) {
+                    closing.push(new Promise((resolve) => client.once('close', resolve)));
+                    client.terminate();
+                }
+            }
+            return Promise.all([
+                new Promise((resolve) => wss.close(resolve)),
+                ...closing,
+            ]);
         },
     };
 }

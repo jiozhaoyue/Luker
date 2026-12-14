@@ -1,6 +1,5 @@
 import {
     abortStatusCheck,
-    ensureFullSettingsLoaded,
     eventSource,
     event_types,
     getRequestHeaders,
@@ -15,6 +14,7 @@ import {
     startStatusLoading,
     substituteParams,
 } from '../script.js';
+import { readPresetDocument } from './named-resource-read.js';
 import { deriveTemplatesFromChatTemplate } from './chat-templates.js';
 import { t } from './i18n.js';
 import { autoSelectInstructPreset, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
@@ -27,9 +27,13 @@ import { power_user, registerDebugFunction } from './power-user.js';
 import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPriorityEnabled } from './samplerSelect.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
 import { getEventSourceStream } from './sse-stream.js';
+import { onLukerResponseMeta } from './ws-delivery.js';
+import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { TOKENIZER_SUPPORTED_KEY, getEncodingTokenizerType, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
+import { peekPresetSlot, readPresetDocumentSync } from './util/lazy-preset-slots.js';
+import { hydrateOrderedPresetEntries, trackPresetApplication } from './util/preset-hydration.js';
 import { getSortableDelay, onlyUnique, arraysEqual, isObject } from './utils.js';
 
 export const textgen_types = {
@@ -328,9 +332,17 @@ export const setting_names = [
 
 const DYNATEMP_BLOCK = document.getElementById('dynatemp_block_ooba');
 
-export function hydrateTextGenPresetData(data = {}) {
-    textgenerationwebui_presets = convertPresets(data.textgenerationwebui_presets ?? []);
-    textgenerationwebui_preset_names = Array.isArray(data.textgenerationwebui_preset_names) ? [...data.textgenerationwebui_preset_names] : [];
+export function hydrateTextGenPresetData(data = {}, options = {}) {
+    const hydrated = hydrateOrderedPresetEntries({
+        currentNames: textgenerationwebui_preset_names,
+        currentBodies: textgenerationwebui_presets,
+        nextNamesInput: data.textgenerationwebui_preset_names,
+        nextBodiesInput: data.textgenerationwebui_presets,
+        preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'textgenerationwebui', loadSync: readPresetDocumentSync },
+    });
+    textgenerationwebui_preset_names = hydrated.names;
+    textgenerationwebui_presets = hydrated.bodies;
 }
 
 export function validateTextGenUrl() {
@@ -377,16 +389,57 @@ export function getTextGenServer(type = null) {
     }
 }
 
+let textGenPresetSelectionToken = 0;
+
+export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
+    const presetName = String(name ?? '').trim();
+    if (!presetName) {
+        return null;
+    }
+    const existingIdx = Array.isArray(textgenerationwebui_preset_names)
+        ? textgenerationwebui_preset_names.indexOf(presetName)
+        : -1;
+    const existing = existingIdx !== -1 ? peekPresetSlot(textgenerationwebui_presets, existingIdx) : null;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        return existing;
+    }
+
+    const fetched = await readPresetDocument('textgenerationwebui', presetName, { signal });
+    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+        throw new Error(`TextGen preset "${presetName}" payload is not a JSON object`);
+    }
+    const idx = Array.isArray(textgenerationwebui_preset_names)
+        ? textgenerationwebui_preset_names.indexOf(presetName)
+        : -1;
+    if (idx !== -1) {
+        const current = peekPresetSlot(textgenerationwebui_presets, idx);
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
+            textgenerationwebui_presets[idx] = fetched;
+        }
+        return textgenerationwebui_presets[idx];
+    }
+    return fetched;
+}
+
 async function selectPreset(name) {
-    let preset = textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(name)];
+    const selectionToken = ++textGenPresetSelectionToken;
+    let preset = peekPresetSlot(textgenerationwebui_presets, textgenerationwebui_preset_names.indexOf(name));
 
     if (!preset) {
-        await ensureFullSettingsLoaded();
-        preset = textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(name)];
+        try {
+            preset = await ensureTextGenPresetHydrated(name);
+        } catch (error) {
+            console.error(`Failed to load TextGen preset "${name}"`, error);
+            toastr.error(t`Failed to load preset.`);
+            return false;
+        }
+        if (selectionToken !== textGenPresetSelectionToken) {
+            return false;
+        }
     }
 
     if (!preset) {
-        return;
+        return false;
     }
 
     textgenerationwebui_settings.preset = name;
@@ -398,6 +451,7 @@ async function selectPreset(name) {
     BIAS_CACHE.delete(BIAS_KEY);
     displayLogitBias(preset.logit_bias, BIAS_KEY);
     saveSettingsDebounced();
+    return true;
 }
 
 export function formatTextGenURL(value) {
@@ -413,10 +467,6 @@ export function formatTextGenURL(value) {
         // Just using URL as a validation check
     }
     return null;
-}
-
-function convertPresets(presets) {
-    return Array.isArray(presets) ? presets.map((preset) => typeof preset === 'string' ? JSON.parse(preset) : null) : [];
 }
 
 function getTokenizerForTokenIds() {
@@ -749,7 +799,7 @@ async function getStatusTextgen() {
         power_user.chat_template_hash = '';
 
         // Determine instruct mode preset
-        const autoSelected = autoSelectInstructPreset(online_status);
+        const autoSelected = await autoSelectInstructPreset(online_status);
 
         const supportsTokenization = response.headers.get('x-supports-tokenization') === 'true';
         supportsTokenization ? sessionStorage.setItem(TOKENIZER_SUPPORTED_KEY, 'true') : sessionStorage.removeItem(TOKENIZER_SUPPORTED_KEY);
@@ -965,10 +1015,14 @@ export function initTextGenSettings() {
         saveSettingsDebounced();
     });
 
-    $('#settings_preset_textgenerationwebui').on('change', async function () {
+    $('#settings_preset_textgenerationwebui').on('change', function () {
         const presetName = $(this).val();
-        await selectPreset(presetName);
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+        return trackPresetApplication('textgenerationwebui', (async () => {
+            const applied = await selectPreset(presetName);
+            if (applied) {
+                await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+            }
+        })());
     });
 
     $('#samplerResetButton').off('click').on('click', function () {
@@ -1150,37 +1204,59 @@ export function initTextGenSettings() {
     });
 }
 
+function syncAdaptivePBlockVisibility() {
+    const block = document.getElementById('adaptive_p_block');
+    if (!block) return;
+
+    const target = block.querySelector('[data-tg-samplers="adaptive_target"]');
+    const decay = block.querySelector('[data-tg-samplers="adaptive_decay"]');
+    const allHidden = Boolean(
+        target && decay
+        && target.style.display === 'none'
+        && decay.style.display === 'none',
+    );
+    if (allHidden) {
+        block.setAttribute('data-all-samplers-hidden', 'true');
+    } else {
+        block.removeAttribute('data-all-samplers-hidden');
+    }
+}
+
 /**
  * Hides and shows preset samplers from the left panel.
  * @param {string?} apiType API Type selected in API Connections - Currently selected one by default
  * @returns void
  */
 function showSamplerControls(apiType = null) {
-    $('#textgenerationwebui_api-settings [data-tg-samplers], #textgenerationwebui_api [data-tg-samplers]').each(function (idx, elem) {
-        const typeSpecificControlled = $(elem).data('tg-type') !== undefined;
+    try {
+        $('#textgenerationwebui_api-settings [data-tg-samplers], #textgenerationwebui_api [data-tg-samplers]').each(function (idx, elem) {
+            const typeSpecificControlled = $(elem).data('tg-type') !== undefined;
 
-        if (!typeSpecificControlled) $(this).show();
-    });
+            if (!typeSpecificControlled) $(this).show();
+        });
 
-    showTypeSpecificControls(apiType ?? textgenerationwebui_settings.type);
+        showTypeSpecificControls(apiType ?? textgenerationwebui_settings.type);
 
-    const prioritizeManualSamplerSelect = isSamplerManualPriorityEnabled(apiType ?? textgenerationwebui_settings.type);
-    const samplersActivatedManually = getActiveManualApiSamplers(apiType ?? textgenerationwebui_settings.type);
+        const prioritizeManualSamplerSelect = isSamplerManualPriorityEnabled(apiType ?? textgenerationwebui_settings.type);
+        const samplersActivatedManually = getActiveManualApiSamplers(apiType ?? textgenerationwebui_settings.type);
 
-    if (!samplersActivatedManually?.length || !prioritizeManualSamplerSelect) return;
+        if (!samplersActivatedManually?.length || !prioritizeManualSamplerSelect) return;
 
-    $('#textgenerationwebui_api-settings [data-tg-samplers], #textgenerationwebui_api [data-tg-samplers]').each(function () {
-        const tgSamplers = $(this).attr('data-tg-samplers').split(',').map(x => x.trim()).filter(str => str !== '');
+        $('#textgenerationwebui_api-settings [data-tg-samplers], #textgenerationwebui_api [data-tg-samplers]').each(function () {
+            const tgSamplers = $(this).attr('data-tg-samplers').split(',').map(x => x.trim()).filter(str => str !== '');
 
-        for (const tgSampler of tgSamplers) {
-            if (samplersActivatedManually.includes(tgSampler)) {
-                $(this).show();
-                return;
-            } else {
-                $(this).hide();
+            for (const tgSampler of tgSamplers) {
+                if (samplersActivatedManually.includes(tgSampler)) {
+                    $(this).show();
+                    return;
+                } else {
+                    $(this).hide();
+                }
             }
-        }
-    });
+        });
+    } finally {
+        syncAdaptivePBlockVisibility();
+    }
 }
 
 function showTypeSpecificControls(apiType) {
@@ -1313,7 +1389,7 @@ function setSettingByName(setting, value, trigger) {
  * @returns {Promise<(function(): AsyncGenerator<{swipes: [], text: string, toolCalls: [], logprobs: {token: string, topLogprobs: Candidate[]}|null}, void, *>)|*>}
  * @throws {Error} - If the response status is not OK, or from within the generator
  */
-export async function generateTextGenWithStreaming(generate_data, signal, { onLukerMeta = null } = {}) {
+export async function generateTextGenWithStreaming(generate_data, signal, { onLukerMeta = null, onLukerMetaDisposer = null } = {}) {
     generate_data.stream = true;
 
     const requestTimeoutMs = getRequestTimeoutMs();
@@ -1348,23 +1424,33 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         },
     });
 
-    const generationId = response.headers.get('x-luker-generation-id');
-    if (generationId && typeof onLukerMeta === 'function') {
-        onLukerMeta({ generationId });
-    }
-    const persistedHeader = response.headers.get('x-luker-server-persisted');
-    if ((persistedHeader === '0' || persistedHeader === '1') && typeof onLukerMeta === 'function') {
-        onLukerMeta({ persisted: persistedHeader === '1' });
-    }
+    const { cleanup: cleanupLukerMeta, armAbortCleanup } = attachStreamingResponseMeta({
+        response,
+        expectedGenerationId: typeof generate_data?.luker_generation?.job_id === 'string'
+            ? generate_data.luker_generation.job_id
+            : '',
+        signal,
+        onLukerResponseMeta,
+        onLukerMeta,
+        onLukerMetaDisposer,
+    });
 
     if (!response.ok) {
+        cleanupLukerMeta();
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
+    armAbortCleanup();
 
-    const eventStream = getEventSourceStream();
-    response.body.pipeThrough(eventStream);
-    const reader = eventStream.readable.getReader();
+    let reader;
+    try {
+        const eventStream = getEventSourceStream();
+        response.body.pipeThrough(eventStream);
+        reader = eventStream.readable.getReader();
+    } catch (error) {
+        cleanupLukerMeta();
+        throw error;
+    }
 
     return async function* streamData() {
         let text = '';
@@ -1373,48 +1459,41 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         const swipes = [];
         const toolCalls = [];
         const state = { reasoning: '', finishReason: null };
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) return;
-            if (value.data === '[DONE]') continue;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                if (value.data === '[DONE]') continue;
 
-            tryParseStreamingError(response, value.data);
+                tryParseStreamingError(response, value.data);
 
-            let data = JSON.parse(value.data);
-            if (data?.luker && typeof data.luker === 'object') {
-                if (typeof onLukerMeta === 'function') {
-                    if (typeof data.luker.generation_id === 'string' && data.luker.generation_id) {
-                        onLukerMeta({ generationId: data.luker.generation_id });
-                    }
-                    if (typeof data.luker.persisted === 'boolean') {
-                        onLukerMeta({ persisted: data.luker.persisted });
-                    }
+                let data = JSON.parse(value.data);
+
+                if (data?.choices?.[0]?.index > 0) {
+                    const swipeIndex = data.choices[0].index - 1;
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.choices[0].text;
+                } else if (data?.index > 0) {
+                    // llama.cpp streaming swipe
+                    const swipeIndex = data.index - 1;
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.content;
+                } else {
+                    const newText = data?.choices?.[0]?.text || data?.content || '';
+                    text += newText;
+                    logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
+                    state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
                 }
-                continue;
-            }
 
-            if (data?.choices?.[0]?.index > 0) {
-                const swipeIndex = data.choices[0].index - 1;
-                swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.choices[0].text;
-            } else if (data?.index > 0) {
-                // llama.cpp streaming swipe
-                const swipeIndex = data.index - 1;
-                swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.content;
-            } else {
-                const newText = data?.choices?.[0]?.text || data?.content || '';
-                text += newText;
-                logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
-                state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
-            }
+                // Textgen backends surface finish_reason on the terminal frame; keep the last
+                // non-null value seen so downstream auto-continue-on-truncated can consult it.
+                const rawFinish = data?.choices?.[0]?.finish_reason ?? data?.stop_reason ?? null;
+                if (rawFinish) {
+                    state.finishReason = String(rawFinish);
+                }
 
-            // Textgen backends surface finish_reason on the terminal frame; keep the last
-            // non-null value seen so downstream auto-continue-on-truncated can consult it.
-            const rawFinish = data?.choices?.[0]?.finish_reason ?? data?.stop_reason ?? null;
-            if (rawFinish) {
-                state.finishReason = String(rawFinish);
+                yield { text, swipes, logprobs, toolCalls, state };
             }
-
-            yield { text, swipes, logprobs, toolCalls, state };
+        } finally {
+            cleanupLukerMeta();
         }
     };
 }

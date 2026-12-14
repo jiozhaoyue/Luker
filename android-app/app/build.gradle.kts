@@ -1,3 +1,5 @@
+import com.android.build.api.variant.VariantOutputConfiguration
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,8 +7,7 @@ plugins {
 
 val projectRootDir = rootProject.projectDir.parentFile
 val generatedNodeProjectDir = layout.buildDirectory.dir("generated/nodejs-project")
-val generatedNodeProjectLukerDir = generatedNodeProjectDir.map { it.dir("luker") }
-val prebuiltBundlesRelativePath = "_prebuilt-bundles"
+val stagingNodeProjectDir = layout.buildDirectory.dir("intermediates/mobile-runtime-staging")
 val jniLibsDir = file("src/main/jniLibs")
 val availableNodeAbis = jniLibsDir
     .listFiles()
@@ -14,7 +15,23 @@ val availableNodeAbis = jniLibsDir
     ?.map { it.name }
     ?.toSet()
     ?: emptySet()
+val targetNodeAbis = if (availableNodeAbis.isNotEmpty()) {
+    availableNodeAbis.sorted()
+} else {
+    // Safe default for most real devices when libnode ABI set has not been prepared yet.
+    listOf("arm64-v8a")
+}
 val packageJsonFile = File(projectRootDir, "package.json")
+
+val requestedTasks = gradle.startParameter.taskNames
+val requestedNonOptionTasks = requestedTasks
+    .filterNot { it.startsWith("-") }
+    .filterNot { it.substringAfterLast(':').equals("clean", ignoreCase = true) }
+val liteOnlyOverride = (findProperty("lukerBuildLiteOnly") as? String)?.equals("true", ignoreCase = true) == true
+val isLiteOnlyBuild = liteOnlyOverride || (
+    requestedNonOptionTasks.isNotEmpty() &&
+    requestedNonOptionTasks.all { it.contains("Lite", ignoreCase = true) }
+)
 
 fun parseAppVersionName(packageJson: File): String {
     val versionMatch = Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(packageJson.readText())
@@ -51,60 +68,61 @@ val prebuildFrontendBundles by tasks.registering(Exec::class) {
     outputs.cacheIf { true }
 }
 
-val collectPrebuiltBundles by tasks.registering(Sync::class) {
+val prepareNodeProject by tasks.registering(Exec::class) {
     dependsOn(prebuildFrontendBundles)
-    val sourceRoot = File(projectRootDir, "dist/_webpack")
-    from(sourceRoot) {
-        // Webpack writes outputs to dist/_webpack/<cacheVersion>/output/*.js.
-        // Flatten so the runtime can resolve them by filename without knowing
-        // the cache version, which is git-rev-dependent and not available
-        // inside nodejs-mobile. build-lib.js passes pruneCache:true so only
-        // the current cacheVersion folder exists; the FAIL strategy guards
-        // against a stray sibling sneaking in via aborted/parallel builds.
-        include("*/output/*.js")
-        eachFile {
-            path = name
-        }
-        includeEmptyDirs = false
-    }
-    duplicatesStrategy = DuplicatesStrategy.FAIL
-    into(generatedNodeProjectDir.map { it.dir(prebuiltBundlesRelativePath) })
-}
+    workingDir = projectRootDir
+    val outAssetsDir = generatedNodeProjectDir.get().asFile
+    val outStagingDir = stagingNodeProjectDir.get().asFile
+    val tarFile = File(outAssetsDir, "runtime-bundle.tar")
+    val tarSizeFile = File(outAssetsDir, "runtime-bundle-size.txt")
+    val versionFile = File(outAssetsDir, "runtime-tree-version.txt")
+    val bootstrapFile = file("src/full/assets/nodejs-project/bootstrap.js")
 
-val prepareNodeProject by tasks.registering(Sync::class) {
-    from(projectRootDir) {
-        include("server.js")
-        include("webpack.config.js")
-        include("package.json")
-        include("package-lock.json")
-        include("plugins.js")
-        include("config.yaml")
-        include("src/**")
-        include("public/**")
-        include("default/**")
-        include("plugins/**")
-        include("node_modules/**")
-
-        exclude("**/.git/**")
-        exclude("**/.github/**")
-        exclude("android-app/**")
-        exclude("backups/**")
-        exclude("colab/**")
-        exclude("docker/**")
-        exclude("docs/**")
-        exclude("tests/**")
-        exclude("data/**")
-        exclude("**/*.map")
-        exclude("**/.DS_Store")
+    doFirst {
+        outAssetsDir.deleteRecursively()
+        outAssetsDir.mkdirs()
     }
-    into(generatedNodeProjectLukerDir)
+
+    commandLine(
+        "node",
+        File(projectRootDir, "scripts/stage-mobile-runtime.mjs").absolutePath,
+        "--repo-root",
+        projectRootDir.absolutePath,
+        "--output-dir",
+        outStagingDir.absolutePath,
+        "--bootstrap",
+        bootstrapFile.absolutePath,
+        "--tar",
+        tarFile.absolutePath,
+        "--tar-size-file",
+        tarSizeFile.absolutePath,
+        "--version-file",
+        versionFile.absolutePath,
+    )
+
+    inputs.file(File(projectRootDir, "scripts/stage-mobile-runtime.mjs"))
+    inputs.file(File(projectRootDir, "server.js"))
+    inputs.file(File(projectRootDir, "webpack.config.js"))
+    inputs.file(File(projectRootDir, "package.json"))
+    inputs.file(File(projectRootDir, "package-lock.json"))
+    inputs.file(File(projectRootDir, "plugins.js"))
+    inputs.file(bootstrapFile)
+    inputs.dir(File(projectRootDir, "src"))
+    inputs.dir(File(projectRootDir, "dist/_webpack"))
+    outputs.file(tarFile)
+    outputs.file(tarSizeFile)
+    outputs.file(versionFile)
 }
 
 android {
     namespace = "com.luker.app"
     compileSdk = 34
-    
+
     ndkVersion = "29.0.14206865"
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId = "com.luker.app"
@@ -113,18 +131,43 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
 
-        externalNativeBuild {
-            cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
+        if (!isLiteOnlyBuild) {
+            externalNativeBuild {
+                cmake {
+                    arguments += listOf("-DANDROID_STL=c++_shared")
+                }
             }
         }
+    }
 
-        ndk {
-            if (availableNodeAbis.isNotEmpty()) {
-                abiFilters += availableNodeAbis
-            } else {
-                // Safe default for most real devices when libnode ABI set has not been prepared yet.
-                abiFilters += "arm64-v8a"
+    flavorDimensions += "edition"
+    productFlavors {
+        create("full") {
+            dimension = "edition"
+            isDefault = true
+            buildConfigField("boolean", "IS_LITE", "false")
+        }
+        create("lite") {
+            dimension = "edition"
+            applicationIdSuffix = ".lite"
+            buildConfigField("boolean", "IS_LITE", "true")
+            if (!isLiteOnlyBuild) {
+                externalNativeBuild {
+                    cmake {
+                        arguments += listOf("-DLUKER_LITE_BUILD=ON")
+                    }
+                }
+            }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = !isLiteOnlyBuild
+            if (!isLiteOnlyBuild) {
+                reset()
+                include(*targetNodeAbis.toTypedArray())
+                isUniversalApk = true
             }
         }
     }
@@ -191,15 +234,27 @@ android {
 
     sourceSets {
         getByName("main") {
+            jniLibs.setSrcDirs(emptyList<Any>())
+        }
+        getByName("full") {
             assets.srcDir(generatedNodeProjectDir)
             jniLibs.srcDir("src/main/jniLibs")
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
+    if (!isLiteOnlyBuild) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+            }
         }
+    }
+
+    androidResources {
+        // AAPT's default ignore pattern contains "<dir>_*", which silently drops
+        // underscore-prefixed directories from APK assets. Node packages keep
+        // runtime modules in such directories, so requiring them fails on device.
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
 
     packaging {
@@ -209,15 +264,34 @@ android {
     }
 }
 
+androidComponents {
+    onVariants(selector().withFlavor("edition" to "lite")) { variant ->
+        variant.packaging.jniLibs.excludes.add("**/*.so")
+        variant.outputs.forEach { output ->
+            if (output.outputType == VariantOutputConfiguration.OutputType.ONE_OF_MANY) {
+                output.enabled.set(false)
+            }
+        }
+    }
+}
+
 tasks.configureEach {
     val taskName = name
+    val isUnitTestOnlyRun = requestedNonOptionTasks.isNotEmpty() &&
+        requestedNonOptionTasks.all {
+            it.contains("UnitTest", ignoreCase = true) ||
+            it.substringAfterLast(':').equals("test", ignoreCase = true)
+        }
     val requiresPreparedNodeProject =
-        (taskName.startsWith("merge") && taskName.endsWith("Assets")) ||
-        taskName.startsWith("lintVitalAnalyze") ||
-        taskName.endsWith("LintVitalReportModel")
+        !isLiteOnlyBuild &&
+        !isUnitTestOnlyRun &&
+        taskName.contains("Full", ignoreCase = true) && (
+            (taskName.startsWith("merge") && taskName.endsWith("Assets") && !taskName.contains("UnitTest")) ||
+            taskName.startsWith("lintVitalAnalyze") ||
+            taskName.endsWith("LintVitalReportModel")
+        )
     if (requiresPreparedNodeProject) {
         dependsOn(prepareNodeProject)
-        dependsOn(collectPrebuiltBundles)
     }
 }
 

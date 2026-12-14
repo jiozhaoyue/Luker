@@ -108,8 +108,13 @@ import {
     converter,
     sendTextareaMessage,
     buildObjectPatchOperationsAsync,
+    settingsReady,
+    wasFirstRunAtBoot,
+    registerStartupOnboardingPrompt,
+    completeOnboardingPrompt,
 } from '../script.js';
 import {
+    extensionNames,
     extension_settings,
     getExtensionManifest,
     ModuleWorkerWrapper,
@@ -122,6 +127,12 @@ import {
     updateCharacterState,
     getCharacterStateBatch,
     deleteCharacterState,
+    getGlobalState,
+    setGlobalState,
+    patchGlobalState,
+    updateGlobalState,
+    getGlobalStateBatch,
+    deleteGlobalState,
     renderExtensionTemplate,
     renderExtensionTemplateAsync,
     saveMetadataDebounced,
@@ -130,13 +141,14 @@ import {
     writeExtensionFieldBulk,
 } from './extensions.js';
 import { groups, openGroupChat, selected_group, unshallowGroupMembers } from './group-chats.js';
-import { addLocaleData, getCurrentLocale, t, translate } from './i18n.js';
+import { addLocaleData, createScopedI18n, getCurrentLocale, t, translate } from './i18n.js';
 import { hideLoader, showLoader } from './loader.js';
 import { loader } from './action-loader.js';
 import { MacrosParser } from './macros.js';
 import { getChatCompletionModel, oai_settings, openai_settings, openai_setting_names, sendOpenAIRequest, proxies, ZAI_ENDPOINT, stripOpenAIConnectionFieldsFromPreset, saveOpenAIPreset, hasUnsavedOpenAIPresetChanges, promptManager, applyPresetByName, syncSavedCharacterBoundPreset } from './openai.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
-import { power_user, registerDebugFunction, performFuzzySearch } from './power-user.js';
+import { getFrontendLogsSnapshot } from './frontend-log-manager.js';
+import { power_user, registerDebugFunction, performFuzzySearch, listThemes, getActiveTheme, deleteUserTheme } from './power-user.js';
 import { getPresetManager } from './preset-manager.js';
 import { persistPreset } from './preset-persistence.js';
 import * as characterPresets from './character/presets.js';
@@ -147,7 +159,37 @@ import {
     importEmbeddedBookForCharacter,
     rebindPreviousPrimaryBook,
 } from './character/post-replace-actions.js';
-import { decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
+import { decodeCardBoundOptionValue } from './lib/preset-ref-codec.js';
+import {
+    BUILTIN_PRESET_IDS,
+    BUILTIN_PRESET_REFS,
+    CURRENT_PRESET_SENTINEL,
+    copyBuiltinPresetToLibrary,
+    ensureBuiltinPresetLoaded,
+    getBuiltinPresetMeta,
+    getBuiltinPresetSync,
+    isAnyBuiltinPresetRefSyntax,
+    isBuiltinPresetRef,
+    isCurrentPresetSentinel,
+    listBuiltinPresetMetas,
+    loadBuiltinPreset,
+    resolvePluginPresetRef,
+} from './lib/builtin-presets.js';
+import {
+    STATE_ERROR_REASONS,
+    CONFLICT_CODES,
+    STATE_HINT_MAX_LENGTH,
+    isValidReason,
+    makeStateError,
+    makeStateOk,
+} from './lib/state-errors.js';
+import {
+    formatHttpErrorHint,
+    formatTransportErrorHint,
+    formatConflictHint,
+    formatValidationArgsHint,
+    formatValidationTargetHint,
+} from './lib/state-errors-format.js';
 import { humanizedDateTime, isMobile, shouldSendOnEnter } from './RossAscends-mods.js';
 import { ScraperManager } from './scrapers.js';
 import { executeSlashCommands, executeSlashCommandsWithOptions, registerSlashCommand } from './slash-commands.js';
@@ -166,35 +208,90 @@ import { convertCharacterBook, getWorldInfoPrompt, loadWorldInfo, loadWorldInfoB
 import { ChatCompletionService, TextCompletionService } from './custom-request.js';
 import { ConnectionManagerRequestService } from './extensions/shared.js';
 import { getChatCompletionConnectionProfiles, resolveChatCompletionRequestProfile } from './extensions/connection-manager/profile-resolver.js';
+import {
+    listEmbeddingProfiles,
+    listRerankProfiles,
+    getEmbeddingProfileById,
+    getRerankProfileById,
+    upsertEmbeddingProfile,
+    upsertRerankProfile,
+} from './extensions/connection-manager/embed-rerank.js';
 import { updateReasoningUI, parseReasoningFromString, getReasoningTemplateByName, removeReasoningFromString } from './reasoning.js';
 import { IGNORE_SYMBOL, inject_ids } from './constants.js';
+import { unwrapCharacterApiProxy, getCharacterArrayApiProxy } from './lib/character-api-proxy.js';
+export { unwrapCharacterApiProxy };
 import { macros } from './macros/macro-system.js';
 import { MessageFormatter } from './message-formatter.js';
-import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
+import * as regexEngine from './extensions/regex/engine.js';
+const { getRegexedString, regex_placement } = regexEngine;
 import { addMessages, updateMessages, deleteMessages, getMessage, getMessageCount } from './messages.js';
 import { createFloorState } from './floor-state.js';
 import { generateTask, generateTaskStream, GenerateTaskError, resolveOpenAiStreamFlag } from './generate-task.js';
+
+let substituteCapturedMacrosImpl = null;
+let taskPromptContextLoader = null;
+
+function substituteCapturedMacros(content, snapshot, options) {
+    if (typeof substituteCapturedMacrosImpl !== 'function') {
+        throw new Error('Captured task macro substitution is not initialized; capture a TaskPromptContext first.');
+    }
+    return substituteCapturedMacrosImpl(content, snapshot, options);
+}
+
+async function loadTaskPromptContextModule() {
+    if (!taskPromptContextLoader) {
+        // Load sequentially because task-prompt-context.js statically imports macros/snapshot.js;
+        // concurrent dynamic imports can race module linking on the shared dependency.
+        taskPromptContextLoader = (async () => {
+            const taskCtxMod = await import('./task-prompt-context.js');
+            const snapshotMod = await import('./macros/snapshot.js');
+            substituteCapturedMacrosImpl = snapshotMod.substituteCapturedMacros;
+            return taskCtxMod;
+        })().catch((error) => {
+            taskPromptContextLoader = null;
+            throw error;
+        });
+    }
+    return await taskPromptContextLoader;
+}
+
+async function captureTaskPromptContext(options) {
+    const taskCtxMod = await loadTaskPromptContextModule();
+    return await taskCtxMod.captureTaskPromptContext(options);
+}
 import { createMessageEditorHandle, TakeoverError } from './message-takeover.js';
 import { generateHorde } from './horde.js';
 import { getKoboldGenerationData, kai_settings, koboldai_settings, koboldai_setting_names } from './kai-settings.js';
 import { getNovelGenerationData, nai_settings, novelai_settings, novelai_setting_names } from './nai-settings.js';
 import * as EDITS_API from './lib/edits/index.js';
 import { applyPluginLaneRegex } from './lib/plugin-prompt-regex.js';
+import { normalizePromptMessages } from './lib/prompt-messages.js';
 import { readPluginFloors, floorRecordToTaskMessage } from './lib/plugin-floors.js';
 import * as ITERATION_LIBRARY_API_NS from './iteration-library/index.js';
 import * as LUKER_TABS_API from './extensions/luker-tabs.js';
 import * as FIELD_HELP_API from './extensions/field-help.js';
+import * as BEHAVIOR_SUMMARY_API from './lens-shared/behavior-summary.js';
 import { skillsApi } from './skills/api.js';
+import { imageGenerationApi } from './image-generation/registry.js';
 import * as RUN_PANEL_API_NS from './run-panel/index.js';
+import {
+    acquireActivityLease,
+    withActivityLease,
+    hasUnloadGuard,
+    hasChatSwitchGuard,
+    hasKeepAliveHold,
+    getActiveActivities,
+    subscribeActivityGuard,
+} from './activity-guard.js';
 import { SECRET_KEYS, secret_state } from './secrets.js';
 import { EmbeddingService } from './embedding-service.js';
+import { accountsEnabled, currentUser } from './user.js';
 import * as LIB_BUNDLE from '../lib.js';
 
 /**
- * Layer 2 / Layer 3 export of the iteration-library surface.
- * Plugin-owned popups (CEA Character, CPA, MG Schema, Orchestrator) consume
- * this directly. The shell-era `iterationStudio` field was removed when the
- * iter-studio shell was retired.
+ * Layer 2 / Layer 3 export of the iteration-library surface, documented in
+ * docs/development/extension-api/iteration-studio.md. Plugin-owned
+ * iteration studios import the same modules at Layer 1.
  */
 const ITERATION_LIBRARY_API = Object.freeze({
     applyEdits: ITERATION_LIBRARY_API_NS.applyEdits,
@@ -204,7 +301,6 @@ const ITERATION_LIBRARY_API = Object.freeze({
     showConflictResolution: ITERATION_LIBRARY_API_NS.showConflictResolution,
     render: ITERATION_LIBRARY_API_NS.render,
     runner: ITERATION_LIBRARY_API_NS.runner,
-    storage: ITERATION_LIBRARY_API_NS.storage,
     textDiff: ITERATION_LIBRARY_API_NS.textDiff,
     zoomOverlay: ITERATION_LIBRARY_API_NS.zoomOverlay,
     ui: ITERATION_LIBRARY_API_NS.ui,
@@ -221,6 +317,43 @@ const RUN_PANEL_API = Object.freeze({
     events: RUN_PANEL_API_NS.events,
     withRound: RUN_PANEL_API_NS.withRound,
     withStreamingSection: RUN_PANEL_API_NS.withStreamingSection,
+    attachDock: RUN_PANEL_API_NS.attachDock,
+    openRunDock: RUN_PANEL_API_NS.openRunDock,
+    toggleRunDock: RUN_PANEL_API_NS.toggleRunDock,
+    getRunRecorder: RUN_PANEL_API_NS.getRunRecorder,
+    getRunDockPrefs: RUN_PANEL_API_NS.getRunDockPrefs,
+    setRunDockPrefs: RUN_PANEL_API_NS.setRunDockPrefs,
+    resetRunDockPosition: RUN_PANEL_API_NS.resetRunDockPosition,
+    subscribeRunDockPrefs: RUN_PANEL_API_NS.subscribeRunDockPrefs,
+});
+
+const ACTIVITY_GUARD_API = Object.freeze({
+    acquire: acquireActivityLease,
+    run: withActivityLease,
+    hasUnloadGuard,
+    hasChatSwitchGuard,
+    hasKeepAliveHold,
+    list: getActiveActivities,
+    subscribe: subscribeActivityGuard,
+});
+
+const BUILTIN_PRESETS_API = Object.freeze({
+    IDS: BUILTIN_PRESET_IDS,
+    REFS: BUILTIN_PRESET_REFS,
+    CURRENT_PRESET_SENTINEL,
+    list: listBuiltinPresetMetas,
+    getMeta: getBuiltinPresetMeta,
+    isBuiltinRef: isBuiltinPresetRef,
+    isCurrentPresetSentinel,
+    resolvePluginPreset: resolvePluginPresetRef,
+    load: loadBuiltinPreset,
+    getSync: getBuiltinPresetSync,
+    ensureLoaded: ensureBuiltinPresetLoaded,
+    copyToLibrary: (refOrId, targetName, opts = {}) => copyBuiltinPresetToLibrary(
+        refOrId,
+        targetName,
+        { context: getContext(), ...(opts && typeof opts === 'object' ? opts : {}) },
+    ),
 });
 
 function safeClone(value, fallback = {}) {
@@ -253,12 +386,35 @@ function isPresetAvailable(manager, presetName) {
     return Boolean(findCanonicalNameInList(names, presetName));
 }
 
-function getPresetSnapshot(apiId, presetName = '') {
+function getPresetSnapshot(apiId, presetName = '', { strict = false } = {}) {
     const api = normalizePresetApi(apiId);
+    const effectiveInputName = isCurrentPresetSentinel(presetName) ? '' : String(presetName ?? '').trim();
+    if (api === 'openai' && isAnyBuiltinPresetRefSyntax(effectiveInputName)) {
+        const builtinSettings = getBuiltinPresetSync(effectiveInputName);
+        if (!isPlainObject(builtinSettings)) {
+            throw new Error(`Built-in preset "${effectiveInputName}" is not loaded.`);
+        }
+        return {
+            apiId: api,
+            name: effectiveInputName,
+            settings: JSON.parse(JSON.stringify(builtinSettings)),
+        };
+    }
     const manager = getPresetManager(api);
     const selectedName = manager?.getSelectedPresetName?.() || '';
-    const requestedName = findCanonicalNameInList(manager?.getAllPresets?.() || [], presetName) || String(presetName || '').trim();
+    const requestedName = findCanonicalNameInList(manager?.getAllPresets?.() || [], effectiveInputName) || effectiveInputName;
     const targetName = requestedName || String(selectedName || '');
+    if (strict) {
+        if (!manager) throw new Error(`Prompt preset manager "${api}" is not initialized.`);
+        if (effectiveInputName && !isPresetAvailable(manager, requestedName)) {
+            throw new Error(`Prompt preset "${effectiveInputName}" was not found for "${api}".`);
+        }
+        const settings = requestedName
+            ? manager.getStoredPreset(requestedName)
+            : manager.getPresetSettings(targetName);
+        if (!isPlainObject(settings)) throw new Error(`Prompt preset "${targetName}" has invalid settings.`);
+        return { apiId: api, name: targetName, settings: JSON.parse(JSON.stringify(settings)) };
+    }
 
     let settings = {};
     let resolvedName = targetName;
@@ -292,567 +448,6 @@ function getPresetSnapshot(apiId, presetName = '') {
 
 function isPlainObject(value) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-// Extension-facing character compatibility layer:
-// keep getContext().characters usable for legacy root-field reads/writes while routing data through V2-shaped fields.
-const characterApiProxyTargetMap = new WeakMap();
-const characterApiArrayProxyCache = new WeakMap();
-const characterApiProxyCache = new WeakMap();
-const characterApiDataProxyCache = new WeakMap();
-const characterApiExtensionsProxyCache = new WeakMap();
-const legacyCharacterWriteWarningKeys = new Set();
-
-function rememberCharacterApiProxy(proxy, target) {
-    characterApiProxyTargetMap.set(proxy, target);
-    return proxy;
-}
-
-function unwrapCharacterApiProxy(value) {
-    return characterApiProxyTargetMap.get(value) ?? value;
-}
-
-function normalizeCharacterTextField(value) {
-    return String(value ?? '');
-}
-
-function normalizeCharacterTagsField(value) {
-    if (Array.isArray(value)) {
-        return value
-            .map(tag => String(tag ?? '').trim())
-            .filter(Boolean);
-    }
-
-    if (typeof value === 'string') {
-        return value
-            .split(',')
-            .map(tag => tag.trim())
-            .filter(Boolean);
-    }
-
-    return [];
-}
-
-function normalizeCharacterTalkativenessField(value) {
-    const numericValue = Number(value);
-    return Number.isFinite(numericValue) ? numericValue : 0.5;
-}
-
-function normalizeCharacterFavField(value) {
-    if (typeof value === 'string') {
-        const normalizedValue = value.trim().toLowerCase();
-        if (normalizedValue === 'true') {
-            return true;
-        }
-        if (normalizedValue === 'false' || normalizedValue === '') {
-            return false;
-        }
-    }
-
-    return Boolean(value);
-}
-
-function ensureCharacterDataObject(character) {
-    if (!isPlainObject(character?.data)) {
-        character.data = {};
-    }
-
-    return character.data;
-}
-
-function ensureCharacterExtensionsObject(character) {
-    const data = ensureCharacterDataObject(character);
-    if (!isPlainObject(data.extensions)) {
-        data.extensions = {};
-    }
-
-    return data.extensions;
-}
-
-const legacyCharacterRootFieldSpecs = Object.freeze({
-    name: {
-        canonicalPath: 'data.name',
-        read: character => character?.data?.name ?? character?.name ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).name = normalized;
-            character.name = normalized;
-        },
-    },
-    description: {
-        canonicalPath: 'data.description',
-        read: character => character?.data?.description ?? character?.description ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).description = normalized;
-            character.description = normalized;
-        },
-    },
-    personality: {
-        canonicalPath: 'data.personality',
-        read: character => character?.data?.personality ?? character?.personality ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).personality = normalized;
-            character.personality = normalized;
-        },
-    },
-    scenario: {
-        canonicalPath: 'data.scenario',
-        read: character => character?.data?.scenario ?? character?.scenario ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).scenario = normalized;
-            character.scenario = normalized;
-        },
-    },
-    first_mes: {
-        canonicalPath: 'data.first_mes',
-        read: character => character?.data?.first_mes ?? character?.first_mes ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).first_mes = normalized;
-            character.first_mes = normalized;
-        },
-    },
-    mes_example: {
-        canonicalPath: 'data.mes_example',
-        read: character => character?.data?.mes_example ?? character?.mes_example ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).mes_example = normalized;
-            character.mes_example = normalized;
-        },
-    },
-    creatorcomment: {
-        canonicalPath: 'data.creator_notes',
-        read: character => character?.data?.creator_notes ?? character?.creatorcomment ?? '',
-        write: (character, value) => {
-            const normalized = normalizeCharacterTextField(value);
-            ensureCharacterDataObject(character).creator_notes = normalized;
-            character.creatorcomment = normalized;
-        },
-    },
-    tags: {
-        canonicalPath: 'data.tags',
-        read: (character) => {
-            if (Array.isArray(character?.data?.tags)) {
-                character.tags = character.data.tags;
-                return character.data.tags;
-            }
-
-            return character?.tags ?? [];
-        },
-        write: (character, value) => {
-            const normalized = normalizeCharacterTagsField(value);
-            ensureCharacterDataObject(character).tags = normalized;
-            character.tags = normalized;
-        },
-    },
-    talkativeness: {
-        canonicalPath: 'data.extensions.talkativeness',
-        read: character => character?.data?.extensions?.talkativeness ?? character?.talkativeness ?? 0.5,
-        write: (character, value) => {
-            const normalized = normalizeCharacterTalkativenessField(value);
-            ensureCharacterExtensionsObject(character).talkativeness = normalized;
-            character.talkativeness = normalized;
-        },
-    },
-    fav: {
-        canonicalPath: 'data.extensions.fav',
-        read: character => character?.data?.extensions?.fav ?? character?.fav ?? false,
-        write: (character, value) => {
-            const normalized = normalizeCharacterFavField(value);
-            ensureCharacterExtensionsObject(character).fav = normalized;
-            character.fav = normalized;
-        },
-    },
-});
-
-const characterDataMirrorSpecs = Object.freeze({
-    name: {
-        rootField: 'name',
-        normalize: normalizeCharacterTextField,
-    },
-    description: {
-        rootField: 'description',
-        normalize: normalizeCharacterTextField,
-    },
-    personality: {
-        rootField: 'personality',
-        normalize: normalizeCharacterTextField,
-    },
-    scenario: {
-        rootField: 'scenario',
-        normalize: normalizeCharacterTextField,
-    },
-    first_mes: {
-        rootField: 'first_mes',
-        normalize: normalizeCharacterTextField,
-    },
-    mes_example: {
-        rootField: 'mes_example',
-        normalize: normalizeCharacterTextField,
-    },
-    creator_notes: {
-        rootField: 'creatorcomment',
-        normalize: normalizeCharacterTextField,
-    },
-    tags: {
-        rootField: 'tags',
-        normalize: normalizeCharacterTagsField,
-    },
-});
-
-const characterExtensionsMirrorSpecs = Object.freeze({
-    talkativeness: {
-        rootField: 'talkativeness',
-        normalize: normalizeCharacterTalkativenessField,
-    },
-    fav: {
-        rootField: 'fav',
-        normalize: normalizeCharacterFavField,
-    },
-});
-
-function syncCharacterRootFieldFromData(character, field) {
-    const spec = characterDataMirrorSpecs[field];
-    if (!spec) {
-        return;
-    }
-
-    const data = ensureCharacterDataObject(character);
-    if (!Object.prototype.hasOwnProperty.call(data, field)) {
-        return;
-    }
-
-    const normalized = spec.normalize(data[field]);
-    data[field] = normalized;
-    character[spec.rootField] = normalized;
-}
-
-function syncCharacterRootFieldFromExtensions(character, field) {
-    const spec = characterExtensionsMirrorSpecs[field];
-    if (!spec) {
-        return;
-    }
-
-    const extensions = ensureCharacterExtensionsObject(character);
-    if (!Object.prototype.hasOwnProperty.call(extensions, field)) {
-        return;
-    }
-
-    const normalized = spec.normalize(extensions[field]);
-    extensions[field] = normalized;
-    character[spec.rootField] = normalized;
-}
-
-function syncCharacterMirrorsFromData(character) {
-    const data = ensureCharacterDataObject(character);
-    for (const field of Object.keys(characterDataMirrorSpecs)) {
-        if (Object.prototype.hasOwnProperty.call(data, field)) {
-            syncCharacterRootFieldFromData(character, field);
-        }
-    }
-}
-
-function syncCharacterMirrorsFromExtensions(character) {
-    const extensions = ensureCharacterExtensionsObject(character);
-    for (const field of Object.keys(characterExtensionsMirrorSpecs)) {
-        if (Object.prototype.hasOwnProperty.call(extensions, field)) {
-            syncCharacterRootFieldFromExtensions(character, field);
-        }
-    }
-}
-
-function warnLegacyCharacterRootWrite(field, canonicalPath) {
-    const warningKey = `legacy-character-root-write:${field}`;
-    if (!legacyCharacterWriteWarningKeys.has(warningKey)) {
-        console.warn(`Deprecated extension character write: root field "${field}" was written through Luker.getContext().characters. Write to "${canonicalPath}" instead.`);
-        legacyCharacterWriteWarningKeys.add(warningKey);
-    }
-
-    const toastKey = 'legacy-character-root-write:toast';
-    if (!legacyCharacterWriteWarningKeys.has(toastKey)) {
-        globalThis.toastr?.warning(
-            t`An extension wrote deprecated root character fields. The change was applied, but extensions should write to data.* / data.extensions.* instead.`,
-            t`Deprecated character API write`,
-            { preventDuplicates: true, timeOut: 8000 },
-        );
-        legacyCharacterWriteWarningKeys.add(toastKey);
-    }
-}
-
-function isArrayIndexProperty(prop) {
-    if (typeof prop !== 'string') {
-        return false;
-    }
-
-    const numericIndex = Number(prop);
-    return Number.isInteger(numericIndex) && numericIndex >= 0 && String(numericIndex) === prop;
-}
-
-function getCharacterApiExtensionsProxy(character) {
-    const extensions = ensureCharacterExtensionsObject(character);
-    const cachedProxy = characterApiExtensionsProxyCache.get(extensions);
-    if (cachedProxy) {
-        return cachedProxy;
-    }
-
-    const proxy = rememberCharacterApiProxy(new Proxy(extensions, {
-        set(target, prop, value, receiver) {
-            if (typeof prop === 'string' && characterExtensionsMirrorSpecs[prop]) {
-                const normalized = characterExtensionsMirrorSpecs[prop].normalize(unwrapCharacterApiProxy(value));
-                const result = Reflect.set(target, prop, normalized, receiver);
-                character[characterExtensionsMirrorSpecs[prop].rootField] = normalized;
-                return result;
-            }
-
-            return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-        },
-        defineProperty(target, prop, descriptor) {
-            if (typeof prop === 'string' && characterExtensionsMirrorSpecs[prop] && Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-                const normalized = characterExtensionsMirrorSpecs[prop].normalize(unwrapCharacterApiProxy(descriptor.value));
-                target[prop] = normalized;
-                character[characterExtensionsMirrorSpecs[prop].rootField] = normalized;
-                return true;
-            }
-
-            return Reflect.defineProperty(target, prop, descriptor);
-        },
-        deleteProperty(target, prop) {
-            if (typeof prop === 'string' && characterExtensionsMirrorSpecs[prop]) {
-                delete character[characterExtensionsMirrorSpecs[prop].rootField];
-            }
-            return Reflect.deleteProperty(target, prop);
-        },
-    }), extensions);
-
-    characterApiExtensionsProxyCache.set(extensions, proxy);
-    return proxy;
-}
-
-function getCharacterApiDataProxy(character) {
-    const data = ensureCharacterDataObject(character);
-    const cachedProxy = characterApiDataProxyCache.get(data);
-    if (cachedProxy) {
-        return cachedProxy;
-    }
-
-    const proxy = rememberCharacterApiProxy(new Proxy(data, {
-        get(target, prop, receiver) {
-            if (prop === 'extensions') {
-                return getCharacterApiExtensionsProxy(character);
-            }
-
-            if (prop === 'tags' && Array.isArray(target.tags)) {
-                character.tags = target.tags;
-                return target.tags;
-            }
-
-            return Reflect.get(target, prop, receiver);
-        },
-        set(target, prop, value, receiver) {
-            if (typeof prop === 'string' && characterDataMirrorSpecs[prop]) {
-                const normalized = characterDataMirrorSpecs[prop].normalize(unwrapCharacterApiProxy(value));
-                const result = Reflect.set(target, prop, normalized, receiver);
-                character[characterDataMirrorSpecs[prop].rootField] = normalized;
-                return result;
-            }
-
-            if (prop === 'extensions') {
-                const nextValue = isPlainObject(unwrapCharacterApiProxy(value)) ? unwrapCharacterApiProxy(value) : {};
-                const result = Reflect.set(target, prop, nextValue, receiver);
-                syncCharacterMirrorsFromExtensions(character);
-                return result;
-            }
-
-            return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-        },
-        defineProperty(target, prop, descriptor) {
-            if (typeof prop === 'string' && characterDataMirrorSpecs[prop] && Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-                const normalized = characterDataMirrorSpecs[prop].normalize(unwrapCharacterApiProxy(descriptor.value));
-                target[prop] = normalized;
-                character[characterDataMirrorSpecs[prop].rootField] = normalized;
-                return true;
-            }
-
-            if (prop === 'extensions' && Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-                target.extensions = isPlainObject(unwrapCharacterApiProxy(descriptor.value)) ? unwrapCharacterApiProxy(descriptor.value) : {};
-                syncCharacterMirrorsFromExtensions(character);
-                return true;
-            }
-
-            return Reflect.defineProperty(target, prop, descriptor);
-        },
-        deleteProperty(target, prop) {
-            if (typeof prop === 'string' && characterDataMirrorSpecs[prop]) {
-                delete character[characterDataMirrorSpecs[prop].rootField];
-            }
-            return Reflect.deleteProperty(target, prop);
-        },
-        ownKeys(target) {
-            const keys = new Set(Reflect.ownKeys(target));
-            keys.add('extensions');
-            return [...keys];
-        },
-        getOwnPropertyDescriptor(target, prop) {
-            if (prop === 'extensions') {
-                return {
-                    configurable: true,
-                    enumerable: true,
-                    value: getCharacterApiExtensionsProxy(character),
-                    writable: true,
-                };
-            }
-
-            return Reflect.getOwnPropertyDescriptor(target, prop);
-        },
-    }), data);
-
-    characterApiDataProxyCache.set(data, proxy);
-    return proxy;
-}
-
-function getCharacterApiProxy(character) {
-    if (!isPlainObject(character)) {
-        return character;
-    }
-
-    const cachedProxy = characterApiProxyCache.get(character);
-    if (cachedProxy) {
-        return cachedProxy;
-    }
-
-    const proxy = rememberCharacterApiProxy(new Proxy(character, {
-        get(target, prop, receiver) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
-                return legacyCharacterRootFieldSpecs[prop].read(target);
-            }
-
-            if (prop === 'data') {
-                return getCharacterApiDataProxy(target);
-            }
-
-            return Reflect.get(target, prop, receiver);
-        },
-        set(target, prop, value, receiver) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
-                legacyCharacterRootFieldSpecs[prop].write(target, unwrapCharacterApiProxy(value));
-                warnLegacyCharacterRootWrite(prop, legacyCharacterRootFieldSpecs[prop].canonicalPath);
-                return true;
-            }
-
-            if (prop === 'data') {
-                const nextValue = isPlainObject(unwrapCharacterApiProxy(value)) ? unwrapCharacterApiProxy(value) : {};
-                const result = Reflect.set(target, prop, nextValue, receiver);
-                syncCharacterMirrorsFromData(target);
-                syncCharacterMirrorsFromExtensions(target);
-                return result;
-            }
-
-            return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-        },
-        defineProperty(target, prop, descriptor) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop] && Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-                legacyCharacterRootFieldSpecs[prop].write(target, unwrapCharacterApiProxy(descriptor.value));
-                warnLegacyCharacterRootWrite(prop, legacyCharacterRootFieldSpecs[prop].canonicalPath);
-                return true;
-            }
-
-            if (prop === 'data' && Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-                target.data = isPlainObject(unwrapCharacterApiProxy(descriptor.value)) ? unwrapCharacterApiProxy(descriptor.value) : {};
-                syncCharacterMirrorsFromData(target);
-                syncCharacterMirrorsFromExtensions(target);
-                return true;
-            }
-
-            return Reflect.defineProperty(target, prop, descriptor);
-        },
-        deleteProperty(target, prop) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
-                delete target[prop];
-                return true;
-            }
-
-            return Reflect.deleteProperty(target, prop);
-        },
-        has(target, prop) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
-                return true;
-            }
-
-            if (prop === 'data') {
-                return true;
-            }
-
-            return Reflect.has(target, prop);
-        },
-        ownKeys(target) {
-            const keys = new Set(Reflect.ownKeys(target));
-            keys.add('data');
-            for (const field of Object.keys(legacyCharacterRootFieldSpecs)) {
-                keys.add(field);
-            }
-            return [...keys];
-        },
-        getOwnPropertyDescriptor(target, prop) {
-            if (typeof prop === 'string' && legacyCharacterRootFieldSpecs[prop]) {
-                return {
-                    configurable: true,
-                    enumerable: true,
-                    value: legacyCharacterRootFieldSpecs[prop].read(target),
-                    writable: true,
-                };
-            }
-
-            if (prop === 'data') {
-                return {
-                    configurable: true,
-                    enumerable: true,
-                    value: getCharacterApiDataProxy(target),
-                    writable: true,
-                };
-            }
-
-            return Reflect.getOwnPropertyDescriptor(target, prop);
-        },
-    }), character);
-
-    characterApiProxyCache.set(character, proxy);
-    return proxy;
-}
-
-function getCharacterArrayApiProxy(characterList) {
-    if (!Array.isArray(characterList)) {
-        return characterList;
-    }
-
-    const cachedProxy = characterApiArrayProxyCache.get(characterList);
-    if (cachedProxy) {
-        return cachedProxy;
-    }
-
-    const proxy = rememberCharacterApiProxy(new Proxy(characterList, {
-        get(target, prop, receiver) {
-            const value = Reflect.get(target, prop, receiver);
-            if (isArrayIndexProperty(prop)) {
-                return getCharacterApiProxy(value);
-            }
-
-            return value;
-        },
-        set(target, prop, value, receiver) {
-            if (isArrayIndexProperty(prop)) {
-                return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-            }
-
-            return Reflect.set(target, prop, unwrapCharacterApiProxy(value), receiver);
-        },
-    }), characterList);
-
-    characterApiArrayProxyCache.set(characterList, proxy);
-    return proxy;
 }
 
 function getStoredPresetNames(collection = '') {
@@ -932,6 +527,33 @@ function buildPresetBodySnapshot(collection, name, body, source, { stored = true
         selected,
         stored,
     };
+}
+
+function listPresetGroups(collection = '') {
+    const normalizedCollection = normalizePresetApi(collection);
+    const raw = power_user?.preset_groups?.[normalizedCollection];
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const out = [];
+    for (const group of raw) {
+        if (!group || typeof group !== 'object') {
+            continue;
+        }
+        const id = typeof group.id === 'string' ? group.id.trim() : '';
+        const name = typeof group.name === 'string' ? group.name.trim() : '';
+        if (!id || !name) {
+            continue;
+        }
+        const parentId = typeof group.parentId === 'string' && group.parentId.trim().length > 0
+            ? group.parentId.trim()
+            : null;
+        const presets = Array.isArray(group.presets)
+            ? group.presets.map((p) => String(p ?? '').trim()).filter(Boolean)
+            : [];
+        out.push({ id, name, parentId, presets });
+    }
+    return out;
 }
 
 function listPresetRefs(collection = '') {
@@ -1039,7 +661,7 @@ function getLivePresetBody(collection = '') {
 // Server (`src/endpoints/presets.js`) sees this as an opaque preset name
 // string and stores it byte-for-byte under `{apiId, name}`. The prefix is
 // intentionally distinct from the DOM selector prefix `__luker_card__::`
-// (see character/preset-ref-codec.js); mixing them would let a naive server
+// (see lib/preset-ref-codec.js); mixing them would let a naive server
 // consumer double-decode and corrupt existing state slots.
 const CARD_BOUND_STATE_KEY_PREFIX = '__lc__::';
 
@@ -1357,14 +979,6 @@ function normalizeLayoutRole(role) {
     return 'system';
 }
 
-function normalizePromptMessageRole(role) {
-    const value = String(role || 'system').trim().toLowerCase();
-    if (['system', 'user', 'assistant', 'tool'].includes(value)) {
-        return value;
-    }
-    return 'system';
-}
-
 function normalizeLayoutPhase(phase) {
     const value = String(phase || 'any').trim().toLowerCase();
     if (['before', 'after', 'any', '*'].includes(value)) {
@@ -1435,19 +1049,26 @@ function getActivePromptPresetEnvelope({
     instructPresetName = '',
     syspromptPresetName = '',
     reasoningPresetName = '',
+    capturedContext = null,
 } = {}) {
     const completionApi = normalizePresetApi(api);
-    const requestedCompletionPreset = String(promptPresetName || completionPresetName || '').trim();
-    const completionPreset = getPresetSnapshot(completionApi, requestedCompletionPreset);
-    const contextPreset = getPresetSnapshot('context', contextPresetName);
-    const instructPreset = getPresetSnapshot('instruct', instructPresetName);
-    const syspromptPreset = getPresetSnapshot('sysprompt', syspromptPresetName);
-    const reasoningPreset = getPresetSnapshot('reasoning', reasoningPresetName);
+    const requestedCompletionPreset = isCurrentPresetSentinel(promptPresetName)
+        ? ''
+        : String(promptPresetName || (isCurrentPresetSentinel(completionPresetName) ? '' : completionPresetName) || '').trim();
+    const snapshotOptions = { strict: Boolean(capturedContext) };
+    const completionPreset = getPresetSnapshot(completionApi, requestedCompletionPreset, snapshotOptions);
+    const contextPreset = getPresetSnapshot('context', contextPresetName, snapshotOptions);
+    const instructPreset = getPresetSnapshot('instruct', instructPresetName, snapshotOptions);
+    const syspromptPreset = getPresetSnapshot('sysprompt', syspromptPresetName, snapshotOptions);
+    const reasoningPreset = getPresetSnapshot('reasoning', reasoningPresetName, snapshotOptions);
 
-    const fields = getCharacterCardFields({ chid: this_chid }) || {};
-    const character = characters?.[this_chid];
-    const syspromptRaw = cleanText(substituteParams(power_user?.sysprompt?.content || ''));
-    const postHistoryRaw = cleanText(substituteParams(power_user?.sysprompt?.post_history || ''));
+    const fields = capturedContext ? capturedContext.fields : getCharacterCardFields({ chid: this_chid }) || {};
+    const character = capturedContext ? capturedContext.character : characters?.[this_chid];
+    const substitute = capturedContext
+        ? text => substituteCapturedMacros(text, capturedContext.macroEnv)
+        : substituteParams;
+    const syspromptRaw = cleanText(substitute(power_user?.sysprompt?.content || ''));
+    const postHistoryRaw = cleanText(substitute(power_user?.sysprompt?.post_history || ''));
     const cardSystem = cleanText(fields?.system || '');
     const cardPostHistory = cleanText(fields?.jailbreak || '');
 
@@ -1503,81 +1124,6 @@ function getActivePromptPresetEnvelope({
     return envelope;
 }
 
-function normalizePromptMessages(messages) {
-    if (!Array.isArray(messages)) {
-        return [];
-    }
-    const result = [];
-    for (const message of messages) {
-        if (!message || typeof message !== 'object') {
-            continue;
-        }
-        const role = normalizePromptMessageRole(message.role);
-        const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-        const toolCallId = String(message.tool_call_id || '').trim();
-        const hasToolPayload = hasToolCalls || (role === 'tool' && toolCallId);
-        const hasRawContent = Object.hasOwn(message, 'content') && message.content !== undefined && message.content !== null;
-        const content = typeof message.content === 'string'
-            ? message.content.trim()
-            : message.content;
-
-        if (!hasToolPayload && !hasRawContent) {
-            continue;
-        }
-
-        if (!hasToolPayload && typeof content === 'string' && !content) {
-            continue;
-        }
-
-        const normalized = {
-            role,
-            content: hasRawContent ? content : '',
-        };
-
-        const name = String(message.name || '').trim();
-        if (name) {
-            normalized.name = name;
-        }
-
-        if (hasToolCalls) {
-            normalized.tool_calls = structuredClone(message.tool_calls);
-        }
-
-        if (role === 'tool' && toolCallId) {
-            normalized.tool_call_id = toolCallId;
-        }
-
-        const signature = String(message.signature || '').trim();
-        if (signature) {
-            normalized.signature = signature;
-        }
-
-        const reasoning = typeof message.reasoning === 'string' ? message.reasoning : '';
-        if (reasoning) {
-            normalized.reasoning = reasoning;
-        }
-
-        if (Array.isArray(message.reasoning_blocks) && message.reasoning_blocks.length > 0) {
-            normalized.reasoning_blocks = structuredClone(message.reasoning_blocks);
-        }
-
-        if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) {
-            normalized.reasoning_details = structuredClone(message.reasoning_details);
-        }
-
-        // Internal-only floor provenance (see lib/plugin-prompt-regex.js):
-        // messages converted from chat floors by floorRecordToTaskMessage
-        // carry it so applyPluginLaneRegex skips their already-done regex
-        // pass. Stripped again before any network payload leaves.
-        if (typeof message.sourceFloorIndex === 'number' && Number.isFinite(message.sourceFloorIndex)) {
-            normalized.sourceFloorIndex = message.sourceFloorIndex;
-        }
-
-        result.push(normalized);
-    }
-    return result;
-}
-
 // Plugin-lane regex cooking for prompt-message arrays lives in
 // lib/plugin-prompt-regex.js (applyPluginLaneRegex). The previous local
 // implementation derived depth from the array position of plugin
@@ -1588,7 +1134,7 @@ function normalizePromptMessages(messages) {
 // through untouched, and the internal sourceFloorIndex marker is
 // stripped from every returned message.
 
-function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
+function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null, applyRegex = getRegexedString) {
     if (!runtimeWorldInfo || typeof runtimeWorldInfo !== 'object') {
         return runtimeWorldInfo;
     }
@@ -1599,7 +1145,7 @@ function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
         if (!text) {
             return '';
         }
-        return getRegexedString(text, regex_placement.WORLD_INFO, {
+        return applyRegex(text, regex_placement.WORLD_INFO, {
             isPluginInput: true,
             ...options,
         });
@@ -1636,10 +1182,10 @@ function applyPluginRegexToRuntimeWorldInfo(runtimeWorldInfo = null) {
     });
 }
 
-function getPluginPromptOrderPreferredCharacterIds() {
+export function getPluginPromptOrderPreferredCharacterIds({ includeCharacter = true } = {}) {
     const ids = [];
     const manager = getPresetManager('openai');
-    const activeId = manager?.activeCharacter?.id;
+    const activeId = includeCharacter ? manager?.activeCharacter?.id : undefined;
     const normalizedActive = String(activeId ?? '').trim();
     if (normalizedActive) {
         ids.push(normalizedActive);
@@ -2088,7 +1634,7 @@ function canUseScriptInjectPrompt(prompt) {
     }
 }
 
-function collectScriptInjectPromptFields() {
+export function collectScriptInjectPromptFields({ substitute = substituteParams } = {}) {
     const injectEntries = Object.entries(extension_prompts || {})
         .filter(([key]) => String(key || '').startsWith('script_inject_'))
         .sort(([a], [b]) => String(a).localeCompare(String(b)))
@@ -2104,13 +1650,13 @@ function collectScriptInjectPromptFields() {
 
     const before = injectEntries
         .filter(prompt => Number(prompt?.position) === extension_prompt_types.BEFORE_PROMPT)
-        .map(prompt => substituteParams(String(prompt?.value ?? '').trim()))
+        .map(prompt => substitute(String(prompt?.value ?? '').trim()))
         .filter(Boolean)
         .join('\n')
         .trim();
     const after = injectEntries
         .filter(prompt => Number(prompt?.position) === extension_prompt_types.IN_PROMPT)
-        .map(prompt => substituteParams(String(prompt?.value ?? '').trim()))
+        .map(prompt => substitute(String(prompt?.value ?? '').trim()))
         .filter(Boolean)
         .join('\n')
         .trim();
@@ -2120,7 +1666,7 @@ function collectScriptInjectPromptFields() {
         if (Number(prompt?.position) !== extension_prompt_types.IN_CHAT) {
             continue;
         }
-        const content = substituteParams(String(prompt?.value ?? '').trim());
+        const content = substitute(String(prompt?.value ?? '').trim());
         if (!content) {
             continue;
         }
@@ -2145,7 +1691,9 @@ function collectScriptInjectPromptFields() {
     };
 }
 
-function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, { applyPluginRegex = false } = {}) {
+function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, {
+    applyPluginRegex = false, applyRegex = getRegexedString,
+} = {}) {
     const normalized = runtimeWorldInfo && typeof runtimeWorldInfo === 'object'
         ? normalizeRuntimeWorldInfo(runtimeWorldInfo)
         : normalizeRuntimeWorldInfo({
@@ -2155,7 +1703,7 @@ function resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo = null, { app
     if (!applyPluginRegex) {
         return normalized;
     }
-    return applyPluginRegexToRuntimeWorldInfo(normalized);
+    return applyPluginRegexToRuntimeWorldInfo(normalized, applyRegex);
 }
 
 function normalizeWorldInfoSourceMessages(messages) {
@@ -2210,6 +1758,11 @@ async function resolveWorldInfoForMessages(messages = [], {
     globalScanData = undefined,
     fallbackToCurrentChat = true,
     postActivationHook = null,
+    dryRun = false,
+    isolated = false,
+    substitute = substituteParams,
+    applyRegex = getRegexedString,
+    throwOnError = false,
 } = {}) {
     const sourceMessages = Array.isArray(messages) && messages.length > 0
         ? messages
@@ -2224,6 +1777,10 @@ async function resolveWorldInfoForMessages(messages = [], {
         coreChat,
         type: String(type || 'quiet'),
         includeNames: includeNames !== false,
+        dryRun,
+        isolated,
+        substitute,
+        applyRegex,
     };
     const maxContextValue = Number(maxContext);
     if (Number.isFinite(maxContextValue) && maxContextValue > 0) {
@@ -2250,18 +1807,27 @@ async function resolveWorldInfoForMessages(messages = [], {
             activatedEntries: Array.isArray(resolution?.activatedEntries) ? resolution.activatedEntries : [],
         }, postActivationHook);
     } catch (error) {
+        if (throwOnError) throw error;
         console.warn('[LUKER] resolveWorldInfoForMessages failed', error);
         return normalizeRuntimeWorldInfo();
     }
 }
 
-function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalizedMessages, runtimeWorldInfo = null) {
+function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalizedMessages, runtimeWorldInfo = null, promptContext = null) {
+    const substitute = promptContext
+        ? text => substituteCapturedMacros(text, promptContext.macroEnv)
+        : substituteParams;
+    const applyRegex = promptContext
+        ? (text, placement, options) => getRegexedString(text, placement, {
+            ...options, scripts: promptContext.regexScripts, substitute, isolated: true,
+        })
+        : getRegexedString;
     const prompts = Array.isArray(completionCore?.prompts) ? completionCore.prompts : [];
     const promptMap = new Map(prompts
         .filter(prompt => prompt && typeof prompt === 'object' && typeof prompt.identifier === 'string')
         .map(prompt => [String(prompt.identifier), prompt]));
     const orderEntries = resolvePluginPromptOrderEntries(completionCore, {
-        preferredCharacterIds: getPluginPromptOrderPreferredCharacterIds(),
+        preferredCharacterIds: promptContext?.preferredCharacterIds ?? getPluginPromptOrderPreferredCharacterIds(),
     });
     if (orderEntries.length === 0) {
         return null;
@@ -2269,8 +1835,8 @@ function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalized
 
     const result = [];
     let historyInjected = false;
-    const runtimePromptFields = resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo, { applyPluginRegex: true });
-    const scriptInjectFields = collectScriptInjectPromptFields();
+    const runtimePromptFields = resolveRuntimeWorldInfoForPromptAssembly(runtimeWorldInfo, { applyPluginRegex: true, applyRegex });
+    const scriptInjectFields = promptContext?.scriptInjectFields ?? collectScriptInjectPromptFields();
     const mergedWorldInfoDepth = [
         ...(Array.isArray(runtimePromptFields.worldInfoDepth) ? runtimePromptFields.worldInfoDepth : []),
         ...scriptInjectFields.depthEntries,
@@ -2321,7 +1887,7 @@ function buildPluginMessagesFromPromptOrder(completionCore, envelope, normalized
         if (prompt.marker === true) {
             content = resolvePluginMarkerPromptContent(identifier, envelope, runtimePromptFields);
         } else {
-            content = String(substituteParams(prompt.content || '')).trim();
+            content = String(substitute(prompt.content || '')).trim();
         }
 
         if (identifier === 'authorsNote') {
@@ -2371,6 +1937,7 @@ function buildPresetAwarePromptMessages({
     envelopeOptions = {},
     promptPresetName = '',
     runtimeWorldInfo = null,
+    promptContext = null,
 } = {}) {
     const normalizedMessages = normalizePromptMessages(messages);
     const resolvedEnvelopeOptions = envelopeOptions && typeof envelopeOptions === 'object'
@@ -2396,13 +1963,22 @@ function buildPresetAwarePromptMessages({
         }
     }
 
-    const pluginRegexMessages = applyPluginLaneRegex(normalizedMessages, { applyRegex: getRegexedString });
+    const applyRegex = promptContext
+        ? (text, placement, options) => getRegexedString(text, placement, {
+            ...options,
+            scripts: promptContext.regexScripts,
+            substitute: (value, args) => substituteCapturedMacros(value, promptContext.macroEnv, args),
+            isolated: true,
+        })
+        : getRegexedString;
+    const pluginRegexMessages = applyPluginLaneRegex(normalizedMessages, { applyRegex });
 
     const orderedMessages = buildPluginMessagesFromPromptOrder(
         resolvedEnvelope?.promptCore?.completion,
         resolvedEnvelope,
         pluginRegexMessages,
         runtimeWorldInfo,
+        promptContext,
     );
     if (Array.isArray(orderedMessages)) {
         return orderedMessages;
@@ -2444,7 +2020,140 @@ function buildGenerateTaskSenders() {
             openai_settings,
             openai_setting_names,
         }),
+        ensurePresetHydrated: async (apiId, presetName, options) => {
+            const pm = getPresetManager(apiId);
+            return pm ? await pm.ensurePresetHydrated(presetName, options) : null;
+        },
     };
+}
+
+function buildOpenAIContextNamespace() {
+    const namespace = {
+        get proxies() { return proxies; },
+        ZAI_ENDPOINT,
+        stripPresetConnectionFields: stripOpenAIConnectionFieldsFromPreset,
+        savePreset: saveOpenAIPreset,
+        applyByName: applyPresetByName,
+        hasUnsavedChanges: hasUnsavedOpenAIPresetChanges,
+        get settingNames() { return openai_setting_names; },
+        get promptManager() { return promptManager; },
+    };
+    // Keep `settings` non-enumerable so generic context enumeration or
+    // serialization does not walk lazy-hydrated OpenAI preset slots.
+    Object.defineProperty(namespace, 'settings', {
+        get() { return openai_settings; },
+        enumerable: false,
+        configurable: true,
+    });
+    return namespace;
+}
+
+/**
+ * 统一解析后台辅助任务（auxiliary）与主笔任务（main）的模型连接与提示词预设。
+ *
+ * - role === 'auxiliary'：按「单任务覆写 → 插件默认 → 回退项 → 全局后台辅助模型 → 当前主对话」解析连接；
+ *   预设按「单任务覆写 → 插件默认 → 回退项 → 全局后台预设覆写 → 官方内置预设（默认 plugin-only）」解析，彻底避免留空误吃主 RP 预设。
+ * - role === 'main'：按「单任务覆写 → 插件默认 → 当前主对话（或指定的 defaultBuiltin）」解析，不吃全局后台辅助模型。
+ *
+ * @param {object} [options]
+ * @param {'auxiliary'|'main'} [options.role='auxiliary']
+ * @param {string} [options.ownConnection='']
+ * @param {string} [options.ownPreset='']
+ * @param {string} [options.pluginConnection='']
+ * @param {string} [options.pluginPreset='']
+ * @param {string} [options.fallbackConnection='']
+ * @param {string} [options.fallbackPreset='']
+ * @param {string} [options.defaultBuiltin]
+ * @returns {{ apiPresetName: string, llmPresetName: string, connectionSource: string, presetSource: string }}
+ */
+export function resolveTaskAi({
+    role = 'auxiliary',
+    ownConnection = '',
+    ownPreset = '',
+    pluginConnection = '',
+    pluginPreset = '',
+    fallbackConnection = '',
+    fallbackPreset = '',
+    defaultBuiltin,
+} = {}) {
+    const ownConn = cleanText(ownConnection);
+    const pluginConn = cleanText(pluginConnection);
+    const fbConn = cleanText(fallbackConnection);
+    const ownPre = cleanText(ownPreset);
+    const pluginPre = cleanText(pluginPreset);
+    const fbPre = cleanText(fallbackPreset);
+    const resolveExplicitPreset = (raw, fallbackId = BUILTIN_PRESET_IDS.pluginOnly) => (
+        isCurrentPresetSentinel(raw)
+            ? ''
+            : resolvePluginPresetRef(raw, { defaultBuiltin: fallbackId })
+    );
+
+    if (role === 'main') {
+        const mainDefaultBuiltin = cleanText(defaultBuiltin);
+        const mainFallbackId = mainDefaultBuiltin || BUILTIN_PRESET_IDS.agentDirector;
+        let apiPresetName = '';
+        let connectionSource = 'main';
+        if (ownConn) {
+            apiPresetName = ownConn;
+            connectionSource = 'own';
+        } else if (pluginConn) {
+            apiPresetName = pluginConn;
+            connectionSource = 'plugin';
+        }
+
+        let llmPresetName = mainDefaultBuiltin
+            ? resolvePluginPresetRef('', { defaultBuiltin: mainDefaultBuiltin })
+            : '';
+        let presetSource = mainDefaultBuiltin ? 'builtin' : 'main';
+        if (ownPre) {
+            llmPresetName = resolveExplicitPreset(ownPre, mainFallbackId);
+            presetSource = 'own';
+        } else if (pluginPre) {
+            llmPresetName = resolveExplicitPreset(pluginPre, mainFallbackId);
+            presetSource = 'plugin';
+        }
+
+        return { apiPresetName, llmPresetName, connectionSource, presetSource };
+    }
+
+    const cm = extension_settings?.connectionManager;
+    const globalConn = cleanText(cm?.auxiliaryProfile);
+    const globalPre = cleanText(cm?.auxiliaryPreset);
+    const auxDefaultBuiltin = cleanText(defaultBuiltin) || BUILTIN_PRESET_IDS.pluginOnly;
+
+    let apiPresetName = '';
+    let connectionSource = 'main';
+    if (ownConn) {
+        apiPresetName = ownConn;
+        connectionSource = 'own';
+    } else if (pluginConn) {
+        apiPresetName = pluginConn;
+        connectionSource = 'plugin';
+    } else if (fbConn) {
+        apiPresetName = fbConn;
+        connectionSource = 'fallback';
+    } else if (globalConn) {
+        apiPresetName = globalConn;
+        connectionSource = 'global';
+    }
+
+    let llmPresetName = resolvePluginPresetRef('', { defaultBuiltin: auxDefaultBuiltin });
+    let presetSource = 'builtin';
+    if (ownPre) {
+        llmPresetName = resolveExplicitPreset(ownPre, auxDefaultBuiltin);
+        presetSource = 'own';
+    } else if (pluginPre) {
+        llmPresetName = resolveExplicitPreset(pluginPre, auxDefaultBuiltin);
+        presetSource = 'plugin';
+    } else if (fbPre) {
+        llmPresetName = resolveExplicitPreset(fbPre, auxDefaultBuiltin);
+        presetSource = 'fallback';
+    } else if (globalPre) {
+        llmPresetName = resolveExplicitPreset(globalPre, auxDefaultBuiltin);
+        presetSource = 'global';
+    }
+
+    return { apiPresetName, llmPresetName, connectionSource, presetSource };
 }
 
 export function getContext() {
@@ -2471,30 +2180,30 @@ export function getContext() {
         getPastCharacterChats,
         deleteCharacterChat: deleteCharacterChatByName,
         saveSettingsDebounced,
-        // Prompt-scoped regex helpers. Third-party plugins (orchestrator,
-        // memory-graph, iter-studio, ...) that surface chat text to an
-        // LLM must rewrite it through the user's regex scripts, or their
-        // agents see raw `.mes` while the main generation pipeline sees
-        // the rewritten text. Direct `import` from
-        // `extensions/regex/engine.js` would transitively pull
-        // `public/script.js` and its DOM bootstrap chain into environments
-        // that can't handle it (jest ESM, isolated test rigs). Exposing
-        // the two primitives here keeps plugins DOM-clean and matches the
-        // three-layer API contract.
+        // Regex runtime & script API. Extensions and CardApp helpers consume
+        // regex capabilities exclusively through `getContext().regex` rather
+        // than importing `extensions/regex/engine.js` directly (which would
+        // pull `public/script.js` and its DOM bootstrap chain into isolated
+        // environments and couple plugins to internal engine paths).
         //
-        // - `applyRegex(rawString, placement, params?)` — thin alias for
-        //   `getRegexedString`. `placement` is a `regex_placement.*` value;
-        //   `params` mirrors the engine signature ({ characterOverride,
-        //   isMarkdown, isPrompt, isPluginInput, isPluginOutput, isEdit, depth }).
-        // - `placement` — the `regex_placement` enum (USER_INPUT / AI_OUTPUT
-        //   / SLASH_COMMAND / WORLD_INFO / REASONING).
-        //
-        // For READING chat floors as cooked prompt-ready records, prefer
+        //For READING chat floors as cooked prompt-ready records, prefer
         // `readPluginFloors` below over hand-rolling a chat walk — it
-        // already routes every floor through this lane with real depths.
+        // already routes every floor through the plugin regex lane with real depths.
         regex: {
-            applyRegex: getRegexedString,
-            placement: regex_placement,
+            applyRegex: regexEngine.getRegexedString,
+            runRegexScript: regexEngine.runRegexScript,
+            placement: regexEngine.regex_placement,
+            substituteFindRegex: regexEngine.substitute_find_regex,
+            SCRIPT_TYPES: regexEngine.SCRIPT_TYPES,
+            registerRegexProvider: regexEngine.registerRegexProvider,
+            registerManagedRegexProvider: regexEngine.registerManagedRegexProvider,
+            unregisterRegexProvider: regexEngine.unregisterRegexProvider,
+            getScripts: regexEngine.getRegexScripts,
+            getScriptsByType: regexEngine.getScriptsByType,
+            saveScriptsByType: regexEngine.saveScriptsByType,
+            getPluginLanes: regexEngine.getPluginLanes,
+            omitLegacyPluginScope: regexEngine.omitLegacyPluginScope,
+            normalizePluginScriptRecord: regexEngine.normalizePluginScriptRecord,
         },
         // Chat floor accessor for plugin LLM requests (lib/plugin-floors.js):
         // walks the current chat once, cooks each floor through the plugin
@@ -2511,7 +2220,10 @@ export function getContext() {
         edits: EDITS_API,
         renderLukerTabs: LUKER_TABS_API.renderLukerTabs,
         renderFieldHelpButton: FIELD_HELP_API.renderFieldHelpButton,
+        behaviorSummary: BEHAVIOR_SUMMARY_API,
         skills: skillsApi,
+        imageGeneration: imageGenerationApi,
+        activityGuard: ACTIVITY_GUARD_API,
         get onlineStatus() { return online_status; },
         get maxContext() { return Number(max_context); },
         get chatMetadata() { return chat_metadata; },
@@ -2521,12 +2233,13 @@ export function getContext() {
         // updateChatMetadata so it actually replaces module-scope `chat_metadata`.
         set chatMetadata(value) { updateChatMetadata(value, true); },
         saveMetadataDebounced,
-        streamingProcessor,
+        get streamingProcessor() { return streamingProcessor; },
         eventSource,
         eventTypes: event_types,
         generateTask,
         generateTaskStream,
         GenerateTaskError,
+        resolveTaskAi,
         // Read `stream_openai` from the named chat-completion preset
         // (fallback: the currently selected preset). Plugins use this to
         // decide whether to consume chunk deltas — i.e. pick between
@@ -2579,8 +2292,14 @@ export function getContext() {
         updateChatState,
         deleteChatState,
         createFloorState,
+        readFloorStateSnapshot: async (opts) => {
+            const mod = await import('./floor-state.js');
+            return mod.readFloorStateSnapshot(opts);
+        },
         presets: {
+            builtins: BUILTIN_PRESETS_API,
             list: listPresetRefs,
+            getGroups: listPresetGroups,
             listDocuments: listPresetDocuments,
             readDocument: readPresetDocument,
             resolve: normalizePresetRef,
@@ -2624,6 +2343,7 @@ export function getContext() {
                 remove: characterPresets.removeCharacterBoundPreset,
                 setDefault: characterPresets.setCharacterBoundDefault,
                 resolveByName: characterPresets.resolveCharacterBoundPresetByName,
+                rename: characterPresets.renameCharacterBoundPreset,
                 clearAll: characterPresets.clearAllCharacterBoundPresets,
             },
         },
@@ -2631,6 +2351,16 @@ export function getContext() {
             list: getChatCompletionConnectionProfiles,
             /** @deprecated Use generateTask({ apiPresetName }) instead. Will be removed in a future release. */
             resolve: resolveChatCompletionRequestProfile,
+            embedding: {
+                list: listEmbeddingProfiles,
+                getById: getEmbeddingProfileById,
+                upsert: upsertEmbeddingProfile,
+            },
+            rerank: {
+                list: listRerankProfiles,
+                getById: getRerankProfileById,
+                upsert: upsertRerankProfile,
+            },
         },
         createRawPrompt,
         get generateTaskSenders() { return buildGenerateTaskSenders(); },
@@ -2696,8 +2426,9 @@ export function getContext() {
         translate,
         getCurrentLocale,
         addLocaleData,
-        tags,
-        tagMap: tag_map,
+        createScopedI18n,
+        get tags() { return tags; },
+        get tagMap() { return tag_map; },
         get menuType() { return menu_type; },
         createCharacterData: create_save,
         /** @deprecated Legacy snake-case naming, compatibility with old extensions */
@@ -2708,6 +2439,11 @@ export function getContext() {
         chatCompletionSettings: oai_settings,
         textCompletionSettings: textgenerationwebui_settings,
         powerUserSettings: power_user,
+        themes: {
+            list: () => listThemes(),
+            getActive: () => getActiveTheme(),
+            delete: (name) => deleteUserTheme(name),
+        },
         getCharacters,
         getOneCharacter,
         getCharacterCardFields,
@@ -2802,6 +2538,8 @@ export function getContext() {
                 .then((m) => m.applyEmbeddedLorebookFromPreset(opts)),
         },
         getActivePromptPresetEnvelope,
+        captureTaskPromptContext,
+        substituteCapturedMacros,
         getActivePromptLayout,
         formatPromptPresetEnvelope,
         buildPresetAwarePromptMessages,
@@ -2824,14 +2562,37 @@ export function getContext() {
         listCardBindingSlots,
         registerPostReplaceAction,
         listPostReplaceActions,
+        wasFirstRunAtBoot,
+        registerStartupOnboardingPrompt,
+        completeOnboardingPrompt,
         importEmbeddedBookForCharacter,
         rebindPreviousPrimaryBook,
+        decodeCardBoundOptionValue,
+        stateErrors: Object.freeze({
+            STATE_ERROR_REASONS,
+            CONFLICT_CODES,
+            STATE_HINT_MAX_LENGTH,
+            isValidReason,
+            makeStateError,
+            makeStateOk,
+            formatHttpErrorHint,
+            formatTransportErrorHint,
+            formatConflictHint,
+            formatValidationArgsHint,
+            formatValidationTargetHint,
+        }),
         getCharacterState,
         setCharacterState,
         patchCharacterState,
         updateCharacterState,
         getCharacterStateBatch,
         deleteCharacterState,
+        getGlobalState,
+        setGlobalState,
+        patchGlobalState,
+        updateGlobalState,
+        getGlobalStateBatch,
+        deleteGlobalState,
         updateCharacterData,
         persistCharacterData,
         persistCharacterDataDebounced,
@@ -2883,21 +2644,32 @@ export function getContext() {
             getNames: getChatWorldInfoNames,
             setSelection: setChatWorldInfoSelection,
             get globalSelection() { return selected_world_info; },
+            getActivationTrace: async (scopeKey, opts) => {
+                const mod = await import('./world-info.js');
+                return mod.getActivationTraceSnapshot(scopeKey, opts);
+            },
         },
-        openai: {
-            get proxies() { return proxies; },
-            ZAI_ENDPOINT,
-            stripPresetConnectionFields: stripOpenAIConnectionFieldsFromPreset,
-            savePreset: saveOpenAIPreset,
-            applyByName: applyPresetByName,
-            hasUnsavedChanges: hasUnsavedOpenAIPresetChanges,
-            get settings() { return openai_settings; },
-            get settingNames() { return openai_setting_names; },
-            get promptManager() { return promptManager; },
+        openRequestInspector: async (requestId = '') => {
+            const mod = await import('./request-inspector.js');
+            return mod.openRequestInspector(requestId);
         },
+        /** Snapshot of the captured browser console (same shape as the debug export). */
+        getFrontendLogsSnapshot: (options = {}) => getFrontendLogsSnapshot(options),
+        /** Prompt itemization parameters of the latest generation, or null when none was recorded. */
+        getLastItemizedPromptParams: async () => {
+            const { itemizedParams, itemizedPrompts } = await import('./itemized-prompts.js');
+            if (!Array.isArray(itemizedPrompts) || !itemizedPrompts.length) return null;
+            const idx = itemizedPrompts.length - 1;
+            return itemizedParams(itemizedPrompts, idx, itemizedPrompts[idx]?.mesId);
+        },
+        openai: buildOpenAIContextNamespace(),
         textCompletion: {
             types: textgen_types,
         },
+        get accountsEnabled() { return Boolean(accountsEnabled); },
+        get currentUser() { return currentUser ? Object.freeze({ ...currentUser }) : null; },
+        get settingsReady() { return Boolean(settingsReady); },
+        listExtensionNames: () => Array.isArray(extensionNames) ? [...extensionNames] : [],
     };
 }
 

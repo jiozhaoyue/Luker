@@ -11,6 +11,7 @@
 // it returned only the seed "Default" in db mode; it must
 // return the saved preset in every mode.
 
+import { gzipSync } from 'node:zlib';
 import request from 'supertest';
 import { router as presetsRouter } from '../../../src/endpoints/presets.js';
 
@@ -45,14 +46,35 @@ describe.each(ENDPOINT_HARNESSES)('settings.js endpoints on $name', ({ mode }) =
         await getSettingsRepo().save(harness.handle, { user_name: 'tester' });
     });
 
-    afterEach(async () => {
-        if (harness) await harness.cleanup();
-    });
 
-    test('GET /api/settings/get returns 200 with the settings JSON', async () => {
+    test('GET /api/settings/get returns 200 with the settings JSON and request_compression config', async () => {
         const res = await request(harness.server).post('/api/settings/get').send({}).expect(200);
         const parsed = typeof res.body.settings === 'string' ? JSON.parse(res.body.settings) : res.body.settings;
         expect(parsed.user_name).toBe('tester');
+        expect(res.body.request_compression).toMatchObject({
+            enabled: expect.any(Boolean),
+            minPayloadSize: expect.any(Number),
+            maxPayloadSize: expect.any(Number),
+            timeout: expect.any(Number),
+        });
+    });
+
+    test('POST /api/settings/save accepts gzip Content-Encoding bodies and persists decoded settings', async () => {
+        const payload = { user_name: 'compressed-tester', power_user: { message_complete_notification: true } };
+        const compressed = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+        const { port } = harness.server.address();
+        const res = await fetch(`http://127.0.0.1:${port}/api/settings/save`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Encoding': 'gzip',
+            },
+            body: new Uint8Array(compressed),
+        });
+        expect(res.status).toBe(200);
+
+        const stored = await getSettingsRepo().get(harness.handle);
+        expect(stored).toEqual(payload);
     });
 
     test('accepted preset and orphan state endpoint writes remain distinct in settings and bootstrap', async () => {
@@ -239,9 +261,6 @@ describe.each(ENDPOINT_HARNESSES)('settings.js fresh-storage handling on $name',
         // DO NOT seed SettingsRepo — that's the whole point of this test.
     });
 
-    afterEach(async () => {
-        if (harness) await harness.cleanup();
-    });
 
     test('REGRESSION: missing settings doc + missing settings.json → 200 with empty defaults', async () => {
         const res = await request(harness.server).post('/api/settings/get').send({}).expect(200);

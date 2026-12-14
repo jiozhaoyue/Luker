@@ -2,7 +2,6 @@
 
 import { getRequestHeaders } from '../script.js';
 import { t } from './i18n.js';
-import { canViewSecrets } from './secrets.js';
 import { uploadFileInChunks, finalizeRestoreUpload, abortRestoreUpload, RestoreUploadError } from './luker-chunked-upload.js';
 import {
     BACKUP_CATEGORY_KEYS,
@@ -16,6 +15,7 @@ import {
     isLocalOnlyHostName,
     probeBackupArchive,
     restoreUserData,
+    selectLanMigrationAddress,
 } from './user.js';
 
 const ENGINE_LABELS = { sqlite: 'SQLite', mysql: 'MySQL', postgres: 'PostgreSQL' };
@@ -196,7 +196,7 @@ export function createBackupSource(state, emit, options = {}) {
         state.handle = getCurrentUserHandle();
     };
     refreshIdentity();
-    state.caps = { allowFullBackup: true, allowSecrets: true, ...state.caps };
+    state.caps = { allowFullBackup: true, ...state.caps };
     state.backupCategories = buildCategories();
 
     const resolveHandle = handle => handle || options.handle || state.handle || getCurrentUserHandle();
@@ -285,10 +285,8 @@ export function createBackupSource(state, emit, options = {}) {
     );
 
     return {
-        async start() {
+        start() {
             refreshIdentity();
-            const allowSecrets = await canViewSecrets();
-            state.caps = { ...state.caps, allowSecrets: allowSecrets !== false };
             emit();
         },
 
@@ -407,7 +405,7 @@ export function createBackupSource(state, emit, options = {}) {
          * Creates a one-time migration link for the selected categories.
          * @param {string[]} categories Category ids
          * @param {string} [handle] User whose data the link exports
-         * @returns {Promise<{ addresses: string[], link: (address: string) => string, expiresAt: number }>}
+         * @returns {Promise<{ token: string, addresses: string[], details: Array<{ url: string, address: string, iface: string, tier: string, autoSelect: boolean }>, lanListener: object | null, link: (address: string) => string, expiresAt: number }>}
          */
         async createMigrationLink(categories, handle) {
             const selection = toSelection(categories);
@@ -419,8 +417,9 @@ export function createBackupSource(state, emit, options = {}) {
                 throw failure(t`Failed to create migration link: ${describe(error)}`, 'LINK_FAILED');
             }
             const url = String(offer?.url || '');
+            const candidateBaseUrls = Array.isArray(offer?.candidateBaseUrls) ? offer.candidateBaseUrls : [];
             const addresses = [];
-            for (const candidate of [url, location.origin]) {
+            for (const candidate of [url, ...candidateBaseUrls, location.origin]) {
                 try {
                     const origin = new URL(candidate).origin;
                     if (!addresses.includes(origin)) addresses.push(origin);
@@ -429,10 +428,29 @@ export function createBackupSource(state, emit, options = {}) {
             // A loopback address is only useful when nothing else is known.
             addresses.sort((a, b) => Number(isLocalOnlyHostName(new URL(a).hostname)) - Number(isLocalOnlyHostName(new URL(b).hostname)));
             return {
+                token: String(offer?.token || ''),
                 addresses,
+                details: Array.isArray(offer?.candidateDetails) ? offer.candidateDetails : [],
+                lanListener: offer?.lanListener ?? null,
                 link: address => linkWithAddress(url, address),
                 expiresAt: Number(offer?.expiresAt) || Date.now() + 10 * 60 * 1000,
             };
+        },
+
+        /**
+         * Selects the managed LAN migration listener address for an active offer.
+         * @param {string} token Migration offer token
+         * @param {string | null} address Selected IPv4 address, or null to unbind
+         * @returns {Promise<object | null>} Updated listener status
+         */
+        async selectMigrationAddress(token, address) {
+            try {
+                const body = await selectLanMigrationAddress(token, address);
+                return body?.lanListener ?? null;
+            } catch (error) {
+                console.error('Error selecting LAN migration address:', error);
+                throw failure(describe(error), error?.code || 'ADDRESS_SELECT_FAILED');
+            }
         },
 
         /**

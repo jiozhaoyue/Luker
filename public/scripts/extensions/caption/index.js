@@ -12,9 +12,121 @@ import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '
 import { commonEnumProviders } from '../../slash-commands/SlashCommandCommonEnumsProvider.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from '../../popup.js';
 import { debounce_timeout, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR } from '../../constants.js';
+import { initializePromptDefaults, requireStoredPrompt } from '../../lib/prompt-values.js';
+import { t } from '../../i18n.js';
+import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
+import { buildCaptionSummaryModel } from './behavior-summary-model.js';
+import { createCaptionController } from './caption-controller.js';
 export { MODULE_NAME };
 
 const MODULE_NAME = 'caption';
+
+let captionSummaryHandle = null;
+
+function translateSummary(text, key = null) {
+    const fn = getContext()?.translate ?? globalThis.__i18n?.translate;
+    return typeof fn === 'function' ? fn(String(text ?? ''), key) : String(text ?? '');
+}
+
+function readSelectDisplayLabel(selectEl) {
+    if (!(selectEl instanceof HTMLSelectElement) || !selectEl.value) {
+        return '';
+    }
+    const selected = selectEl.selectedOptions?.[0]
+        || (selectEl.selectedIndex >= 0 ? selectEl.options?.[selectEl.selectedIndex] : null);
+    return String(selected?.textContent || '').trim();
+}
+
+function refreshCaptionBehaviorSummary() {
+    captionSummaryHandle?.refresh();
+}
+
+function mountCaptionBehaviorSummary() {
+    captionSummaryHandle?.destroy();
+    captionSummaryHandle = null;
+
+    const container = document.getElementById('caption_container') || document;
+    const drawerContent = container.querySelector('.caption_settings .inline-drawer-content');
+    if (!drawerContent) {
+        return null;
+    }
+
+    captionSummaryHandle = mountBehaviorSummary({
+        id: 'caption-settings',
+        root: drawerContent,
+        anchor: drawerContent,
+        position: 'prepend',
+        ariaLabel: translateSummary('Image captioning behavior summary'),
+        fields: {
+            source: '#caption_source',
+            multimodalApi: { selector: '#caption_multimodal_api', highlight: '.flex-container.flexFlowColumn' },
+            multimodalModel: { selector: '#caption_multimodal_model', highlight: '.flex-container.flexFlowColumn' },
+            customModel: { selector: '#caption_custom_model', highlight: '[data-type="custom"]' },
+            ollamaCustomModel: { selector: '#caption_ollama_custom_model', highlight: '.marginTop5' },
+            allowReverseProxy: { selector: '#caption_allow_reverse_proxy', highlight: '.checkbox_label' },
+            altEndpointEnabled: { selector: '#caption_altEndpoint_enabled', highlight: '.checkbox_label' },
+            altEndpointUrl: '#caption_altEndpoint_url',
+            prompt: '#caption_prompt',
+            promptAsk: { selector: '#caption_prompt_ask', highlight: '.checkbox_label' },
+            template: '#caption_template',
+            autoMode: { selector: '#caption_auto_mode', highlight: '.checkbox_label' },
+            refineMode: { selector: '#caption_refine_mode', highlight: '.checkbox_label' },
+            showInChat: { selector: '#caption_show_in_chat', highlight: '.checkbox_label' },
+        },
+        readState: (rootEl) => {
+            const apiSel = /** @type {HTMLSelectElement|null} */ (rootEl.querySelector('#caption_multimodal_api'));
+            const modelSel = /** @type {HTMLSelectElement|null} */ (rootEl.querySelector('#caption_multimodal_model'));
+            return {
+                source: String(rootEl.querySelector('#caption_source')?.value || extension_settings.caption?.source || 'local'),
+                multimodalApi: String(apiSel?.value || extension_settings.caption?.multimodal_api || 'openai'),
+                multimodalApiLabel: readSelectDisplayLabel(apiSel),
+                multimodalModel: String(modelSel?.value || extension_settings.caption?.multimodal_model || ''),
+                multimodalModelLabel: readSelectDisplayLabel(modelSel),
+                customModel: String(rootEl.querySelector('#caption_custom_model')?.value ?? ''),
+                ollamaCustomModel: String(rootEl.querySelector('#caption_ollama_custom_model')?.value ?? ''),
+                currentOllamaModel: String(textgenerationwebui_settings?.ollama_model ?? ''),
+                currentVllmModel: String(textgenerationwebui_settings?.vllm_model ?? ''),
+                currentCustomModel: String(oai_settings?.custom_model ?? ''),
+                allowReverseProxy: Boolean(rootEl.querySelector('#caption_allow_reverse_proxy')?.checked),
+                reverseProxyConfigured: Boolean(oai_settings?.reverse_proxy),
+                altEndpointEnabled: Boolean(rootEl.querySelector('#caption_altEndpoint_enabled')?.checked),
+                altEndpointUrl: String(rootEl.querySelector('#caption_altEndpoint_url')?.value ?? ''),
+                prompt: String(rootEl.querySelector('#caption_prompt')?.value ?? ''),
+                promptAsk: Boolean(rootEl.querySelector('#caption_prompt_ask')?.checked),
+                template: String(rootEl.querySelector('#caption_template')?.value ?? ''),
+                autoMode: Boolean(rootEl.querySelector('#caption_auto_mode')?.checked),
+                refineMode: Boolean(rootEl.querySelector('#caption_refine_mode')?.checked),
+                showInChat: Boolean(rootEl.querySelector('#caption_show_in_chat')?.checked),
+                i18n: translateSummary,
+            };
+        },
+        build: buildCaptionSummaryModel,
+    });
+
+    return captionSummaryHandle;
+}
+
+const {
+    captionExistingMessage,
+    captionCommandCallback,
+    handleWandFileChange,
+} = createCaptionController({
+    getSettings: () => extension_settings.caption,
+    getContext: (...args) => getContext(...args),
+    isTrueBoolean: (...args) => isTrueBoolean(...args),
+    ensureImageFormatSupported: (...args) => ensureImageFormatSupported(...args),
+    getBase64Async: (...args) => getBase64Async(...args),
+    getFileExtension: (...args) => getFileExtension(...args),
+    saveBase64AsFile: (...args) => saveBase64AsFile(...args),
+    isVideoCaptioningAvailable: (...args) => isVideoCaptioningAvailable(...args),
+    doCaptionRequest: (...args) => doCaptionRequest(...args),
+    wrapCaptionTemplate: (...args) => wrapCaptionTemplate(...args),
+    sendCaptionedMessage: (...args) => sendCaptionedMessage(...args),
+    setSpinnerIcon: (...args) => setSpinnerIcon(...args),
+    setImageIcon: (...args) => setImageIcon(...args),
+    MEDIA_TYPE,
+    t: (...args) => t(...args),
+});
 
 const PROMPT_DEFAULT = 'What\'s in this image?';
 const TEMPLATE_DEFAULT = '[{{user}} sends {{char}} a picture that contains: {{caption}}]';
@@ -62,8 +174,8 @@ function migrateSettings() {
         extension_settings.caption.multimodal_model = 'gpt-5.6-luna';
     }
 
-    if (!extension_settings.caption.prompt) {
-        extension_settings.caption.prompt = PROMPT_DEFAULT;
+    if (initializePromptDefaults(extension_settings.caption, { prompt: PROMPT_DEFAULT })) {
+        saveSettingsDebounced();
     }
 
     if (!extension_settings.caption.template) {
@@ -129,59 +241,6 @@ async function wrapCaptionTemplate(caption) {
     }
 
     return messageText;
-}
-
-/**
- * Appends caption to an existing message.
- * @param {ChatMessage} message Message data
- * @param {number} mediaIndex Index of the image to caption
- * @returns {Promise<void>}
- */
-async function captionExistingMessage(message, mediaIndex) {
-    if (!Array.isArray(message?.extra?.media) || message.extra.media.length === 0) {
-        return;
-    }
-
-    if (mediaIndex === undefined || isNaN(mediaIndex) || mediaIndex < 0 || mediaIndex >= message.extra.media.length) {
-        mediaIndex = 0;
-    }
-
-    const mediaAttachment = message.extra.media[mediaIndex];
-
-    if (!mediaAttachment || !mediaAttachment.url || mediaAttachment.type === MEDIA_TYPE.AUDIO) {
-        return;
-    }
-
-    if (mediaAttachment.type === MEDIA_TYPE.VIDEO && !isVideoCaptioningAvailable()) {
-        throw new Error('Captioning videos is not supported for the current source.');
-    }
-
-    const imageData = await fetch(mediaAttachment.url);
-    const blob = await imageData.blob();
-    const fileName = mediaAttachment.url.split('/').pop().split('?')[0] || 'image.jpg';
-    const file = new File([blob], fileName, { type: blob.type });
-    const caption = await getCaptionForFile(file, null, true);
-
-    if (!caption) {
-        console.warn('Failed to generate a caption for the image.');
-        return;
-    }
-
-    const wrappedCaption = await wrapCaptionTemplate(caption);
-
-    const messageText = String(message.mes).trim();
-
-    if (!messageText) {
-        message.extra.inline_image = false;
-        message.mes = wrappedCaption;
-        mediaAttachment.title = wrappedCaption;
-        mediaAttachment.captioned = true;
-    } else {
-        message.extra.inline_image = true;
-        mediaAttachment.append_title = true;
-        mediaAttachment.title = wrappedCaption;
-        mediaAttachment.captioned = true;
-    }
 }
 
 /**
@@ -295,7 +354,7 @@ async function captionHorde(base64Img) {
  * @returns {Promise<{caption: string}>} Generated caption
  */
 async function captionMultimodal(base64Img, externalPrompt) {
-    let prompt = externalPrompt || extension_settings.caption.prompt || PROMPT_DEFAULT;
+    let prompt = externalPrompt || extension_settings.caption.prompt;
 
     if (!externalPrompt && extension_settings.caption.prompt_ask) {
         const customPrompt = await callGenericPopup('Enter a comment or question:', POPUP_TYPE.INPUT, prompt, { rows: 4 });
@@ -305,127 +364,15 @@ async function captionMultimodal(base64Img, externalPrompt) {
         prompt = String(customPrompt).trim();
     }
 
-    prompt = substituteParams(prompt);
+    prompt = substituteParams(requireStoredPrompt(prompt, t`Fill in the prompt or reset it to the default.`));
 
     const caption = await getMultimodalCaption(base64Img, prompt);
     return { caption };
 }
 
-/**
- * Handles the image selection event.
- * @param {Event} e Input event
- * @param {string} prompt Caption prompt
- * @param {boolean} quiet Suppresses sending a message
- * @returns {Promise<string>} Generated caption
- */
-async function onSelectImage(e, prompt, quiet) {
-    if (!(e.target instanceof HTMLInputElement)) {
-        return '';
-    }
-
-    const file = e.target.files[0];
-    const form = e.target.form;
-
-    if (!file || !(file instanceof File)) {
-        form && form.reset();
-        return '';
-    }
-
-    const caption = await getCaptionForFile(file, prompt, quiet);
-    form && form.reset();
-    return caption;
-}
-
-/**
- * Gets a caption for an image file.
- * @param {File} file Input file
- * @param {string} prompt Caption prompt
- * @param {boolean} quiet Suppresses sending a message
- * @returns {Promise<string>} Generated caption
- */
-async function getCaptionForFile(file, prompt, quiet) {
-    try {
-        if (file.type.startsWith('video/') && !isVideoCaptioningAvailable()) {
-            throw new Error('Video captioning is not available for the current source.');
-        }
-
-        setSpinnerIcon();
-        const context = getContext();
-        const fileData = await getBase64Async(await ensureImageFormatSupported(file));
-        const extension = getFileExtension(file);
-        const base64Data = fileData.split(',')[1];
-        const { caption } = await doCaptionRequest(base64Data, fileData, prompt);
-        if (!quiet) {
-            const imagePath = await saveBase64AsFile(base64Data, context.name2, '', extension);
-            await sendCaptionedMessage(caption, imagePath, file.type);
-        }
-        return caption;
-    } catch (error) {
-        const errorMessage = error.message || 'Unknown error';
-        toastr.error(errorMessage, 'Failed to caption');
-        console.error(error);
-        return '';
-    } finally {
-        setImageIcon();
-    }
-}
-
 function onRefineModeInput() {
     extension_settings.caption.refine_mode = $('#caption_refine_mode').prop('checked');
     saveSettingsDebounced();
-}
-
-/**
- * Callback for the /caption command.
- * @param {object} args Named parameters
- * @param {string} prompt Caption prompt
- */
-async function captionCommandCallback(args, prompt) {
-    const quiet = isTrueBoolean(args?.quiet);
-    const messageId = args?.mesId ?? args?.id;
-    const index = Number(args?.index ?? 0);
-
-    if (!isNaN(Number(messageId))) {
-        /** @type {ChatMessage} */
-        const message = getContext().chat[messageId];
-        if (Array.isArray(message?.extra?.media) && message.extra.media.length > 0) {
-            try {
-                const mediaAttachment = message.extra.media[index] || message.extra.media[0];
-                if (!mediaAttachment || !mediaAttachment.url) {
-                    toastr.error('The specified message does not contain an image.');
-                    return '';
-                }
-                if (mediaAttachment.type === MEDIA_TYPE.AUDIO) {
-                    toastr.error('The specified media is an audio file. Captioning audio files is not supported.');
-                    return '';
-                }
-                if (mediaAttachment.type === MEDIA_TYPE.VIDEO && !isVideoCaptioningAvailable()) {
-                    toastr.error('The specified media is a video. Captioning videos is not supported for the current source.');
-                    return '';
-                }
-                const fetchResult = await fetch(mediaAttachment.url);
-                const blob = await fetchResult.blob();
-                const fileName = mediaAttachment.url.split('/').pop().split('?')[0] || 'image.jpg';
-                const file = new File([blob], fileName, { type: blob.type });
-                return await getCaptionForFile(file, prompt, quiet);
-            } catch (error) {
-                toastr.error('Failed to get image from the message. Make sure the image is accessible.');
-                return '';
-            }
-        }
-    }
-
-    return new Promise(resolve => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = 'image/*,video/*';
-        input.onchange = async (e) => {
-            const caption = await onSelectImage(e, prompt, quiet);
-            resolve(caption);
-        };
-        input.oncancel = () => resolve('');
-        input.click();
-    });
 }
 
 /**
@@ -535,7 +482,7 @@ export async function init() {
         imgInput.id = 'img_file';
         imgInput.accept = 'image/*,video/*';
         imgInput.hidden = true;
-        imgInput.addEventListener('change', (e) => onSelectImage(e, '', false));
+        imgInput.addEventListener('change', (e) => handleWandFileChange(e));
         const imgForm = document.createElement('form');
         imgForm.id = 'img_form';
         imgForm.appendChild(imgInput);
@@ -559,6 +506,7 @@ export async function init() {
             const types = type.split(',');
             $(this).toggle(types.includes(extension_settings.caption.multimodal_api));
         });
+        refreshCaptionBehaviorSummary();
     }
     async function addSettings() {
         const html = await renderExtensionTemplateAsync('caption', 'settings', { TEMPLATE_DEFAULT, PROMPT_DEFAULT });
@@ -634,6 +582,12 @@ export async function init() {
         extension_settings.caption.prompt = String($('#caption_prompt').val());
         saveSettingsDebounced();
     });
+    $('#caption_prompt_restore').on('click', () => {
+        extension_settings.caption.prompt = PROMPT_DEFAULT;
+        $('#caption_prompt').val(PROMPT_DEFAULT);
+        saveSettingsDebounced();
+        refreshCaptionBehaviorSummary();
+    });
     $('#caption_template').on('input', () => {
         extension_settings.caption.template = String($('#caption_template').val());
         saveSettingsDebounced();
@@ -694,6 +648,11 @@ export async function init() {
         await switchMultimodalBlocks();
         saveSettingsDebounced();
     });
+
+    mountCaptionBehaviorSummary();
+    if (event_types?.APP_READY) {
+        eventSource.on(event_types.APP_READY, refreshCaptionBehaviorSummary);
+    }
 
     const onMessageEvent = async (/** @type {number} */ messageId) => {
         if (!extension_settings.caption.auto_mode) {

@@ -8,13 +8,17 @@
  *   2. `context.eventSource.emit(ORCH_PRESET_*, payload)` for the skills
  *      embed-lifecycle subscriber (Task 7).
  *
- * Every helper is best-effort: guards on the target API being present,
+ * Called only after the preset mutation is acknowledged. Skill operations
+ * are secondary best-effort work: failure does not undo a persisted preset.
+ * Failed secondary operations are logged without rolling the preset back.
+ * Every helper guards on the target API being present,
  * wraps the call in try/catch, and either swallows expected errors
  * (like 404 = no source skills) or logs unexpected ones. Never throws
- * back to the caller — orchestrator preset CRUD proceeds regardless
- * of skill subsystem state.
+ * back to the caller. Rename returns false for a logged secondary failure
+ * so a subsequent mutation can retain the last acknowledged skill scope.
  */
 
+import { isAnyBuiltinPresetRefSyntax, isCurrentPresetSentinel } from '../../lib/builtin-presets.js';
 import { getExecutionMode } from './character-overrides.js';
 import { getDisplayedScope } from './editor-display.js';
 import { getCurrentAvatar } from './snapshot-cache.js';
@@ -67,10 +71,13 @@ export async function renameOrchPresetSkills(context, { mode, oldName, newName }
             { kind: 'orch-preset', mode, name: oldName },
             { mode, name: newName },
         );
+        return true;
     } catch (e) {
         if (e?.status !== 404) {
             console.warn(`[${MODULE_NAME}] rename preset skills scope failed:`, e?.message || e);
+            return false;
         }
+        return true;
     }
 }
 
@@ -212,10 +219,12 @@ export function computeActiveOrchPresetScope(context, settings) {
  * @returns {boolean}
  */
 export function purgePromptPresetNameInLibrary(presetLibraries, deletedName) {
-    if (!presetLibraries || typeof presetLibraries !== 'object' || !deletedName) return false;
+    const targetName = String(deletedName || '');
+    if (!presetLibraries || typeof presetLibraries !== 'object' || !targetName) return false;
+    if (isAnyBuiltinPresetRefSyntax(targetName) || isCurrentPresetSentinel(targetName)) return false;
     let mutated = false;
     const clearIfMatch = (host, field) => {
-        if (host && typeof host === 'object' && String(host[field] || '') === deletedName) {
+        if (host && typeof host === 'object' && String(host[field] || '') === targetName) {
             host[field] = '';
             mutated = true;
         }
@@ -256,4 +265,3 @@ export function purgePromptPresetNameInLibrary(presetLibraries, deletedName) {
     }
     return mutated;
 }
-

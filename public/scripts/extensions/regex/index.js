@@ -1,4 +1,4 @@
-import { characters, chatElement, eventSource, event_types, getCurrentChatId, messageFormatting, redisplayChat, reloadCurrentChat, saveSettingsDebounced, this_chid, unshallowCharacter } from '../../../script.js';
+import { characters, chatElement, eventSource, event_types, getCurrentChatId, messageFormatting, redisplayChat, reloadCurrentChat, saveSettings as saveSettingsNow, saveSettingsDebounced, this_chid, unshallowCharacter } from '../../../script.js';
 import { extension_settings, renderExtensionTemplateAsync } from '../../extensions.js';
 import { selected_group } from '../../group-chats.js';
 import { callGenericPopup, POPUP_RESULT, Popup, POPUP_TYPE } from '../../popup.js';
@@ -8,11 +8,15 @@ import { commonEnumProviders, enumIcons } from '../../slash-commands/SlashComman
 import { SlashCommandEnumValue, enumTypes } from '../../slash-commands/SlashCommandEnumValue.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { download, equalsIgnoreCaseAndAccents, escapeHtml, getFileText, getSortableDelay, isFalseBoolean, isTrueBoolean, regexFromString, setInfoBlock, uuidv4 } from '../../utils.js';
-import { allowPresetScripts, allowScopedScripts, disallowPresetScripts, disallowScopedScripts, getCurrentPresetAPI, getCurrentPresetName, getPluginLanes, getRegexScripts, getRuntimeRegexScripts, getScriptsByType, isPresetScriptsAllowed, isScopedScriptsAllowed, regex_placement, RegexProvider, REGEX_RUNTIME_SCRIPTS_CHANGED_EVENT, runRegexScript, saveScriptsByType, SCRIPT_TYPE_UNKNOWN, SCRIPT_TYPES, substitute_find_regex } from './engine.js';
-import { REGEX_ALLOW_SLOW_SCRIPT_EVENT, REGEX_HARD_THRESHOLD_MS, REGEX_OPEN_SCRIPT_EVENT, resetAllRegexScriptState, resetRegexScriptState } from './redos-reporter.js';
+import { allowPresetScripts, allowScopedScripts, captureRegexTarget, disallowPresetScripts, disallowScopedScripts, getCurrentPresetAPI, getCurrentPresetName, getPluginLanes, getRegexScripts, getRuntimeRegexScripts, getScriptsByType, isPresetScriptsAllowed, isScopedScriptsAllowed, regex_placement, RegexProvider, REGEX_RUNTIME_SCRIPTS_CHANGED_EVENT, runRegexScript, saveScriptsByType, SCRIPT_TYPE_UNKNOWN, SCRIPT_TYPES, substitute_find_regex, updateScopedRegexScripts } from './engine.js';
+import { getRegexScriptStats, REGEX_AI_FIX_SCRIPT_EVENT, REGEX_ALLOW_SLOW_SCRIPT_EVENT, REGEX_HARD_THRESHOLD_MS, REGEX_OPEN_SCRIPT_EVENT, resetAllRegexScriptState, resetRegexScriptState } from './redos-reporter.js';
+import { applyRegexScriptPatch, extractErrorMessage, locateRegexScriptById, mountRegexAiFixPanel, renderRegexAiFixErrorState } from './redos-ai-fixer.js';
 import { getCurrentLocale, t, translate } from '../../i18n.js';
 import { accountStorage } from '../../util/AccountStorage.js';
 import { getPresetManager } from '../../preset-manager.js';
+import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
+import { buildRegexBehaviorSummary } from './behavior-summary-model.js';
+import { createRegexDebuggerController } from './debugger-controller.js';
 
 // Re-exports for legacy extensions
 export { getRegexScripts };
@@ -178,11 +182,11 @@ function getInvalidRegexScriptsToastMessage(scriptType, { readOnly = false } = {
 
     switch (scriptType) {
         case SCRIPT_TYPES.GLOBAL:
-            return t`Global regex entries contained invalid data. Invalid entries were removed before opening Regex Editor. Check the browser console for details.`;
+            return t`Global regex entries contained invalid data. Invalid entries were skipped in Regex Editor. Check the browser console for details.`;
         case SCRIPT_TYPES.SCOPED:
-            return t`Character-scoped regex entries contained invalid data. Invalid entries were removed before opening Regex Editor. Check the browser console for details.`;
+            return t`Character-scoped regex entries contained invalid data. Invalid entries were skipped in Regex Editor. Check the browser console for details.`;
         case SCRIPT_TYPES.PRESET:
-            return t`Preset regex entries contained invalid data. Invalid entries were removed before opening Regex Editor. Check the browser console for details.`;
+            return t`Preset regex entries contained invalid data. Invalid entries were skipped in Regex Editor. Check the browser console for details.`;
         default:
             return t`Some regex scripts were invalid and could not be shown in Regex Editor. Check the browser console for details.`;
     }
@@ -212,13 +216,14 @@ function summarizeInvalidRegexEntry(value, index) {
 }
 
 /**
- * Removes invalid entries from a script list before Regex Editor touches them.
+ * Filters invalid entries from a script list before rendering Regex Editor
+ * without performing implicit writes during read/render.
  * @param {RegexScript[] | unknown} scripts
  * @param {SCRIPT_TYPES} scriptType
  * @param {{ readOnly?: boolean, issues?: Set<string> }} [options]
- * @returns {Promise<RegexScript[]>}
+ * @returns {RegexScript[]}
  */
-async function sanitizeRegexScriptsForEditor(scripts, scriptType, { readOnly = false, issues = new Set() } = {}) {
+function sanitizeRegexScriptsForEditor(scripts, scriptType, { readOnly = false, issues = new Set() } = {}) {
     if (!Array.isArray(scripts)) {
         return [];
     }
@@ -245,13 +250,7 @@ async function sanitizeRegexScriptsForEditor(scripts, scriptType, { readOnly = f
         invalidCount: invalidEntries.length,
         invalidEntries,
     });
-
     issues.add(getInvalidRegexScriptsToastMessage(scriptType, { readOnly }));
-
-    if (!readOnly) {
-        await saveScriptsByType(validScripts, scriptType);
-    }
-
     return validScripts;
 }
 
@@ -583,19 +582,21 @@ class RegexPresetManager {
             return;
         }
 
-        // Only enable scripts that are in the preset
-        targetList.forEach((script => {
-            script.disabled = !presetList.some(p => p.id === script.id);
+        // Build an isolated copy so failed persistence never mutates live records
+        const nextList = targetList.map(script => ({
+            ...structuredClone(script),
+            disabled: !(Boolean(script?.id) && presetList.some(p => Boolean(p?.id) && p.id === script.id)),
         }));
+        const originalOrder = new Map(nextList.map((script, idx) => [script, idx]));
 
         // First sort by the order in the preset, then the original order
-        targetList.sort((a, b) => {
-            const aIndex = presetList.findIndex(p => p.id === a.id);
-            const bIndex = presetList.findIndex(p => p.id === b.id);
-            return aIndex - bIndex || targetList.indexOf(a) - targetList.indexOf(b);
+        nextList.sort((a, b) => {
+            const aIndex = a?.id ? presetList.findIndex(p => Boolean(p?.id) && p.id === a.id) : -1;
+            const bIndex = b?.id ? presetList.findIndex(p => Boolean(p?.id) && p.id === b.id) : -1;
+            return aIndex - bIndex || (originalOrder.get(a) ?? 0) - (originalOrder.get(b) ?? 0);
         });
 
-        await saveFunction(targetList);
+        await saveFunction(nextList);
     }
 
     /**
@@ -611,22 +612,47 @@ class RegexPresetManager {
         }
 
         // Apply preset to all lists
+        const failedTypes = [];
+        let anySucceeded = false;
         for (const scriptType of Object.values(SCRIPT_TYPES)) {
-            await this.applyPresetList({
-                presetList: {
-                    [SCRIPT_TYPES.GLOBAL]: preset.global,
-                    [SCRIPT_TYPES.SCOPED]: preset.scoped,
-                    [SCRIPT_TYPES.PRESET]: preset.preset,
-                }[scriptType],
-                targetList: getScriptsByType(scriptType),
-                saveFunction: scripts => saveScriptsByType(scripts, scriptType),
-            });
+            const presetList = {
+                [SCRIPT_TYPES.GLOBAL]: preset.global,
+                [SCRIPT_TYPES.SCOPED]: preset.scoped,
+                [SCRIPT_TYPES.PRESET]: preset.preset,
+            }[scriptType];
+            const targetList = getScriptsByType(scriptType, { clone: true });
+            if (!Array.isArray(targetList) || targetList.length === 0) {
+                continue;
+            }
+            const target = captureRegexTarget(scriptType);
+            try {
+                await this.applyPresetList({
+                    presetList,
+                    targetList,
+                    saveFunction: scripts => saveScriptsByType(scripts, scriptType, { target }),
+                });
+                anySucceeded = true;
+            } catch (error) {
+                failedTypes.push(scriptType);
+                console.error('[Regex] Failed to apply regex preset to scope', {
+                    presetId,
+                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                    error,
+                });
+            }
         }
 
-        // Render the changes to the UI
+        if (failedTypes.length > 0) {
+            toastr.error(anySucceeded
+                ? t`Some regex script changes could not be saved.`
+                : t`Could not save regex script changes.`);
+        }
+
+        // Render the actual acknowledged state to the UI
         await loadRegexScripts();
-        // Apply the changes to the current chat
-        await requestRegexChatReload();
+        if (anySucceeded) {
+            await requestRegexChatReload();
+        }
     }
 
     /**
@@ -639,7 +665,10 @@ class RegexPresetManager {
             return null;
         }
 
-        return list.filter(isRegexScriptRecord).filter(x => !x.disabled).map(s => ({ id: s.id }));
+        return list
+            .filter(isRegexScriptRecord)
+            .filter(x => !x.disabled && typeof x.id === 'string' && x.id.length > 0)
+            .map(s => ({ id: s.id }));
     }
 
     /**
@@ -736,8 +765,8 @@ async function rerenderVisibleRegexChatMessages() {
     await redisplayChat({ startIndex, fade: false });
 
     // redisplayChat is silent; mirror reloadCurrentChat's CHAT_LOADED emission so
-    // extensions that re-process rendered HTML (e.g. JS-Slash-Runner iframe runtime)
-    // get a chance to rebuild after a regex change. Solo-chat path only — group
+    // extensions that re-process rendered HTML get a chance to rebuild after a
+    // regex change. Solo-chat path only — group
     // chats don't receive CHAT_LOADED from getGroupChat either.
     if (typeof this_chid !== 'undefined' && characters[this_chid]) {
         eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
@@ -901,97 +930,46 @@ function setMoveButtonsVisibility() {
     $('#bulk_regex_move_to_preset').toggle(hasGlobalScripts || hasScopedScripts);
 }
 
-/**
- * Saves a regex script to the extension settings or character data.
- * @param {import('../../char-data.js').RegexScriptData} regexScript
- * @param {number} existingScriptIndex Index of the existing script
- * @param {SCRIPT_TYPES} scriptType Type of the script
- * @param {boolean} [saveSettings=true] Whether to save the settings immediately
- * @returns {Promise<void>}
- */
-async function saveRegexScript(regexScript, existingScriptIndex, scriptType, saveSettings = true) {
-    // If not editing
-    const array = getScriptsByType(scriptType);
-    const scriptTypeLabel = REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType);
-
-    // Assign a UUID if it doesn't exist
-    if (!regexScript.id) {
-        regexScript.id = uuidv4();
+function applyRegexScriptUpsert(scripts, scriptToSave, existingId = null, existingScriptIndex = -1) {
+    const nextScripts = Array.isArray(scripts) ? scripts.map(item => structuredClone(item)) : [];
+    let targetIndex = existingId ? nextScripts.findIndex(item => item?.id === existingId) : -1;
+    if (targetIndex === -1 && !existingId && existingScriptIndex >= 0 && existingScriptIndex < nextScripts.length) {
+        targetIndex = existingScriptIndex;
     }
-
-    // Is the script name undefined or empty?
-    if (!regexScript.scriptName) {
-        toastr.error(t`Could not save regex script: The script name was undefined or empty!`);
-        return;
+    if (targetIndex === -1 && !existingId && existingScriptIndex < 0 && scriptToSave.id) {
+        targetIndex = nextScripts.findIndex(item => item?.id === scriptToSave.id);
     }
+    if (targetIndex !== -1) {
+        nextScripts[targetIndex] = structuredClone(scriptToSave);
+    } else {
+        nextScripts.push(structuredClone(scriptToSave));
+    }
+    return nextScripts;
+}
 
-    // Is a find regex present?
+function getRegexEditorSaveErrorMessage(scriptType, error) {
+    if (scriptType === SCRIPT_TYPES.SCOPED) {
+        return t`Could not save character-scoped regex script. Your edits remain open in the editor.`;
+    }
+    if (scriptType === SCRIPT_TYPES.PRESET) {
+        if (error?.settingsSaved === true) {
+            return t`Preset regex settings were saved, but persisting the preset or character card failed. Your edits remain open in the editor.`;
+        }
+        return t`Could not save preset regex script. Your edits remain open in the editor.`;
+    }
+    return t`Could not save global regex script. Your edits remain open in the editor.`;
+}
+
+function showRegexScriptContentWarnings(regexScript) {
     if (regexScript.findRegex.length === 0) {
         toastr.warning(t`This regex script will not work, but was saved anyway: A find regex isn't present.`);
     }
 
-    // Is there someplace to place results?
-    if (!Array.isArray(regexScript.placement)) {
-        regexScript.placement = [];
-    }
     const pluginLanes = getPluginLanes(regexScript);
     if (pluginLanes.includes('request') && regexScript.placement.length === 0) {
         toastr.warning(t`This regex script will not work on plugin requests, but was saved anyway: select at least one message type.`);
     } else if (regexScript.placement.length === 0 && pluginLanes.length === 0) {
         toastr.warning(t`This regex script will not work, but was saved anyway: One "Affects" checkbox must be selected!`);
-    }
-
-    if (existingScriptIndex !== -1) {
-        array[existingScriptIndex] = regexScript;
-    } else {
-        array.push(regexScript);
-    }
-
-    // The script may have been auto-paused in a previous session-state. Saving
-    // replaces the pattern, so wipe its runtime session state and let it be
-    // evaluated freshly on the next execution. The user's persisted "Allow anyway"
-    // decision travels with the script and is intentionally left intact.
-    resetRegexScriptState(regexScript.id);
-
-    console.info('[Regex] saveRegexScript prepared', {
-        scriptType: scriptTypeLabel,
-        existingScriptIndex,
-        saveSettings,
-        chid: this_chid ?? null,
-        selectedGroup: selected_group ?? null,
-        scriptSummary: summarizeRegexScriptForLog(regexScript),
-        nextScriptCount: array.length,
-    });
-
-    if (scriptType === SCRIPT_TYPES.SCOPED) {
-        await saveScriptsByType(array, SCRIPT_TYPES.SCOPED);
-        allowScopedScripts(characters?.[this_chid]);
-    }
-
-    if (scriptType === SCRIPT_TYPES.PRESET) {
-        await saveScriptsByType(array, SCRIPT_TYPES.PRESET);
-        allowPresetScripts(getCurrentPresetAPI(), getCurrentPresetName());
-    }
-
-    if (saveSettings) {
-        saveSettingsDebounced();
-        await loadRegexScripts();
-        await requestRegexChatReload();
-    }
-
-    console.info('[Regex] saveRegexScript completed', {
-        scriptType: scriptTypeLabel,
-        saveSettings,
-        chid: this_chid ?? null,
-        scopedAllowed: isScopedScriptsAllowed(characters?.[this_chid]),
-        scopedCount: getScriptsByType(SCRIPT_TYPES.SCOPED).length,
-        globalCount: getScriptsByType(SCRIPT_TYPES.GLOBAL).length,
-        presetCount: getScriptsByType(SCRIPT_TYPES.PRESET).length,
-    });
-
-    const debuggerPopup = $('#regex_debugger_popup');
-    if (debuggerPopup.length) {
-        populateDebuggerRuleList(debuggerPopup.parent());
     }
 }
 
@@ -1010,17 +988,31 @@ async function persistRegexScriptAllowSlow(id) {
         return false;
     }
     for (const scriptType of [SCRIPT_TYPES.GLOBAL, SCRIPT_TYPES.SCOPED, SCRIPT_TYPES.PRESET]) {
-        const scripts = getScriptsByType(scriptType);
+        const target = captureRegexTarget(scriptType);
+        const scripts = getScriptsByType(scriptType, { target });
         if (!Array.isArray(scripts)) {
             continue;
         }
-        const script = scripts.find(item => item && item.id === scriptId);
-        if (!script) {
+        const index = scripts.findIndex(item => item && item.id === scriptId);
+        if (index === -1) {
             continue;
         }
-        if (!script.allowSlow) {
-            script.allowSlow = true;
-            await saveScriptsByType(scripts, scriptType);
+        if (!scripts[index].allowSlow) {
+            if (scriptType === SCRIPT_TYPES.SCOPED) {
+                await updateScopedRegexScripts((currentScripts) => {
+                    const currentIdx = currentScripts.findIndex(item => item && item.id === scriptId);
+                    if (currentIdx === -1 || currentScripts[currentIdx].allowSlow) {
+                        return null;
+                    }
+                    const next = currentScripts.map(item => structuredClone(item));
+                    next[currentIdx].allowSlow = true;
+                    return next;
+                }, target);
+            } else {
+                const next = scripts.map(item => structuredClone(item));
+                next[index].allowSlow = true;
+                await saveScriptsByType(next, scriptType, { target });
+            }
         }
         return true;
     }
@@ -1028,64 +1020,256 @@ async function persistRegexScriptAllowSlow(id) {
 }
 
 /**
- * Delete a regex script by ID
- * @param {string} id ID of the script to delete
+ * Saves a regex script to the extension settings or character data.
+ * @param {import('../../char-data.js').RegexScriptData} regexScript
+ * @param {number} existingScriptIndex Index of the existing script
  * @param {SCRIPT_TYPES} scriptType Type of the script
- * @param {boolean} saveSettings Whether to save the settings immediately
- * @returns {Promise<void>}
+ * @param {boolean} [saveSettings=true] Whether to save the settings immediately
+ * @param {{ target?: ReturnType<typeof captureRegexTarget> | null, existingId?: string | null, persistGlobalImmediately?: boolean }} [options]
+ * @returns {Promise<boolean>}
  */
-async function deleteRegexScript(id, scriptType, saveSettings = true) {
-    const array = getScriptsByType(scriptType);
+async function saveRegexScript(regexScript, existingScriptIndex, scriptType, saveSettings = true, options = {}) {
+    const target = options?.target || captureRegexTarget(scriptType);
+    const scriptTypeLabel = REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType);
 
-    const existingScriptIndex = array.findIndex(script => script.id === id);
-    if (existingScriptIndex !== -1) {
-        array.splice(existingScriptIndex, 1);
+    const hadPersistedId = Boolean(regexScript.id);
 
-        // Wipe any session-level state (paused / user-allowed / popup-shown / stats)
-        // so an id reused later cannot inherit stale flags.
-        resetRegexScriptState(id);
-
-        switch (scriptType) {
-            case SCRIPT_TYPES.GLOBAL:
-                // will be handled by saveSettingsDebounced
-                break;
-            case SCRIPT_TYPES.SCOPED:
-                await saveScriptsByType(array, SCRIPT_TYPES.SCOPED);
-                break;
-            case SCRIPT_TYPES.PRESET:
-                await saveScriptsByType(array, SCRIPT_TYPES.PRESET);
-                break;
-            default:
-                break;
-        }
-        if (saveSettings) {
-            saveSettingsDebounced();
-            await loadRegexScripts();
-        }
+    // Is the script name undefined or empty?
+    if (!regexScript.scriptName) {
+        toastr.error(t`Could not save regex script: The script name was undefined or empty!`);
+        return false;
     }
+
+    const scriptToSave = structuredClone(regexScript);
+    if (!scriptToSave.id) {
+        scriptToSave.id = uuidv4();
+    }
+    if (!Array.isArray(scriptToSave.placement)) {
+        scriptToSave.placement = [];
+    }
+
+    const existingId = options?.existingId !== undefined
+        ? options.existingId
+        : (existingScriptIndex !== -1 && hadPersistedId ? scriptToSave.id : null);
+    const currentPreviewScripts = getScriptsByType(scriptType, { target, clone: true });
+    const previewNext = applyRegexScriptUpsert(currentPreviewScripts, scriptToSave, existingId, existingScriptIndex);
+
+    console.info('[Regex] saveRegexScript prepared', {
+        scriptType: scriptTypeLabel,
+        existingScriptIndex,
+        saveSettings,
+        chid: target?.characterId ?? this_chid ?? null,
+        selectedGroup: selected_group ?? null,
+        scriptSummary: summarizeRegexScriptForLog(scriptToSave),
+        nextScriptCount: previewNext.length,
+    });
+
+    if (scriptType === SCRIPT_TYPES.SCOPED) {
+        const result = await updateScopedRegexScripts(
+            currentScripts => applyRegexScriptUpsert(currentScripts, scriptToSave, existingId, existingScriptIndex),
+            target,
+        );
+        allowScopedScripts(result.character);
+    } else if (scriptType === SCRIPT_TYPES.PRESET) {
+        const nextPresetScripts = applyRegexScriptUpsert(getScriptsByType(SCRIPT_TYPES.PRESET, { target, clone: true }), scriptToSave, existingId, existingScriptIndex);
+        await saveScriptsByType(nextPresetScripts, SCRIPT_TYPES.PRESET, { target });
+        allowPresetScripts(target?.presetApiId ?? getCurrentPresetAPI(), target?.presetName ?? getCurrentPresetName());
+    } else if (scriptType === SCRIPT_TYPES.GLOBAL) {
+        const nextGlobalScripts = applyRegexScriptUpsert(getScriptsByType(SCRIPT_TYPES.GLOBAL, { clone: true }), scriptToSave, existingId, existingScriptIndex);
+        await saveScriptsByType(nextGlobalScripts, SCRIPT_TYPES.GLOBAL, {
+            persistGlobal: options?.persistGlobalImmediately ? () => saveSettingsNow() : null,
+        });
+    }
+
+    // The script may have been auto-paused in a previous session-state. Saving
+    // replaces the pattern, so wipe its runtime session state only after persistence succeeds.
+    resetRegexScriptState(scriptToSave.id);
+    showRegexScriptContentWarnings(scriptToSave);
+
+    if (saveSettings) {
+        if (scriptType !== SCRIPT_TYPES.GLOBAL || !options?.persistGlobalImmediately) {
+            saveSettingsDebounced();
+        }
+        await loadRegexScripts();
+        await requestRegexChatReload();
+    }
+
+    console.info('[Regex] saveRegexScript completed', {
+        scriptType: scriptTypeLabel,
+        saveSettings,
+        chid: target?.characterId ?? this_chid ?? null,
+        scopedAllowed: isScopedScriptsAllowed(target?.character ?? characters?.[this_chid]),
+        scopedCount: getScriptsByType(SCRIPT_TYPES.SCOPED).length,
+        globalCount: getScriptsByType(SCRIPT_TYPES.GLOBAL).length,
+        presetCount: getScriptsByType(SCRIPT_TYPES.PRESET).length,
+    });
+
+    const debuggerPopup = $('#regex_debugger_popup');
+    if (debuggerPopup.length) {
+        populateDebuggerRuleList(debuggerPopup.parent());
+    }
+    return true;
 }
 
 /**
- * Move a regex script from one type to another
+ * Delete a regex script by ID
+ * @param {string} id ID of the script to delete
+ * @param {SCRIPT_TYPES} scriptType Type of the script
+ * @param {boolean} saveSettingsFlag Whether to save the settings immediately
+ * @param {{ target?: ReturnType<typeof captureRegexTarget> | null, persistGlobalImmediately?: boolean }} [options]
+ * @returns {Promise<boolean>}
+ */
+async function deleteRegexScript(id, scriptType, saveSettingsFlag = true, options = {}) {
+    const target = options?.target || captureRegexTarget(scriptType);
+    const scriptIndex = Number.isInteger(options?.scriptIndex) ? options.scriptIndex : -1;
+    const removeMatching = (list) => {
+        if (id) {
+            return list.filter(script => script?.id !== id);
+        }
+        if (scriptIndex >= 0 && scriptIndex < list.length) {
+            return list.filter((_, idx) => idx !== scriptIndex);
+        }
+        return list;
+    };
+    let deleted = false;
+
+    switch (scriptType) {
+        case SCRIPT_TYPES.GLOBAL: {
+            const current = getScriptsByType(SCRIPT_TYPES.GLOBAL, { clone: true });
+            const next = removeMatching(current);
+            if (next.length === current.length) {
+                return false;
+            }
+            await saveScriptsByType(next, SCRIPT_TYPES.GLOBAL, {
+                persistGlobal: options?.persistGlobalImmediately ? () => saveSettingsNow() : null,
+            });
+            deleted = true;
+            break;
+        }
+        case SCRIPT_TYPES.SCOPED: {
+            const result = await updateScopedRegexScripts((currentScripts) => {
+                const next = removeMatching(currentScripts);
+                return next.length === currentScripts.length ? null : next;
+            }, target);
+            deleted = result.changed;
+            break;
+        }
+        case SCRIPT_TYPES.PRESET: {
+            const current = getScriptsByType(SCRIPT_TYPES.PRESET, { target, clone: true });
+            const next = removeMatching(current);
+            if (next.length === current.length) {
+                return false;
+            }
+            await saveScriptsByType(next, SCRIPT_TYPES.PRESET, { target });
+            deleted = true;
+            break;
+        }
+        default:
+            return false;
+    }
+
+    if (!deleted) {
+        return false;
+    }
+
+    // Wipe any session-level state only after persistence succeeds.
+    if (id) {
+        resetRegexScriptState(id);
+    }
+
+    if (saveSettingsFlag) {
+        if (scriptType !== SCRIPT_TYPES.GLOBAL || !options?.persistGlobalImmediately) {
+            saveSettingsDebounced();
+        }
+        await loadRegexScripts();
+    }
+    return true;
+}
+
+/**
+ * Move a regex script from one type to another.
+ * Saves to the destination with acknowledgement BEFORE removing from source.
  * @param {import('../../char-data.js').RegexScriptData} script The script to move
  * @param {SCRIPT_TYPES} toType Target type
  * @param {SCRIPT_TYPES|null} fromType Source type, if null it will be determined automatically
- * @param {boolean} saveSettings Whether to save the settings immediately
- * @returns {Promise<void>}
+ * @param {boolean} saveSettingsFlag Whether to save the settings immediately
+ * @param {{ fromTarget?: ReturnType<typeof captureRegexTarget> | null, toTarget?: ReturnType<typeof captureRegexTarget> | null }} [options]
+ * @returns {Promise<{ ok: boolean, partial?: boolean, sourceRemoved?: boolean }>}
  */
-async function moveRegexScript(script, toType, fromType = null, saveSettings = true) {
+async function moveRegexScript(script, toType, fromType = null, saveSettingsFlag = true, options = {}) {
     if (!Object.values(SCRIPT_TYPES).includes(toType)) {
         console.warn(`moveRegexScript: Invalid target script type ${toType}`);
-        return;
+        return { ok: false };
     }
     if (!Object.values(SCRIPT_TYPES).includes(fromType)) {
         fromType = getScriptType(script);
     }
     if (fromType === toType || fromType === SCRIPT_TYPE_UNKNOWN || toType === SCRIPT_TYPE_UNKNOWN) {
-        return;
+        return { ok: false };
     }
-    await deleteRegexScript(script.id, fromType, false);
-    await saveRegexScript(script, -1, toType, saveSettings);
+
+    const fromTarget = options?.fromTarget || captureRegexTarget(fromType);
+    const toTarget = options?.toTarget || captureRegexTarget(toType);
+    const sourcePersistedId = options?.sourcePersistedId !== undefined ? options.sourcePersistedId : (script?.id || null);
+    const sourceIndex = Number.isInteger(options?.sourceIndex) ? options.sourceIndex : -1;
+    const scriptCopy = structuredClone(script);
+
+    let saved = false;
+    try {
+        saved = await saveRegexScript(scriptCopy, -1, toType, false, {
+            target: toTarget,
+            existingId: null,
+            persistGlobalImmediately: toType === SCRIPT_TYPES.GLOBAL,
+        });
+    } catch (error) {
+        console.error('[Regex] moveRegexScript failed while saving to destination', {
+            scriptId: scriptCopy.id,
+            fromType: REGEX_SCRIPT_TYPE_LABELS[fromType] || String(fromType),
+            toType: REGEX_SCRIPT_TYPE_LABELS[toType] || String(toType),
+            error,
+        });
+        toastr.error(t`Could not move regex script because saving to the destination failed. The original script was kept.`);
+        if (saveSettingsFlag) {
+            await loadRegexScripts();
+        }
+        return { ok: false, partial: false };
+    }
+
+    if (!saved) {
+        if (saveSettingsFlag) {
+            await loadRegexScripts();
+        }
+        return { ok: false, partial: false };
+    }
+
+    let sourceRemoved = false;
+    try {
+        sourceRemoved = await deleteRegexScript(sourcePersistedId, fromType, false, {
+            target: fromTarget,
+            scriptIndex: sourceIndex,
+            persistGlobalImmediately: fromType === SCRIPT_TYPES.GLOBAL,
+        });
+    } catch (error) {
+        console.error('[Regex] moveRegexScript saved destination but failed to remove source', {
+            scriptId: scriptCopy.id,
+            fromType: REGEX_SCRIPT_TYPE_LABELS[fromType] || String(fromType),
+            toType: REGEX_SCRIPT_TYPE_LABELS[toType] || String(toType),
+            error,
+        });
+        toastr.error(t`Regex script was saved to the destination, but could not be removed from the source. Both copies currently exist.`);
+        if (saveSettingsFlag) {
+            await loadRegexScripts();
+            await requestRegexChatReload();
+        }
+        return { ok: false, partial: true, sourceRemoved: false };
+    }
+
+    if (saveSettingsFlag) {
+        saveSettingsDebounced();
+        await loadRegexScripts();
+        await requestRegexChatReload();
+    }
+    return { ok: true, sourceRemoved };
 }
 
 async function syncRegexEditorState(requestId) {
@@ -1137,13 +1321,17 @@ async function loadRegexScripts() {
     function renderScript(container, script, scriptType, index, { readOnly = false } = {}) {
         // Have to clone here
         const scriptHtml = scriptTemplate.clone();
-        const save = () => saveRegexScript(script, index, scriptType);
+        const renderedTarget = readOnly ? null : captureRegexTarget(scriptType);
+        const persistedId = script.id ? String(script.id) : null;
+        const domId = persistedId || uuidv4();
 
-        if (!script.id) {
-            script.id = uuidv4();
+        scriptHtml.attr('id', domId);
+        scriptHtml.attr('data-script-index', String(index));
+        scriptHtml.attr('data-script-type', String(scriptType));
+        if (persistedId) {
+            scriptHtml.attr('data-persisted-id', persistedId);
         }
-
-        scriptHtml.attr('id', script.id);
+        const findLiveScript = (list) => (persistedId ? list.find(s => s?.id === persistedId) : list[index]);
         const runtimeOwner = String(script.__runtime_owner || '').trim();
         const displayName = readOnly && runtimeOwner
             ? `${script.scriptName} (${runtimeOwner})`
@@ -1170,8 +1358,33 @@ async function loadRegexScripts() {
         }
 
         scriptHtml.find('.disable_regex').on('input', async function () {
-            script.disabled = !!$(this).prop('checked');
-            await save();
+            const checkbox = $(this);
+            const latestScript = findLiveScript(getScriptsByType(scriptType, { target: renderedTarget, clone: true })) || script;
+            const previousDisabled = Boolean(latestScript.disabled);
+            const nextDisabled = !!checkbox.prop('checked');
+            const updatedScript = { ...structuredClone(latestScript), disabled: nextDisabled };
+            checkbox.prop('disabled', true);
+            try {
+                const saved = await saveRegexScript(updatedScript, index, scriptType, true, {
+                    target: renderedTarget,
+                    existingId: persistedId,
+                });
+                if (!saved) {
+                    checkbox.prop('checked', previousDisabled);
+                    await loadRegexScripts();
+                }
+            } catch (error) {
+                console.error('[Regex] Failed to save regex script toggle state', {
+                    scriptId: persistedId || domId,
+                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                    error,
+                });
+                toastr.error(t`Could not save regex script changes.`);
+                checkbox.prop('checked', previousDisabled);
+                await loadRegexScripts();
+            } finally {
+                checkbox.prop('disabled', false);
+            }
         });
         scriptHtml.find('.regex-toggle-on').on('click', function () {
             scriptHtml.find('.disable_regex').prop('checked', true).trigger('input');
@@ -1180,7 +1393,7 @@ async function loadRegexScripts() {
             scriptHtml.find('.disable_regex').prop('checked', false).trigger('input');
         });
         scriptHtml.find('.edit_existing_regex').on('click', async function () {
-            await onRegexEditorOpenClick(scriptHtml.attr('id'), scriptType);
+            await onRegexEditorOpenClick(persistedId, scriptType, { existingIndex: index });
         });
         scriptHtml.find('.move_to_global').on('click', async function () {
             const confirm = await callGenericPopup(t`Are you sure you want to move this regex script to global?`, POPUP_TYPE.CONFIRM);
@@ -1188,7 +1401,12 @@ async function loadRegexScripts() {
             if (!confirm) {
                 return;
             }
-            await moveRegexScript(script, SCRIPT_TYPES.GLOBAL, scriptType);
+            const latestScript = findLiveScript(getScriptsByType(scriptType, { target: renderedTarget, clone: true })) || script;
+            await moveRegexScript(latestScript, SCRIPT_TYPES.GLOBAL, scriptType, true, {
+                fromTarget: renderedTarget,
+                sourceIndex: index,
+                sourcePersistedId: persistedId,
+            });
         });
         scriptHtml.find('.move_to_scoped').on('click', async function () {
             if (this_chid === undefined) {
@@ -1203,7 +1421,12 @@ async function loadRegexScripts() {
             if (!confirm) {
                 return;
             }
-            await moveRegexScript(script, SCRIPT_TYPES.SCOPED, scriptType);
+            const latestScript = findLiveScript(getScriptsByType(scriptType, { target: renderedTarget, clone: true })) || script;
+            await moveRegexScript(latestScript, SCRIPT_TYPES.SCOPED, scriptType, true, {
+                fromTarget: renderedTarget,
+                sourceIndex: index,
+                sourcePersistedId: persistedId,
+            });
         });
         scriptHtml.find('.move_to_preset').on('click', async function () {
             const confirm = await callGenericPopup(
@@ -1213,11 +1436,17 @@ async function loadRegexScripts() {
             if (!confirm) {
                 return;
             }
-            await moveRegexScript(script, SCRIPT_TYPES.PRESET, scriptType);
+            const latestScript = findLiveScript(getScriptsByType(scriptType, { target: renderedTarget, clone: true })) || script;
+            await moveRegexScript(latestScript, SCRIPT_TYPES.PRESET, scriptType, true, {
+                fromTarget: renderedTarget,
+                sourceIndex: index,
+                sourcePersistedId: persistedId,
+            });
         });
         scriptHtml.find('.export_regex').on('click', async function () {
-            const fileName = `regex-${sanitizeFileName(script.scriptName)}.json`;
-            const fileData = JSON.stringify(script, null, 4);
+            const latestScript = findLiveScript(getScriptsByType(scriptType, { target: renderedTarget })) || script;
+            const fileName = `regex-${sanitizeFileName(latestScript.scriptName)}.json`;
+            const fileData = JSON.stringify(latestScript, null, 4);
             download(fileData, fileName, 'application/json');
         });
         scriptHtml.find('.delete_regex').on('click', async function () {
@@ -1225,8 +1454,23 @@ async function loadRegexScripts() {
             if (!confirm) {
                 return;
             }
-            await deleteRegexScript(script.id, scriptType);
-            await requestRegexChatReload();
+            try {
+                const deleted = await deleteRegexScript(persistedId, scriptType, true, {
+                    target: renderedTarget,
+                    scriptIndex: index,
+                });
+                if (deleted) {
+                    await requestRegexChatReload();
+                }
+            } catch (error) {
+                console.error('[Regex] Failed to delete regex script', {
+                    scriptId: persistedId || domId,
+                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                    error,
+                });
+                toastr.error(t`Could not delete regex script.`);
+                await loadRegexScripts();
+            }
         });
         scriptHtml.find('.regex_bulk_checkbox').on('change', function () {
             setMoveButtonsVisibility();
@@ -1263,10 +1507,29 @@ async function loadRegexScripts() {
     }
 
     const renderIssues = new Set();
-    const globalScripts = await sanitizeRegexScriptsForEditor(getScriptsByType(SCRIPT_TYPES.GLOBAL), SCRIPT_TYPES.GLOBAL, { issues: renderIssues });
-    const scopedScripts = await sanitizeRegexScriptsForEditor(getScriptsByType(SCRIPT_TYPES.SCOPED), SCRIPT_TYPES.SCOPED, { issues: renderIssues });
-    const presetScripts = await sanitizeRegexScriptsForEditor(getScriptsByType(SCRIPT_TYPES.PRESET), SCRIPT_TYPES.PRESET, { issues: renderIssues });
-    const runtimeScripts = await sanitizeRegexScriptsForEditor(getRuntimeRegexScripts(), SCRIPT_TYPE_UNKNOWN, { readOnly: true, issues: renderIssues });
+    const recordInvalid = (scriptType, readOnly = false) => () => {
+        renderIssues.add(getInvalidRegexScriptsToastMessage(scriptType, { readOnly }));
+    };
+    const globalScripts = sanitizeRegexScriptsForEditor(
+        getScriptsByType(SCRIPT_TYPES.GLOBAL, { clone: true, onInvalid: recordInvalid(SCRIPT_TYPES.GLOBAL) }),
+        SCRIPT_TYPES.GLOBAL,
+        { issues: renderIssues },
+    );
+    const scopedScripts = sanitizeRegexScriptsForEditor(
+        getScriptsByType(SCRIPT_TYPES.SCOPED, { clone: true, onInvalid: recordInvalid(SCRIPT_TYPES.SCOPED) }),
+        SCRIPT_TYPES.SCOPED,
+        { issues: renderIssues },
+    );
+    const presetScripts = sanitizeRegexScriptsForEditor(
+        getScriptsByType(SCRIPT_TYPES.PRESET, { clone: true, onInvalid: recordInvalid(SCRIPT_TYPES.PRESET) }),
+        SCRIPT_TYPES.PRESET,
+        { issues: renderIssues },
+    );
+    const runtimeScripts = sanitizeRegexScriptsForEditor(
+        getRuntimeRegexScripts({ onInvalid: recordInvalid(SCRIPT_TYPE_UNKNOWN, true) }),
+        SCRIPT_TYPE_UNKNOWN,
+        { readOnly: true, issues: renderIssues },
+    );
 
     if (renderIssues.size) {
         toastr.error(Array.from(renderIssues).join('<br>'), t`Regex script error`, {
@@ -1332,7 +1595,70 @@ function fillRegexEditorFields(editorHtml, script) {
     return true;
 }
 
-async function onReadonlyRegexViewOpenClick(script, displayName = '') {
+const REGEX_EDITOR_SUMMARY_FIELDS = Object.freeze({
+    placements: { selector: 'input[name="replace_position"]', highlight: 'label.checkbox' },
+    placementWorldInfo: { selector: 'input[name="replace_position"][value="5"]', highlight: 'label.checkbox' },
+    placementSlashCommand: { selector: 'input[name="replace_position"][value="3"]', highlight: 'label.checkbox' },
+    placementReasoning: { selector: 'input[name="replace_position"][value="6"]', highlight: 'label.checkbox' },
+    pluginRequest: { selector: 'input[name="plugin_request"]', highlight: 'label.checkbox' },
+    pluginReply: { selector: 'input[name="plugin_reply"]', highlight: 'label.checkbox' },
+    minDepth: { selector: 'input[name="min_depth"]', highlight: '.flex1' },
+    maxDepth: { selector: 'input[name="max_depth"]', highlight: '.flex1' },
+    disabled: { selector: 'input[name="disabled"]', highlight: 'label.checkbox' },
+    runOnEdit: { selector: 'input[name="run_on_edit"]', highlight: 'label.checkbox' },
+    substituteRegex: { selector: 'select[name="substitute_regex"]', highlight: 'label.checkbox' },
+    markdownOnly: { selector: 'input[name="only_format_display"]', highlight: 'label.checkbox' },
+    promptOnly: { selector: 'input[name="only_format_prompt"]', highlight: 'label.checkbox' },
+});
+
+function readRegexEditorSummaryState(rootEl) {
+    const placements = Array.from(rootEl.querySelectorAll('input[name="replace_position"]:checked'))
+        .map((el) => Number.parseInt(String(el.value), 10))
+        .filter((num) => Number.isFinite(num));
+
+    const minDepthInput = /** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="min_depth"]'));
+    const maxDepthInput = /** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="max_depth"]'));
+    const substituteSelect = /** @type {HTMLSelectElement|null} */ (rootEl.querySelector('select[name="substitute_regex"]'));
+
+    return {
+        disabled: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="disabled"]'))?.checked),
+        placements,
+        pluginRequest: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="plugin_request"]'))?.checked),
+        pluginReply: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="plugin_reply"]'))?.checked),
+        minDepthRaw: String(minDepthInput?.value ?? ''),
+        maxDepthRaw: String(maxDepthInput?.value ?? ''),
+        runOnEdit: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="run_on_edit"]'))?.checked),
+        substituteRegex: Number(substituteSelect?.value ?? substitute_find_regex.NONE),
+        markdownOnly: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="only_format_display"]'))?.checked),
+        promptOnly: Boolean(/** @type {HTMLInputElement|null} */ (rootEl.querySelector('input[name="only_format_prompt"]'))?.checked),
+        translate,
+    };
+}
+
+function mountRegexEditorBehaviorSummary(editorHtml) {
+    const rootEl = editorHtml?.get?.(0) || editorHtml?.[0] || null;
+    if (!(rootEl instanceof Element)) {
+        return null;
+    }
+    const editorBody = rootEl.matches('.regex_editor') ? rootEl : (rootEl.querySelector('.regex_editor') || rootEl);
+    const affectsColumn = editorBody.querySelector('input[name="replace_position"]')?.closest('.wi-enter-footer-text');
+    const twoColumnGrid = affectsColumn?.parentElement;
+    const anchor = twoColumnGrid || editorBody;
+    const position = twoColumnGrid ? 'before' : 'prepend';
+
+    return mountBehaviorSummary({
+        id: 'regex-editor',
+        root: editorBody,
+        anchor,
+        position,
+        fields: REGEX_EDITOR_SUMMARY_FIELDS,
+        ariaLabel: translate('Regex rule scope and conflict summary'),
+        readState: readRegexEditorSummaryState,
+        build: buildRegexBehaviorSummary,
+    });
+}
+
+export async function onReadonlyRegexViewOpenClick(script, displayName = '') {
     const editorHtml = $(await renderExtensionTemplateAsync('regex', 'editor'));
     if (!fillRegexEditorFields(editorHtml, script)) {
         toastr.error('This script doesn\'t have a name! Please delete it.');
@@ -1341,12 +1667,101 @@ async function onReadonlyRegexViewOpenClick(script, displayName = '') {
     editorHtml.find('#regex_test_mode_toggle').remove();
     editorHtml.find('#regex_test_mode').remove();
     editorHtml.find('input, textarea, select').prop('disabled', true);
-    await callGenericPopup(
-        editorHtml,
-        POPUP_TYPE.TEXT,
-        displayName || String(script?.scriptName || ''),
-        { okButton: t`Close`, wide: true, large: true, allowVerticalScrolling: true },
-    );
+
+    /** @type {import('../../popup.js').Popup | null} */
+    let activePopup = null;
+    let aiFixHandle = null;
+    let aiExpanded = false;
+    const runtimeOwner = String(script?.__runtime_owner || '');
+    const scriptId = String(script?.id || '');
+
+    const closeReadonlyAiFixDrawer = () => {
+        aiExpanded = false;
+        const drawer = editorHtml.find('#regex_ai_fix_drawer');
+        drawer.addClass('displayNone');
+        editorHtml.find('#regex_ai_fix_toggle').removeClass('is-active');
+        activePopup?.dlg?.classList.remove('regex-ai-fix-dialog--expanded');
+        aiFixHandle?.destroy?.();
+        aiFixHandle = null;
+        drawer.empty();
+    };
+
+    const openReadonlyAiFixDrawer = () => {
+        const drawer = editorHtml.find('#regex_ai_fix_drawer');
+        const drawerEl = drawer.get(0);
+        if (!drawerEl) {
+            return;
+        }
+        aiExpanded = true;
+        drawer.removeClass('displayNone');
+        editorHtml.find('#regex_ai_fix_toggle').addClass('is-active');
+        activePopup?.dlg?.classList.add('regex-ai-fix-dialog--expanded');
+        aiFixHandle?.destroy?.();
+        const existingStats = scriptId ? getRegexScriptStats(scriptId) : null;
+        aiFixHandle = mountRegexAiFixPanel({
+            container: drawerEl,
+            mode: 'editor',
+            getScript: () => script,
+            scriptType: SCRIPT_TYPE_UNKNOWN,
+            readOnly: true,
+            runtimeOwner,
+            triggerSample: existingStats?.lastSample || '',
+            stats: existingStats || null,
+            autoStart: false,
+            onClosePanel: closeReadonlyAiFixDrawer,
+        });
+    };
+
+    const toggleReadonlyAiFixDrawer = () => {
+        if (editorHtml.find('#regex_ai_fix_drawer').hasClass('displayNone')) {
+            openReadonlyAiFixDrawer();
+        } else {
+            closeReadonlyAiFixDrawer();
+        }
+    };
+
+    editorHtml.find('#regex_ai_fix_toggle').on('click', toggleReadonlyAiFixDrawer);
+    editorHtml.find('#regex_ai_fix_toggle').on('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            toggleReadonlyAiFixDrawer();
+        }
+    });
+
+    let summaryHandle = mountRegexEditorBehaviorSummary(editorHtml);
+    try {
+        await callGenericPopup(
+            editorHtml,
+            POPUP_TYPE.TEXT,
+            displayName || String(script?.scriptName || ''),
+            {
+                okButton: t`Close`,
+                wide: true,
+                large: true,
+                allowVerticalScrolling: true,
+                onOpen: (popup) => {
+                    activePopup = popup;
+                    summaryHandle?.refresh?.();
+                    if (aiExpanded) {
+                        activePopup?.dlg?.classList.add('regex-ai-fix-dialog--expanded');
+                    }
+                },
+                onClose: () => {
+                    aiFixHandle?.destroy?.();
+                    aiFixHandle = null;
+                    activePopup = null;
+                    summaryHandle?.destroy?.();
+                    summaryHandle = null;
+                },
+            },
+        );
+    } finally {
+        aiFixHandle?.destroy?.();
+        aiFixHandle = null;
+        activePopup = null;
+        summaryHandle?.destroy?.();
+        summaryHandle = null;
+    }
 }
 
 /**
@@ -1355,17 +1770,20 @@ async function onReadonlyRegexViewOpenClick(script, displayName = '') {
  * @param {SCRIPT_TYPES} scriptType Type of the script
  * @returns {Promise<void>}
  */
-async function onRegexEditorOpenClick(existingId, scriptType) {
+export async function onRegexEditorOpenClick(existingId, scriptType, { existingIndex = -1, draftOverride = null, openAiFix = false } = {}) {
+    const capturedTarget = captureRegexTarget(scriptType);
     const editorHtml = $(await renderExtensionTemplateAsync('regex', 'editor'));
-    const array = getScriptsByType(scriptType);
+    const array = getScriptsByType(scriptType, { target: capturedTarget, clone: true });
     const scriptTypeLabel = REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType);
+    const existingScriptId = existingId ? String(existingId) : null;
+    const draftScriptId = existingScriptId || uuidv4();
     const logEditorState = (event, extra = {}) => {
         console.info('[Regex] Editor interaction', {
             event,
             scriptType: scriptTypeLabel,
             existingId: existingId || null,
             existingScriptIndex,
-            chid: this_chid ?? null,
+            chid: capturedTarget?.characterId ?? this_chid ?? null,
             selectedGroup: selected_group ?? null,
             domState: summarizeRegexEditorDomStateForLog(editorHtml),
             ...extra,
@@ -1374,22 +1792,28 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
 
     console.info('[Regex] Editor opened', {
         existingId: existingId || null,
+        existingIndex,
         scriptType: scriptTypeLabel,
         currentScriptCount: array.length,
-        chid: this_chid ?? null,
+        chid: capturedTarget?.characterId ?? this_chid ?? null,
         selectedGroup: selected_group ?? null,
     });
 
-    // If an ID exists, fill in all the values
+    // If an ID or persisted index exists, fill in all the values
     let existingScriptIndex = -1;
-    if (existingId) {
-        existingScriptIndex = array.findIndex((script) => script.id === existingId);
-        if (existingScriptIndex !== -1) {
-            const existingScript = array[existingScriptIndex];
-            if (!fillRegexEditorFields(editorHtml, existingScript)) {
-                toastr.error('This script doesn\'t have a name! Please delete it.');
-                return;
-            }
+    let preservedAllowSlow = false;
+    if (existingScriptId) {
+        existingScriptIndex = array.findIndex((script) => script.id === existingScriptId);
+    } else if (Number.isInteger(existingIndex) && existingIndex >= 0 && existingIndex < array.length) {
+        existingScriptIndex = existingIndex;
+    }
+
+    if (existingScriptIndex !== -1) {
+        const existingScript = array[existingScriptIndex];
+        preservedAllowSlow = Boolean(existingScript?.allowSlow);
+        if (!fillRegexEditorFields(editorHtml, existingScript)) {
+            toastr.error('This script doesn\'t have a name! Please delete it.');
+            return;
         }
     } else {
         editorHtml
@@ -1405,6 +1829,18 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
             .prop('checked', true);
     }
 
+    if (draftOverride && typeof draftOverride === 'object') {
+        if (typeof draftOverride.findRegex === 'string') {
+            editorHtml.find('.find_regex').val(draftOverride.findRegex);
+        }
+        if (typeof draftOverride.replaceString === 'string') {
+            editorHtml.find('.regex_replace_string').val(draftOverride.replaceString);
+        }
+        if (typeof toastr !== 'undefined') {
+            toastr.info(t`AI suggestion filled into editor. Review and save to apply.`);
+        }
+    }
+
     editorHtml.find('input[name="plugin_request"], input[name="plugin_reply"]').on('click input change', function (event) {
         logEditorState('plugin_lane_toggled', {
             eventType: event.type,
@@ -1418,8 +1854,126 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
         updateTestResult();
     });
 
+    /** @type {import('../../popup.js').Popup | null} */
+    let activeEditorPopup = null;
+    let aiFixHandle = null;
+
+    const readEditorDraftScript = () => ({
+        id: existingScriptId || '',
+        scriptName: String(editorHtml.find('.regex_script_name').val() || ''),
+        findRegex: String(editorHtml.find('.find_regex').val() || ''),
+        replaceString: String(editorHtml.find('.regex_replace_string').val() || ''),
+        trimStrings: String(editorHtml.find('.regex_trim_strings').val() || '').split('\n').filter((e) => e.length !== 0),
+        placement: editorHtml
+            .find('input[name="replace_position"]')
+            .filter(':checked')
+            .map(function () { return parseInt($(this).val().toString()); })
+            .get()
+            .filter((e) => !isNaN(e)),
+        disabled: Boolean(editorHtml.find('input[name="disabled"]').prop('checked')),
+        markdownOnly: Boolean(editorHtml.find('input[name="only_format_display"]').prop('checked')),
+        promptOnly: Boolean(editorHtml.find('input[name="only_format_prompt"]').prop('checked')),
+        substituteRegex: Number(editorHtml.find('select[name="substitute_regex"]').val() || 0),
+        minDepth: parseInt(String(editorHtml.find('input[name="min_depth"]').val())),
+        maxDepth: parseInt(String(editorHtml.find('input[name="max_depth"]').val())),
+    });
+
+    const closeEditorAiFixDrawer = () => {
+        const drawer = editorHtml.find('#regex_ai_fix_drawer');
+        drawer.addClass('displayNone');
+        editorHtml.find('#regex_ai_fix_toggle').removeClass('is-active');
+        activeEditorPopup?.dlg?.classList.remove('regex-ai-fix-dialog--expanded');
+        aiFixHandle?.destroy?.();
+        aiFixHandle = null;
+        drawer.empty();
+    };
+
+    const openEditorAiFixDrawer = () => {
+        const drawer = editorHtml.find('#regex_ai_fix_drawer');
+        const drawerEl = drawer.get(0);
+        if (!drawerEl) {
+            return;
+        }
+        drawer.removeClass('displayNone');
+        editorHtml.find('#regex_ai_fix_toggle').addClass('is-active');
+        activeEditorPopup?.dlg?.classList.add('regex-ai-fix-dialog--expanded');
+        aiFixHandle?.destroy?.();
+        const existingStats = existingScriptId ? getRegexScriptStats(existingScriptId) : null;
+        aiFixHandle = mountRegexAiFixPanel({
+            container: drawerEl,
+            mode: 'editor',
+            getScript: readEditorDraftScript,
+            scriptType,
+            target: capturedTarget,
+            readOnly: false,
+            triggerSample: existingStats?.lastSample || '',
+            stats: existingStats || null,
+            autoStart: false,
+            applyPatchFn: (params) => applyRegexScriptPatch({
+                ...params,
+                deps: {
+                    persistGlobal: () => saveSettingsNow(),
+                    onAfterWrite: async ({ updatedScript }) => {
+                        if (params.scriptType !== SCRIPT_TYPES.GLOBAL) {
+                            saveSettingsDebounced();
+                        }
+                        if (updatedScript) {
+                            showRegexScriptContentWarnings(updatedScript);
+                        }
+                        await loadRegexScripts();
+                        const debuggerPopup = $('#regex_debugger_popup');
+                        if (debuggerPopup.length) {
+                            populateDebuggerRuleList(debuggerPopup.parent());
+                        }
+                        await requestRegexChatReload();
+                    },
+                },
+            }),
+            onFillEditor: ({ findRegex, replaceString }) => {
+                editorHtml.find('.find_regex').val(findRegex);
+                editorHtml.find('.regex_replace_string').val(replaceString);
+                updateTestResult();
+                summaryHandle?.refresh?.();
+                if (typeof toastr !== 'undefined') {
+                    toastr.success(t`AI suggestion filled into editor. Review and save to apply.`);
+                }
+            },
+            onApplySaved: ({ findRegex, replaceString, backupScript }) => {
+                preservedAllowSlow = false;
+                editorHtml.find('.find_regex').val(findRegex);
+                editorHtml.find('.regex_replace_string').val(replaceString);
+                updateTestResult();
+                summaryHandle?.refresh?.();
+                if (typeof toastr !== 'undefined') {
+                    const message = backupScript?.scriptName
+                        ? t`Regex fixed, saved, and chat reloaded. Disabled backup "${backupScript.scriptName}" created.`
+                        : t`Regex fixed, saved, and chat reloaded.`;
+                    toastr.success(message);
+                }
+            },
+            onClosePanel: closeEditorAiFixDrawer,
+        });
+    };
+
+    const toggleEditorAiFixDrawer = () => {
+        if (editorHtml.find('#regex_ai_fix_drawer').hasClass('displayNone')) {
+            openEditorAiFixDrawer();
+        } else {
+            closeEditorAiFixDrawer();
+        }
+    };
+
+    editorHtml.find('#regex_ai_fix_toggle').on('click', toggleEditorAiFixDrawer);
+    editorHtml.find('#regex_ai_fix_toggle').on('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            toggleEditorAiFixDrawer();
+        }
+    });
+
     function updateTestResult() {
         updateInfoBlock(editorHtml);
+        aiFixHandle?.refreshActionState?.();
 
         if (!editorHtml.find('#regex_test_mode').is(':visible')) {
             return;
@@ -1448,54 +2002,15 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
 
     editorHtml.find('input, textarea, select').on('input', updateTestResult);
     updateInfoBlock(editorHtml);
+    let summaryHandle = mountRegexEditorBehaviorSummary(editorHtml);
 
-    logEditorState('popup_show_requested');
-
-    let popupResult;
-    try {
-        popupResult = await callGenericPopup(editorHtml, POPUP_TYPE.CONFIRM, '', {
-            okButton: t`Save`,
-            cancelButton: t`Cancel`,
-            allowVerticalScrolling: true,
-            onOpen: (popup) => {
-                logEditorState('popup_opened');
-                popup.okButton?.addEventListener('click', () => {
-                    logEditorState('save_button_clicked');
-                }, { passive: true });
-                popup.cancelButton?.addEventListener('click', () => {
-                    logEditorState('cancel_button_clicked');
-                }, { passive: true });
-            },
-            onClosing: (popup) => {
-                logEditorState('popup_closing_requested', {
-                    popupResult: popup.result ?? null,
-                    popupValue: popup.value ?? null,
-                });
-                return true;
-            },
-            onClose: (popup) => {
-                logEditorState('popup_closed', {
-                    popupResult: popup.result ?? null,
-                    popupValue: popup.value ?? null,
-                });
-            },
-        });
-    } catch (error) {
-        console.error('[Regex] Editor popup failed', {
-            scriptType: scriptTypeLabel,
-            existingId: existingId || null,
-            existingScriptIndex,
-            chid: this_chid ?? null,
-            selectedGroup: selected_group ?? null,
-            domState: summarizeRegexEditorDomStateForLog(editorHtml),
-        }, error);
-        throw error;
-    }
-
-    logEditorState('popup_returned', { popupResult: popupResult ?? null });
-    if (popupResult) {
+    let saveInFlight = false;
+    const confirmEditorSave = async (popup) => {
+        if (saveInFlight) {
+            return false;
+        }
         const newRegexScript = {
-            id: existingId ? String(existingId) : uuidv4(),
+            id: draftScriptId,
             scriptName: String(editorHtml.find('.regex_script_name').val()),
             findRegex: String(editorHtml.find('.find_regex').val()),
             replaceString: String(editorHtml.find('.regex_replace_string').val()),
@@ -1520,9 +2035,14 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
             maxDepth: parseInt(String(editorHtml.find('input[name="max_depth"]').val())),
         };
 
+        if (!newRegexScript.scriptName) {
+            toastr.error(t`Could not save regex script: The script name was undefined or empty!`);
+            return false;
+        }
+
         // Preserve the persisted "Allow anyway" decision across edits; it is
         // cleared only when the script is deleted.
-        if (existingScriptIndex !== -1 && array[existingScriptIndex]?.allowSlow) {
+        if (preservedAllowSlow) {
             newRegexScript.allowSlow = true;
         }
 
@@ -1530,25 +2050,105 @@ async function onRegexEditorOpenClick(existingId, scriptType) {
             scriptType: scriptTypeLabel,
             existingId: existingId || null,
             existingScriptIndex,
-            chid: this_chid ?? null,
+            chid: capturedTarget?.characterId ?? this_chid ?? null,
             selectedGroup: selected_group ?? null,
             scriptSummary: summarizeRegexScriptForLog(newRegexScript),
         });
 
-        void saveRegexScript(newRegexScript, existingScriptIndex, scriptType).catch(error => {
+        saveInFlight = true;
+        popup.okButton?.classList.add('disabled');
+        try {
+            const saved = await saveRegexScript(newRegexScript, existingScriptIndex, scriptType, true, {
+                target: capturedTarget,
+                existingId: existingScriptId,
+                persistGlobalImmediately: scriptType === SCRIPT_TYPES.GLOBAL,
+            });
+            return saved !== false;
+        } catch (error) {
             console.error('[Regex] saveRegexScript failed after editor confirm', {
                 scriptType: scriptTypeLabel,
                 existingId: existingId || null,
                 existingScriptIndex,
-                chid: this_chid ?? null,
+                chid: capturedTarget?.characterId ?? this_chid ?? null,
                 selectedGroup: selected_group ?? null,
                 scriptSummary: summarizeRegexScriptForLog(newRegexScript),
             }, error);
+            toastr.error(getRegexEditorSaveErrorMessage(scriptType, error));
+            return false;
+        } finally {
+            saveInFlight = false;
+            popup.okButton?.classList.remove('disabled');
+        }
+    };
+
+    logEditorState('popup_show_requested');
+
+    let popupResult;
+    try {
+        popupResult = await callGenericPopup(editorHtml, POPUP_TYPE.CONFIRM, '', {
+            okButton: t`Save`,
+            cancelButton: t`Cancel`,
+            allowVerticalScrolling: true,
+            onOpen: (popup) => {
+                activeEditorPopup = popup;
+                summaryHandle?.refresh?.();
+                logEditorState('popup_opened');
+                popup.okButton?.addEventListener('click', () => {
+                    logEditorState('save_button_clicked');
+                }, { passive: true });
+                popup.cancelButton?.addEventListener('click', () => {
+                    logEditorState('cancel_button_clicked');
+                }, { passive: true });
+                if (openAiFix) {
+                    openEditorAiFixDrawer();
+                } else if (!editorHtml.find('#regex_ai_fix_drawer').hasClass('displayNone')) {
+                    activeEditorPopup?.dlg?.classList.add('regex-ai-fix-dialog--expanded');
+                }
+            },
+            onClosing: async (popup) => {
+                logEditorState('popup_closing_requested', {
+                    popupResult: popup.result ?? null,
+                    popupValue: popup.value ?? null,
+                });
+                if (popup.result === POPUP_RESULT.AFFIRMATIVE) {
+                    return await confirmEditorSave(popup);
+                }
+                return !saveInFlight;
+            },
+            onClose: (popup) => {
+                aiFixHandle?.destroy?.();
+                aiFixHandle = null;
+                activeEditorPopup = null;
+                summaryHandle?.destroy?.();
+                summaryHandle = null;
+                logEditorState('popup_closed', {
+                    popupResult: popup.result ?? null,
+                    popupValue: popup.value ?? null,
+                });
+            },
         });
-        return;
+    } catch (error) {
+        console.error('[Regex] Editor popup failed', {
+            scriptType: scriptTypeLabel,
+            existingId: existingId || null,
+            existingScriptIndex,
+            chid: capturedTarget?.characterId ?? this_chid ?? null,
+            selectedGroup: selected_group ?? null,
+            domState: summarizeRegexEditorDomStateForLog(editorHtml),
+        }, error);
+        throw error;
+    } finally {
+        aiFixHandle?.destroy?.();
+        aiFixHandle = null;
+        activeEditorPopup = null;
+        summaryHandle?.destroy?.();
+        summaryHandle = null;
     }
 
-    logEditorState('save_not_confirmed', { popupResult: popupResult ?? null });
+    logEditorState('popup_returned', { popupResult: popupResult ?? null });
+    if (!popupResult) {
+        logEditorState('save_not_confirmed', { popupResult: popupResult ?? null });
+    }
 }
 
 /**
@@ -1727,307 +2327,30 @@ function executeRegexScriptForDebugging(script, text) {
     };
 }
 
-function populateDebuggerRuleList(container) {
-    const rulesContainer = container.find('#regex_debugger_rules');
-    const ruleTemplate = container.find('#regex_debugger_rule_template');
-    if (!rulesContainer.length || !ruleTemplate.length) {
-        console.error('Regex Debugger: Could not find rule list or template in the DOM.');
-        return;
-    }
-
-    rulesContainer.empty();
-
-    const allScripts = getRegexScripts();
-    if (!allScripts || allScripts.length === 0) {
-        rulesContainer.append('<div class="regex-debugger-no-rules">' + t`No regex rules found.` + '</div>');
-        return;
-    }
-
-    const globalScriptIds = new Set(getScriptsByType(SCRIPT_TYPES.GLOBAL).map(s => s.id));
-    const scopedScriptIds = new Set(getScriptsByType(SCRIPT_TYPES.SCOPED).map(s => s.id));
-    const presetScriptIds = new Set(getScriptsByType(SCRIPT_TYPES.PRESET).map(s => s.id));
-    const globalScripts = [];
-    const scopedScripts = [];
-    const presetScripts = [];
-    const pluginScripts = [];
-
-    allScripts.forEach(script => {
-        const scriptCopy = structuredClone(script); // Use structuredClone for deep copy
-        if (globalScriptIds.has(script.id)) {
-            // @ts-ignore
-            scriptCopy.type = SCRIPT_TYPES.GLOBAL;
-            globalScripts.push(scriptCopy);
-        } else if (scopedScriptIds.has(script.id)) {
-            // @ts-ignore
-            scriptCopy.type = SCRIPT_TYPES.SCOPED;
-            scopedScripts.push(scriptCopy);
-        } else if (presetScriptIds.has(script.id)) {
-            // @ts-ignore
-            scriptCopy.type = SCRIPT_TYPES.PRESET;
-            presetScripts.push(scriptCopy);
-        } else if (script.__runtime_owner) {
-            // @ts-ignore
-            scriptCopy.type = SCRIPT_TYPE_UNKNOWN;
-            pluginScripts.push(scriptCopy);
-        }
-    });
-
-    container.data('allScripts', [...globalScripts, ...presetScripts, ...scopedScripts, ...pluginScripts]);
-
-    const renderRule = (script) => {
-        if (!script.id) script.id = uuidv4();
-        const ruleElementContent = $(ruleTemplate.prop('content')).clone();
-        const ruleElement = ruleElementContent.find('.regex-debugger-rule');
-
-        ruleElement.attr('data-id', script.id);
-        // @ts-ignore
-        ruleElement.find('.rule-name').text(script.scriptName);
-        ruleElement.find('.rule-regex').text(script.findRegex);
-        // @ts-ignore
-        ruleElement
-            .find('.rule-scope')
-            .text(
-                {
-                    [SCRIPT_TYPES.SCOPED]: t`Scoped`,
-                    [SCRIPT_TYPES.GLOBAL]: t`Global`,
-                    [SCRIPT_TYPES.PRESET]: t`Preset`,
-                    [SCRIPT_TYPE_UNKNOWN]: t`Plugin`,
-                }[script.type],
-            );
-        ruleElement.find('.rule-enabled').prop('checked', !script.disabled);
-        // @ts-ignore
-        ruleElement.find('.edit_rule').on('click', () => onRegexEditorOpenClick(script.id, script.type));
-
-        ruleElement.on('click', function (event) {
-            if ($(event.target).is('input, .menu_button, .menu_button i')) {
-                return;
-            }
-            const scriptId = $(this).data('id');
-            const stepElement = $(`#step-result-${scriptId}`);
-            const container = $('#regex_debugger_steps_output');
-
-            if (stepElement.length && container.length) {
-                // Replace scrollIntoView with scrollTop animation
-                const targetTop = stepElement.position().top;
-                const containerScrollTop = container.scrollTop();
-                const containerHeight = container.height();
-
-                // Center the element if possible
-                let scrollTo = containerScrollTop + targetTop - (containerHeight / 2) + (stepElement.height() / 2);
-
-                container.animate({ scrollTop: scrollTo }, 300); // 300ms smooth scroll
-
-                stepElement.css('transition', 'background-color 0.5s').css('background-color', 'var(--highlight_color)');
-                setTimeout(() => stepElement.css('background-color', ''), 1000);
-            }
-        });
-
-        return ruleElementContent;
-    };
-
-    if (globalScripts.length > 0) {
-        rulesContainer.append('<div class="list-header regex-debugger-list-header">' + t`Global Rules` + '</div>');
-        const globalList = $('<ul id="regex_debugger_rules_global" class="sortable-list"></ul>');
-        globalScripts.forEach(script => globalList.append(renderRule(script)));
-        rulesContainer.append(globalList);
-    }
-
-    if (presetScripts.length > 0) {
-        rulesContainer.append('<div class="list-header regex-debugger-list-header">' + t`Preset Rules` + '</div>');
-        const presetList = $('<ul id="regex_debugger_rules_preset" class="sortable-list"></ul>');
-        presetScripts.forEach(script => presetList.append(renderRule(script)));
-        rulesContainer.append(presetList);
-    }
-
-    if (scopedScripts.length > 0) {
-        rulesContainer.append('<div class="list-header regex-debugger-list-header">' + t`Scoped Rules` + '</div>');
-        const scopedList = $('<ul id="regex_debugger_rules_scoped" class="sortable-list"></ul>');
-        scopedScripts.forEach(script => scopedList.append(renderRule(script)));
-        rulesContainer.append(scopedList);
-    }
-
-    if (pluginScripts.length > 0) {
-        rulesContainer.append('<div class="list-header regex-debugger-list-header">' + t`Plugin Rules` + '</div>');
-        const pluginList = $('<ul id="regex_debugger_rules_plugin" class="sortable-list"></ul>');
-        pluginScripts.forEach(script => pluginList.append(renderRule(script)));
-        rulesContainer.append(pluginList);
-    }
-}
-
-/**
- * Opens the regex debugger.
- * @returns {Promise<void>}
- */
-async function onRegexDebuggerOpenClick() {
-    const templateContent = await renderExtensionTemplateAsync('regex', 'debugger');
-    const debuggerHtml = $('<div>').html(templateContent);
-
-    const stepTemplate = debuggerHtml.find('#regex_debugger_step_template');
-
-    populateDebuggerRuleList(debuggerHtml);
-
-    // @ts-ignore
-    debuggerHtml.find('#regex_debugger_rules_global').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-    // @ts-ignore
-    debuggerHtml.find('#regex_debugger_rules_scoped').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-    // @ts-ignore
-    debuggerHtml.find('#regex_debugger_rules_preset').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-
-    debuggerHtml.find('#regex_debugger_run_test').on('click', function () {
-        const allScripts = debuggerHtml.data('allScripts');
-        const orderedRuleIds = [
-            ...$('#regex_debugger_rules_global').find('li.regex-debugger-rule').map((i, el) => $(el).data('id')).get(),
-            ...$('#regex_debugger_rules_scoped').find('li.regex-debugger-rule').map((i, el) => $(el).data('id')).get(),
-            ...$('#regex_debugger_rules_preset').find('li.regex-debugger-rule').map((i, el) => $(el).data('id')).get(),
-            ...$('#regex_debugger_rules_plugin').find('li.regex-debugger-rule').map((i, el) => $(el).data('id')).get(),
-        ];
-
-        const rawInput = String($('#regex_debugger_raw_input').val());
-        const stepsOutput = $('#regex_debugger_steps_output');
-        const finalOutput = $('#regex_debugger_final_output');
-
-        if (!stepsOutput.length || !finalOutput.length) return;
-
-        const displayMode = $('input[name="display_mode"]:checked').val();
-        stepsOutput.empty();
-        finalOutput.empty();
-        $('#regex_debugger_final_summary').remove();
-
-        if (!allScripts) return;
-        let textForNextStep = rawInput;
-        let totalCharsCaptured = 0;
-        let totalCharsAdded = 0;
-        let totalCharsRemoved = 0;
-
-        orderedRuleIds.forEach(scriptId => {
-            const ruleElement = $(`#regex_debugger_rules [data-id="${scriptId}"]`);
-            if (!ruleElement.find('.rule-enabled').is(':checked')) return;
-
-            const script = allScripts.find(s => s.id === scriptId);
-
-            if (script) {
-                const result = executeRegexScriptForDebugging(script, textForNextStep);
-                totalCharsCaptured += result.charsCaptured;
-                totalCharsAdded += result.charsAdded;
-                totalCharsRemoved += result.charsRemoved;
-
-                const stepElement = $(stepTemplate.prop('content')).clone();
-                // Set the ID on the TOP-LEVEL element that is being appended.
-                stepElement.find('>:first-child').attr('id', `step-result-${script.id}`);
-                const stepHeader = stepElement.find('.step-header');
-                stepHeader.find('strong').text(t`After:` + ` ${script.scriptName}`);
-
-                const metricsHtml = '<span class="step-metrics">' + t`Captured:` + ` ${result.charsCaptured}, ` + t`Added:` + ` +${result.charsAdded}, ` + t`Removed:` + ` -${result.charsRemoved}</span>`;
-                stepHeader.append(metricsHtml);
-
-                if (displayMode === 'highlight') {
-                    stepElement.find('.step-output').html(result.highlightedOutput);
-                } else {
-                    stepElement.find('.step-output').text(result.output);
-                }
-
-                if (result.error) {
-                    stepHeader.append($(`<div class='warning_text text_rose-500'>${result.error}</div>`));
-                }
-
-                stepsOutput.append(stepElement);
-                textForNextStep = result.output;
-            }
-        });
-
-        const summaryHtml = `
-            <div id="regex_debugger_final_summary" class="regex-debugger-summary">
-                <strong>` + t`Total Captured:` + `</strong> ${totalCharsCaptured} | <strong>` + t`Total Added:` + `</strong> +${totalCharsAdded} | <strong>` + t`Total Removed:` + `</strong> -${totalCharsRemoved}
-            </div>
-        `;
-        finalOutput.before(summaryHtml);
-
-        const renderMode = $('#regex_debugger_render_mode').val();
-        if (renderMode === 'message') {
-            const formattedHtml = messageFormatting(textForNextStep, 'Debugger', true, false, null);
-            const messageBlock = $('<div class="mes"><div class="mes_text"></div></div>');
-            messageBlock.find('.mes_text').html(formattedHtml);
-            finalOutput.append(messageBlock);
-        } else {
-            finalOutput.text(textForNextStep);
-        }
-    });
-
-    debuggerHtml.find('#regex_debugger_save_order').on('click', async function () {
-        const allKnownScripts = getEditableRegexScripts();
-        const newGlobalScripts = $('#regex_debugger_rules_global').children('li').map((_, el) => allKnownScripts.find(s => s.id === $(el).data('id'))).get().filter(Boolean);
-        const newScopedScripts = $('#regex_debugger_rules_scoped').children('li').map((_, el) => allKnownScripts.find(s => s.id === $(el).data('id'))).get().filter(Boolean);
-        const newPresetScripts = $('#regex_debugger_rules_preset').children('li').map((_, el) => allKnownScripts.find(s => s.id === $(el).data('id'))).get().filter(Boolean);
-
-        extension_settings.regex = newGlobalScripts;
-        if (this_chid !== undefined) {
-            await saveScriptsByType(newScopedScripts, SCRIPT_TYPES.SCOPED);
-        }
-        await saveScriptsByType(newPresetScripts, SCRIPT_TYPES.PRESET);
-
-        saveSettingsDebounced();
-        await loadRegexScripts();
-        toastr.success(t`Regex script order saved!`);
-
-        const currentPopupContent = $('div:has(> #regex_debugger_rules)');
-        populateDebuggerRuleList(currentPopupContent);
-        // @ts-ignore
-        currentPopupContent.find('#regex_debugger_rules_global').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-        // @ts-ignore
-        currentPopupContent.find('#regex_debugger_rules_scoped').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-        // @ts-ignore
-        currentPopupContent.find('#regex_debugger_rules_preset').sortable({ delay: getRegexSortableDelay() }).disableSelection();
-    });
-
-    debuggerHtml.find('#regex_debugger_expand_steps').on('click', function () {
-        const popupContainer = $('<div class="expanded-regex-container"></div>');
-        const navPanel = $('<div class="expanded-regex-nav"><h4>Steps</h4></div>');
-        const contentPanel = $('<div class="expanded-regex-content"></div>');
-
-        const content = $('#regex_debugger_steps_output').clone().html();
-        contentPanel.html(content);
-
-        $('#regex_debugger_rules .regex-debugger-rule').each(function () {
-            const ruleElement = $(this);
-            const scriptId = ruleElement.data('id');
-            const scriptName = ruleElement.find('.rule-name').text();
-
-            const link = $(`<a href="#">${escapeHtml(scriptName)}</a>`);
-            link.data('target-id', `step-result-${scriptId}`);
-
-            link.on('click', function (e) {
-                e.preventDefault();
-                navPanel.find('a').removeClass('active');
-                $(this).addClass('active');
-
-                const targetId = $(this).data('target-id');
-                // The selector is now correct for the structure.
-                const targetElement = contentPanel.find(`#${targetId}`);
-
-                if (targetElement.length) {
-                    const scrollTo = contentPanel.scrollTop() + targetElement.position().top;
-                    contentPanel.animate({ scrollTop: scrollTo }, 300);
-
-                    targetElement.css('transition', 'background-color 0.5s').css('background-color', 'var(--highlight_color)');
-                    setTimeout(() => targetElement.css('background-color', ''), 1000);
-                }
-            });
-
-            navPanel.append(link);
-        });
-
-        popupContainer.append(navPanel).append(contentPanel);
-        callGenericPopup(popupContainer, POPUP_TYPE.TEXT, t`Step-by-step Transformation`, { wide: true, allowVerticalScrolling: false });
-    });
-
-    debuggerHtml.find('#regex_debugger_expand_final').on('click', function () {
-        const content = $('#regex_debugger_final_output').html();
-        const popupContent = $('<div class="regex-popup-content"></div>').html(content);
-        callGenericPopup(popupContent, POPUP_TYPE.TEXT, t`Final Output`, { wide: true, large: true, allowVerticalScrolling: true });
-    });
-
-    await callGenericPopup(debuggerHtml.children(), POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true });
-}
+const { populateDebuggerRuleList, onRegexDebuggerOpenClick } = createRegexDebuggerController({
+    getThisChid: () => this_chid,
+    captureRegexTarget: (...args) => captureRegexTarget(...args),
+    renderExtensionTemplateAsync: (...args) => renderExtensionTemplateAsync(...args),
+    getScriptsByType: (...args) => getScriptsByType(...args),
+    getRuntimeRegexScripts: (...args) => getRuntimeRegexScripts(...args),
+    saveScriptsByType: (...args) => saveScriptsByType(...args),
+    updateScopedRegexScripts: (...args) => updateScopedRegexScripts(...args),
+    saveSettingsNow: (...args) => saveSettingsNow(...args),
+    saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
+    loadRegexScripts: (...args) => loadRegexScripts(...args),
+    executeRegexScriptForDebugging: (...args) => executeRegexScriptForDebugging(...args),
+    onReadonlyRegexViewOpenClick: (...args) => onReadonlyRegexViewOpenClick(...args),
+    onRegexEditorOpenClick: (...args) => onRegexEditorOpenClick(...args),
+    getRegexSortableDelay: (...args) => getRegexSortableDelay(...args),
+    messageFormatting: (...args) => messageFormatting(...args),
+    callGenericPopup: (...args) => callGenericPopup(...args),
+    POPUP_TYPE,
+    escapeHtml: (...args) => escapeHtml(...args),
+    uuidv4: (...args) => uuidv4(...args),
+    t: (...args) => t(...args),
+    SCRIPT_TYPES,
+    SCRIPT_TYPE_UNKNOWN,
+});
 
 /**
  * Updates the info block in the regex editor with hints regarding the find regex.
@@ -2152,109 +2475,153 @@ async function toggleRegexCallback(args, scriptName) {
         isFalseBoolean(args?.state) ? 'disable' :
             'toggle';
 
-    const scripts = getEditableRegexScripts();
-    const script = scripts.find(s => equalsIgnoreCaseAndAccents(s.scriptName, scriptName));
+    let script = null;
+    let scriptType = SCRIPT_TYPE_UNKNOWN;
+    let target = null;
+    let index = -1;
+    for (const candidateType of [SCRIPT_TYPES.GLOBAL, SCRIPT_TYPES.SCOPED, SCRIPT_TYPES.PRESET]) {
+        const candidateTarget = captureRegexTarget(candidateType);
+        const list = getScriptsByType(candidateType, { target: candidateTarget });
+        const foundIndex = list.findIndex(s => equalsIgnoreCaseAndAccents(s.scriptName, scriptName));
+        if (foundIndex !== -1) {
+            script = list[foundIndex];
+            scriptType = candidateType;
+            target = candidateTarget;
+            index = foundIndex;
+            break;
+        }
+    }
 
     if (!script) {
         toastr.warning(t`Regex script '${scriptName}' not found.`);
         return '';
     }
 
+    const updatedScript = structuredClone(script);
     switch (action) {
         case 'enable':
-            script.disabled = false;
+            updatedScript.disabled = false;
             break;
         case 'disable':
-            script.disabled = true;
+            updatedScript.disabled = true;
             break;
         default:
-            script.disabled = !script.disabled;
+            updatedScript.disabled = !updatedScript.disabled;
             break;
     }
 
-    const scriptType = getScriptType(script);
-    const index = getScriptsByType(scriptType).indexOf(script);
+    const persistedId = script.id ? String(script.id) : null;
 
-    await saveRegexScript(script, index, scriptType);
-    if (script.disabled) {
+    try {
+        await saveRegexScript(updatedScript, index, scriptType, true, { target, existingId: persistedId });
+    } catch (error) {
+        console.error('[Regex] Failed to toggle regex script via slash command', {
+            scriptName,
+            scriptId: persistedId || updatedScript.id,
+            scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+            error,
+        });
+        toastr.error(t`Could not save regex script changes.`);
+        return '';
+    }
+    if (updatedScript.disabled) {
         !quiet && toastr.success(t`Regex script '${scriptName}' has been disabled.`);
     } else {
         !quiet && toastr.success(t`Regex script '${scriptName}' has been enabled.`);
     }
 
-    return script.scriptName || '';
+    return updatedScript.scriptName || '';
 }
 
 /**
  * Performs the import of the regex object.
  * @param {RegexScript} regexScript Input object
  * @param {SCRIPT_TYPES} scriptType The type of script to import as
+ * @param {{ target?: ReturnType<typeof captureRegexTarget> | null }} [options]
  */
-async function onRegexImportObjectChange(regexScript, scriptType) {
-    try {
-        if (!regexScript.scriptName) {
-            throw new Error('No script name provided.');
-        }
-
-        if (!Array.isArray(regexScript.placement)) {
-            regexScript.placement = [];
-            toastr.warning(t`Imported regex script has invalid "Affects" settings and was normalized. Please review it.`);
-        }
-
-        // Assign a new UUID
-        regexScript.id = uuidv4();
-
-        const array = getScriptsByType(scriptType);
-        array.push(regexScript);
-
-        switch (scriptType) {
-            case SCRIPT_TYPES.GLOBAL:
-                // will be handled by saveSettingsDebounced
-                break;
-            case SCRIPT_TYPES.SCOPED:
-                await saveScriptsByType(array, SCRIPT_TYPES.SCOPED);
-                break;
-            case SCRIPT_TYPES.PRESET:
-                await saveScriptsByType(array, SCRIPT_TYPES.PRESET);
-                break;
-            default:
-                break;
-        }
-
-        saveSettingsDebounced();
-        await loadRegexScripts();
-        toastr.success(t`Regex script "${regexScript.scriptName}" imported.`);
-    } catch (error) {
-        console.log(error);
+async function onRegexImportObjectChange(regexScript, scriptType, options = {}) {
+    if (!isRegexScriptRecord(regexScript) || !regexScript.scriptName) {
+        console.error('[Regex] Invalid regex object rejected during import', { regexScript });
         toastr.error(t`Invalid regex object.`);
-        return;
+        return false;
     }
+
+    const importedScript = structuredClone(regexScript);
+    let normalizedPlacement = false;
+    if (!Array.isArray(importedScript.placement)) {
+        importedScript.placement = [];
+        normalizedPlacement = true;
+    }
+
+    // Assign a new UUID
+    importedScript.id = uuidv4();
+    const target = options?.target || captureRegexTarget(scriptType);
+
+    try {
+        switch (scriptType) {
+            case SCRIPT_TYPES.GLOBAL: {
+                const nextGlobal = [...getScriptsByType(SCRIPT_TYPES.GLOBAL, { clone: true }), importedScript];
+                await saveScriptsByType(nextGlobal, SCRIPT_TYPES.GLOBAL);
+                break;
+            }
+            case SCRIPT_TYPES.SCOPED:
+                await updateScopedRegexScripts(currentScripts => [...currentScripts, importedScript], target);
+                break;
+            case SCRIPT_TYPES.PRESET: {
+                const nextPreset = [...getScriptsByType(SCRIPT_TYPES.PRESET, { target, clone: true }), importedScript];
+                await saveScriptsByType(nextPreset, SCRIPT_TYPES.PRESET, { target });
+                break;
+            }
+            default:
+                throw new Error(`Unsupported regex import target: ${scriptType}`);
+        }
+    } catch (error) {
+        console.error('[Regex] Failed to persist imported regex script', {
+            scriptName: importedScript.scriptName,
+            scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+            error,
+        });
+        toastr.error(t`Could not import regex script because saving failed.`);
+        await loadRegexScripts();
+        return false;
+    }
+
+    if (normalizedPlacement) {
+        toastr.warning(t`Imported regex script has invalid "Affects" settings and was normalized. Please review it.`);
+    }
+    saveSettingsDebounced();
+    await loadRegexScripts();
+    toastr.success(t`Regex script "${importedScript.scriptName}" imported.`);
+    return true;
 }
 
 /**
  * Performs the import of the regex file.
  * @param {File} file Input file
  * @param {SCRIPT_TYPES} scriptType The type of script to import as
+ * @param {{ target?: ReturnType<typeof captureRegexTarget> | null }} [options]
  */
-async function onRegexImportFileChange(file, scriptType) {
+async function onRegexImportFileChange(file, scriptType, options = {}) {
     if (!file) {
         toastr.error('No file provided.');
         return;
     }
 
+    let regexScripts;
     try {
-        const regexScripts = JSON.parse(await getFileText(file));
-        if (Array.isArray(regexScripts)) {
-            for (const regexScript of regexScripts) {
-                await onRegexImportObjectChange(regexScript, scriptType);
-            }
-        } else {
-            await onRegexImportObjectChange(regexScripts, scriptType);
-        }
+        regexScripts = JSON.parse(await getFileText(file));
     } catch (error) {
         console.log(error);
         toastr.error('Invalid JSON file.');
         return;
+    }
+
+    if (Array.isArray(regexScripts)) {
+        for (const regexScript of regexScripts) {
+            await onRegexImportObjectChange(regexScript, scriptType, options);
+        }
+    } else {
+        await onRegexImportObjectChange(regexScripts, scriptType, options);
     }
 }
 
@@ -2264,9 +2631,16 @@ async function onRegexImportFileChange(file, scriptType) {
  * @returns {SCRIPT_TYPES} The script type.
  */
 function getScriptType(script) {
+    if (!script || typeof script !== 'object') {
+        return SCRIPT_TYPE_UNKNOWN;
+    }
     for (const scriptType of Object.values(SCRIPT_TYPES)) {
         const scripts = getScriptsByType(scriptType);
-        if (scripts.some(s => s.id === script.id)) {
+        if (script.id) {
+            if (scripts.some(s => s?.id === script.id)) {
+                return scriptType;
+            }
+        } else if (scripts.some(s => !s?.id && s?.scriptName === script.scriptName && s?.findRegex === script.findRegex && s?.replaceString === script.replaceString)) {
             return scriptType;
         }
     }
@@ -2281,13 +2655,45 @@ function getEditableRegexScripts() {
     ];
 }
 
-function getSelectedScripts() {
-    const scripts = getEditableRegexScripts();
+function getSelectedScriptRefs() {
     const selector = '#regex_container .regex-script-label:has(.regex_bulk_checkbox:checked)';
-    const selectedIds = Array.from(document.querySelectorAll(selector))
-        .map(e => e.getAttribute('id'))
-        .filter(id => id);
-    return scripts.filter(script => selectedIds.includes(script.id));
+    const listsByType = new Map([
+        [SCRIPT_TYPES.GLOBAL, getScriptsByType(SCRIPT_TYPES.GLOBAL, { clone: true })],
+        [SCRIPT_TYPES.SCOPED, getScriptsByType(SCRIPT_TYPES.SCOPED, { clone: true })],
+        [SCRIPT_TYPES.PRESET, getScriptsByType(SCRIPT_TYPES.PRESET, { clone: true })],
+    ]);
+    const refs = [];
+    for (const el of document.querySelectorAll(selector)) {
+        const rawType = el.getAttribute('data-script-type');
+        const scriptType = rawType !== null ? Number(rawType) : SCRIPT_TYPE_UNKNOWN;
+        const rawIndex = el.getAttribute('data-script-index');
+        const index = rawIndex !== null ? Number(rawIndex) : -1;
+        const persistedId = el.getAttribute('data-persisted-id') || null;
+        const domId = el.getAttribute('id') || '';
+        const list = listsByType.get(scriptType);
+        if (!Array.isArray(list)) {
+            continue;
+        }
+        let resolvedIndex = persistedId ? list.findIndex(s => s?.id === persistedId) : -1;
+        if (resolvedIndex === -1 && Number.isInteger(index) && index >= 0 && index < list.length) {
+            resolvedIndex = index;
+        }
+        if (resolvedIndex === -1) {
+            continue;
+        }
+        refs.push({
+            script: list[resolvedIndex],
+            scriptType,
+            index: resolvedIndex,
+            persistedId: list[resolvedIndex]?.id ? String(list[resolvedIndex].id) : null,
+            domId,
+        });
+    }
+    return refs;
+}
+
+function getSelectedScripts() {
+    return getSelectedScriptRefs().map(ref => ref.script);
 }
 
 function purgeEmbeddedRegexScripts({ character }) {
@@ -2712,7 +3118,7 @@ async function checkPresetEmbeddedRegexScripts(event = {}) {
                     await presetManager.writePresetExtensionField({ name, path: 'regex_scripts', value: [] });
                 }
             }
-        } else if (getCurrentChatId() && scripts.filter(script => !script.disabled).length > 0) {
+        } else if (getCurrentChatId() && chatElement.children('.mes').length > 0 && scripts.filter(script => !script.disabled).length > 0) {
             notifyReloadCurrentChat(name);
         }
     }
@@ -2725,15 +3131,29 @@ async function onMainApiChanged({ apiId }) {
     if (!presetManager) {
         return;
     }
-    const presetName = presetManager.getSelectedPresetName();
-    const presetScripts = getScriptsByType(SCRIPT_TYPES.PRESET);
-    if (getCurrentChatId() &&
-        isPresetScriptsAllowed(apiId, presetName) &&
-        presetScripts.filter(script => !script.disabled).length > 0) {
-        notifyReloadCurrentChat(presetName);
-    }
-
+    // Preset regex scripts follow the active preset, not the active API. An API
+    // switch does not switch the preset, so the reload prompt must not be raised
+    // here. Actual preset switches are reported by PRESET_CHANGED.
     await loadRegexScripts();
+}
+
+function onCharacterRenamed(oldAvatar, newAvatar) {
+    const from = String(oldAvatar || '').trim();
+    const to = String(newAvatar || '').trim();
+    if (!from || !to || from === to) {
+        return;
+    }
+    const oldCheckKey = `AlertRegex_${from}`;
+    const checkKey = `AlertRegex_${to}`;
+    const value = accountStorage.getItem(oldCheckKey);
+    if (value) {
+        accountStorage.setItem(checkKey, value);
+        accountStorage.removeItem(oldCheckKey);
+    }
+    if (isScopedScriptsAllowed({ avatar: from })) {
+        disallowScopedScripts({ avatar: from });
+        allowScopedScripts({ avatar: to });
+    }
 }
 
 function onPresetRenamed({ apiId, oldName, newName }) {
@@ -2761,21 +3181,18 @@ function setupRegexSortable() {
     const sortableDatas = [
         {
             selector: '#saved_regex_scripts',
-            setter: scripts => saveScriptsByType(scripts, SCRIPT_TYPES.GLOBAL),
-            getter: () => getScriptsByType(SCRIPT_TYPES.GLOBAL),
+            scriptType: SCRIPT_TYPES.GLOBAL,
         },
         {
             selector: '#saved_scoped_scripts',
-            setter: scripts => saveScriptsByType(scripts, SCRIPT_TYPES.SCOPED),
-            getter: () => getScriptsByType(SCRIPT_TYPES.SCOPED),
+            scriptType: SCRIPT_TYPES.SCOPED,
         },
         {
             selector: '#saved_preset_scripts',
-            setter: scripts => saveScriptsByType(scripts, SCRIPT_TYPES.PRESET),
-            getter: () => getScriptsByType(SCRIPT_TYPES.PRESET),
+            scriptType: SCRIPT_TYPES.PRESET,
         },
     ];
-    for (const { selector, setter, getter } of sortableDatas) {
+    for (const { selector, scriptType } of sortableDatas) {
         const $el = $(selector);
         // @ts-ignore
         if ($el.sortable('instance') !== undefined) {
@@ -2799,22 +3216,57 @@ function setupRegexSortable() {
                 styleRegexDragPlaceholder(ui);
             },
             stop: async function () {
-                const oldScripts = getter();
-                const newScripts = [];
-                $(selector).children().each(function () {
-                    const id = $(this).attr('id');
-                    const existingScript = oldScripts.find((e) => e.id === id);
-                    if (existingScript) {
-                        newScripts.push(existingScript);
+                const target = captureRegexTarget(scriptType);
+                const orderedRefs = $(selector).children().map(function () {
+                    const $child = $(this);
+                    const persistedId = $child.attr('data-persisted-id') || null;
+                    const rawIndex = $child.attr('data-script-index');
+                    const index = rawIndex !== undefined ? Number(rawIndex) : -1;
+                    return { persistedId, index };
+                }).get();
+                const reorderList = (sourceScripts) => {
+                    const consumedIndices = new Set();
+                    const next = [];
+                    for (const ref of orderedRefs) {
+                        let matchedIdx = ref.persistedId
+                            ? sourceScripts.findIndex((script, idx) => !consumedIndices.has(idx) && script?.id === ref.persistedId)
+                            : -1;
+                        if (matchedIdx === -1 && Number.isInteger(ref.index) && ref.index >= 0 && ref.index < sourceScripts.length && !consumedIndices.has(ref.index)) {
+                            matchedIdx = ref.index;
+                        }
+                        if (matchedIdx !== -1) {
+                            consumedIndices.add(matchedIdx);
+                            next.push(sourceScripts[matchedIdx]);
+                        }
                     }
-                });
+                    for (let idx = 0; idx < sourceScripts.length; idx++) {
+                        if (!consumedIndices.has(idx)) {
+                            next.push(sourceScripts[idx]);
+                        }
+                    }
+                    return next;
+                };
 
-                await setter(newScripts);
-                saveSettingsDebounced();
-
-                console.debug(`Regex scripts in ${selector} reordered`);
-                await requestRegexChatReload();
-                await loadRegexScripts();
+                try {
+                    if (scriptType === SCRIPT_TYPES.SCOPED) {
+                        await updateScopedRegexScripts(reorderList, target);
+                    } else {
+                        const oldScripts = getScriptsByType(scriptType, { target, clone: true });
+                        await saveScriptsByType(reorderList(oldScripts), scriptType, { target });
+                    }
+                    saveSettingsDebounced();
+                    console.debug(`Regex scripts in ${selector} reordered`);
+                    await requestRegexChatReload();
+                    await loadRegexScripts();
+                } catch (error) {
+                    console.error('[Regex] Failed to save reordered regex scripts', {
+                        selector,
+                        scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                        error,
+                    });
+                    toastr.error(t`Could not save regex script order.`);
+                    await loadRegexScripts();
+                }
             },
         });
 
@@ -2911,17 +3363,33 @@ export async function init() {
         onRegexEditorOpenClick(false, SCRIPT_TYPES.PRESET);
     });
     $('#import_regex_file').on('change', async function () {
-        let target = SCRIPT_TYPES.GLOBAL;
+        let targetType = SCRIPT_TYPES.GLOBAL;
         const template = $(await renderExtensionTemplateAsync('regex', 'importTarget'));
-        template.find('#regex_import_target_global').on('input', () => (target = SCRIPT_TYPES.GLOBAL));
-        template.find('#regex_import_target_scoped').on('input', () => (target = SCRIPT_TYPES.SCOPED));
-        template.find('#regex_import_target_preset').on('input', () => (target = SCRIPT_TYPES.PRESET));
+        template.find('#regex_import_target_global').on('input', () => (targetType = SCRIPT_TYPES.GLOBAL));
+        template.find('#regex_import_target_scoped').on('input', () => (targetType = SCRIPT_TYPES.SCOPED));
+        template.find('#regex_import_target_preset').on('input', () => (targetType = SCRIPT_TYPES.PRESET));
 
-        await callGenericPopup(template, POPUP_TYPE.TEXT);
-
+        const confirmed = await callGenericPopup(template, POPUP_TYPE.TEXT);
         const inputElement = this instanceof HTMLInputElement && this;
+        if (!confirmed || !inputElement) {
+            if (inputElement) inputElement.value = '';
+            return;
+        }
+        if (targetType === SCRIPT_TYPES.SCOPED) {
+            if (this_chid === undefined) {
+                toastr.error(t`No character selected.`);
+                inputElement.value = '';
+                return;
+            }
+            if (selected_group) {
+                toastr.error(t`Cannot edit scoped scripts in group chats.`);
+                inputElement.value = '';
+                return;
+            }
+        }
+        const capturedTarget = captureRegexTarget(targetType);
         for (const file of inputElement.files) {
-            await onRegexImportFileChange(file, target);
+            await onRegexImportFileChange(file, targetType, { target: capturedTarget });
         }
         inputElement.value = '';
     });
@@ -2951,34 +3419,108 @@ export async function init() {
         await bulkToggleRegexScripts(false);
     });
 
+    function restoreBulkSelection(selectedItems) {
+        if (!Array.isArray(selectedItems) || selectedItems.length === 0) {
+            return;
+        }
+        const idSet = new Set(selectedItems.filter(item => typeof item === 'string'));
+        const refItems = selectedItems.filter(item => item && typeof item === 'object');
+        $('#regex_container .regex-script-label').each(function () {
+            const $el = $(this);
+            const id = $el.attr('id');
+            const persistedId = $el.attr('data-persisted-id') || '';
+            const scriptType = Number($el.attr('data-script-type'));
+            const scriptIndex = Number($el.attr('data-script-index'));
+            const matchedByString = Boolean(id && idSet.has(id));
+            const matchedByRef = refItems.some(ref =>
+                ref.scriptType === scriptType
+                && (ref.persistedId ? persistedId === ref.persistedId : (!persistedId && scriptIndex === ref.index)),
+            );
+            if (matchedByString || matchedByRef) {
+                $el.find('.regex_bulk_checkbox').prop('checked', true);
+            }
+        });
+        setMoveButtonsVisibility();
+        const checkboxes = $('#regex_container .regex_bulk_checkbox');
+        const allAreChecked = checkboxes.length > 0 && checkboxes.length === checkboxes.filter(':checked').length;
+        setToggleAllIcon(allAreChecked);
+    }
+
     /**
      * Bulk enable or disable regex scripts
      * @param {boolean} newState New state to set (true = enable, false = disable)
      * @returns {Promise<void>}
      */
     async function bulkToggleRegexScripts(newState) {
-        const scripts = getSelectedScripts().filter(script => script.disabled === newState);
-        if (scripts.length === 0) {
+        const refs = getSelectedScriptRefs().filter(ref => ref.script.disabled === newState);
+        if (refs.length === 0) {
             toastr.warning(newState
                 ? t`No regex scripts selected for enabling.`
                 : t`No regex scripts selected for disabling.`,
             );
             return;
         }
-        const scriptTypesToSave = new Set();
-        for (const script of scripts) {
-            const scriptType = getScriptType(script);
-            scriptTypesToSave.add(scriptType);
-            script.disabled = !newState;
-        }
-        for (const scriptType of scriptTypesToSave) {
-            const scriptsOfType = getScriptsByType(scriptType);
-            await saveScriptsByType(scriptsOfType, scriptType);
+        const refsByType = new Map();
+        const targetsByType = new Map();
+        for (const ref of refs) {
+            if (ref.scriptType === SCRIPT_TYPE_UNKNOWN) {
+                continue;
+            }
+            if (!refsByType.has(ref.scriptType)) {
+                refsByType.set(ref.scriptType, []);
+                targetsByType.set(ref.scriptType, captureRegexTarget(ref.scriptType));
+            }
+            refsByType.get(ref.scriptType).push(ref);
         }
 
-        saveSettingsDebounced();
+        const matchesRefSet = (script, idx, scopeRefs) => scopeRefs.some(ref =>
+            (ref.persistedId ? script?.id === ref.persistedId : idx === ref.index),
+        );
+
+        let anySucceeded = false;
+        const failedIds = [];
+        for (const [scriptType, scopeRefs] of refsByType.entries()) {
+            const target = targetsByType.get(scriptType);
+            try {
+                if (scriptType === SCRIPT_TYPES.SCOPED) {
+                    await updateScopedRegexScripts((currentScripts) =>
+                        currentScripts.map((script, idx) => matchesRefSet(script, idx, scopeRefs) ? { ...script, disabled: !newState } : script),
+                    target);
+                } else {
+                    const nextScripts = getScriptsByType(scriptType, { target, clone: true })
+                        .map((script, idx) => matchesRefSet(script, idx, scopeRefs) ? { ...script, disabled: !newState } : script);
+                    await saveScriptsByType(nextScripts, scriptType, { target });
+                }
+                anySucceeded = true;
+            } catch (error) {
+                failedIds.push(...scopeRefs.map(ref => ({
+                    scriptType: ref.scriptType,
+                    persistedId: ref.persistedId || null,
+                    index: ref.index,
+                })));
+                console.error('[Regex] Bulk toggle failed for script scope', {
+                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                    count: scopeRefs.length,
+                    error,
+                });
+            }
+        }
+
+        if (failedIds.length > 0) {
+            toastr.error(anySucceeded
+                ? t`Some regex script changes could not be saved.`
+                : t`Could not save regex script changes.`);
+        }
+        if (anySucceeded) {
+            saveSettingsDebounced();
+        }
         await loadRegexScripts();
-        await requestRegexChatReload();
+        if (failedIds.length > 0) {
+            restoreBulkSelection(failedIds);
+        }
+        if (anySucceeded) {
+            await requestRegexChatReload();
+        }
     }
 
     /**
@@ -2986,18 +3528,71 @@ export async function init() {
      * @param {SCRIPT_TYPES} toType destination type
      */
     async function bulkMoveRegexScript(toType) {
-        const scripts = getSelectedScripts();
-        if (scripts.length === 0) {
+        const refs = getSelectedScriptRefs();
+        if (refs.length === 0) {
             toastr.warning(t`No regex scripts selected for moving.`);
             return;
         }
-        for (const script of scripts) {
-            await moveRegexScript(script, toType, getScriptType(script), false);
+        const toTarget = captureRegexTarget(toType);
+        const fromTargetsByType = new Map();
+        const movesByType = new Map();
+        for (const ref of refs) {
+            if (ref.scriptType === SCRIPT_TYPE_UNKNOWN || ref.scriptType === toType) {
+                continue;
+            }
+            if (!fromTargetsByType.has(ref.scriptType)) {
+                fromTargetsByType.set(ref.scriptType, captureRegexTarget(ref.scriptType));
+                movesByType.set(ref.scriptType, []);
+            }
+            movesByType.get(ref.scriptType).push({
+                script: ref.script,
+                fromType: ref.scriptType,
+                fromTarget: fromTargetsByType.get(ref.scriptType),
+                sourceIndex: ref.index,
+                sourcePersistedId: ref.persistedId,
+            });
         }
 
-        saveSettingsDebounced();
+        // Preserve source scope grouping and ascending index order so destination
+        // execution priority matches the selection order, while adjusting source
+        // indices for prior removals within each scope when deleting scripts
+        // without persisted IDs.
+        const moves = [];
+        for (const scopeMoves of movesByType.values()) {
+            scopeMoves.sort((a, b) => a.sourceIndex - b.sourceIndex);
+            moves.push(...scopeMoves);
+        }
+
+        let anyChanged = false;
+        const removedSourceIndexesByType = new Map();
+        for (const { script, fromType, fromTarget, sourceIndex, sourcePersistedId } of moves) {
+            const removedIndexes = removedSourceIndexesByType.get(fromType) || [];
+            const removedBefore = sourceIndex >= 0
+                ? removedIndexes.filter(idx => idx < sourceIndex).length
+                : 0;
+            const adjustedSourceIndex = sourceIndex >= 0 ? sourceIndex - removedBefore : -1;
+            const outcome = await moveRegexScript(script, toType, fromType, false, {
+                fromTarget,
+                toTarget,
+                sourceIndex: adjustedSourceIndex,
+                sourcePersistedId,
+            });
+            if (outcome?.ok && outcome?.sourceRemoved && sourceIndex >= 0) {
+                removedIndexes.push(sourceIndex);
+                removedSourceIndexesByType.set(fromType, removedIndexes);
+            }
+            if (outcome?.ok || outcome?.partial) {
+                anyChanged = true;
+            }
+        }
+
+        if (anyChanged) {
+            saveSettingsDebounced();
+        }
         await loadRegexScripts();
-        await requestRegexChatReload();
+        if (anyChanged) {
+            await requestRegexChatReload();
+        }
     }
 
     $('#bulk_regex_move_to_global').on('click', async () => {
@@ -3033,8 +3628,8 @@ export async function init() {
     });
 
     $('#bulk_delete_regex').on('click', async function () {
-        const scripts = getSelectedScripts();
-        if (scripts.length === 0) {
+        const refs = getSelectedScriptRefs();
+        if (refs.length === 0) {
             toastr.warning(t`No regex scripts selected for deletion.`);
             return;
         }
@@ -3042,12 +3637,72 @@ export async function init() {
         if (!confirm) {
             return;
         }
-        for (const script of scripts) {
-            await deleteRegexScript(script.id, getScriptType(script), false);
+        const refsByType = new Map();
+        const targetsByType = new Map();
+        for (const ref of refs) {
+            if (ref.scriptType === SCRIPT_TYPE_UNKNOWN) {
+                continue;
+            }
+            if (!refsByType.has(ref.scriptType)) {
+                refsByType.set(ref.scriptType, []);
+                targetsByType.set(ref.scriptType, captureRegexTarget(ref.scriptType));
+            }
+            refsByType.get(ref.scriptType).push(ref);
         }
-        saveSettingsDebounced();
+
+        const shouldDeleteScript = (script, idx, scopeRefs) => scopeRefs.some(ref =>
+            (ref.persistedId ? script?.id === ref.persistedId : idx === ref.index),
+        );
+
+        let anySucceeded = false;
+        let anyFailed = false;
+        for (const [scriptType, scopeRefs] of refsByType.entries()) {
+            const target = targetsByType.get(scriptType);
+            try {
+                if (scriptType === SCRIPT_TYPES.SCOPED) {
+                    const result = await updateScopedRegexScripts((currentScripts) => {
+                        const next = currentScripts.filter((script, idx) => !shouldDeleteScript(script, idx, scopeRefs));
+                        return next.length === currentScripts.length ? null : next;
+                    }, target);
+                    if (result.changed) {
+                        for (const ref of scopeRefs) {
+                            if (ref.persistedId) resetRegexScriptState(ref.persistedId);
+                        }
+                        anySucceeded = true;
+                    }
+                } else {
+                    const current = getScriptsByType(scriptType, { target, clone: true });
+                    const next = current.filter((script, idx) => !shouldDeleteScript(script, idx, scopeRefs));
+                    if (next.length !== current.length) {
+                        await saveScriptsByType(next, scriptType, { target });
+                        for (const ref of scopeRefs) {
+                            if (ref.persistedId) resetRegexScriptState(ref.persistedId);
+                        }
+                        anySucceeded = true;
+                    }
+                }
+            } catch (error) {
+                anyFailed = true;
+                console.error('[Regex] Bulk delete failed for script scope', {
+                    scriptType: REGEX_SCRIPT_TYPE_LABELS[scriptType] || String(scriptType),
+                    count: scopeRefs.length,
+                    error,
+                });
+            }
+        }
+
+        if (anyFailed) {
+            toastr.error(anySucceeded
+                ? t`Some regex script changes could not be saved.`
+                : t`Could not delete regex script.`);
+        }
+        if (anySucceeded) {
+            saveSettingsDebounced();
+        }
         await loadRegexScripts();
-        await requestRegexChatReload();
+        if (anySucceeded) {
+            await requestRegexChatReload();
+        }
     });
 
     $('#bulk_export_regex').on('click', async function () {
@@ -3153,6 +3808,140 @@ export async function init() {
         // Re-render the chat so the script that was auto-paused applies to the
         // current message right away instead of only on the next generation.
         void requestRegexChatReload();
+    });
+    window.addEventListener(REGEX_AI_FIX_SCRIPT_EVENT, async (event) => {
+        const detail = event?.detail || {};
+        const id = String(detail.id || '').trim();
+        if (!id) return;
+        const mountContainer = detail.mountContainer instanceof HTMLElement ? detail.mountContainer : null;
+        const footerContainer = detail.footerContainer instanceof HTMLElement ? detail.footerContainer : null;
+        const onMountError = typeof detail.onMountError === 'function' ? detail.onMountError : null;
+        const reportMountFailure = (message) => {
+            if (onMountError) {
+                onMountError(message);
+            } else if (mountContainer) {
+                renderRegexAiFixErrorState(mountContainer, message);
+            }
+            if (typeof toastr !== 'undefined') {
+                toastr.error(message);
+            }
+        };
+        detail.markHandled?.();
+        try {
+            const located = locateRegexScriptById(id);
+            if (!located) {
+                reportMountFailure(t`Regex script not found.`);
+                return;
+            }
+            const sample = typeof detail.sample === 'string' ? detail.sample : (getRegexScriptStats(id)?.lastSample || '');
+            const eventStats = detail.stats || getRegexScriptStats(id) || null;
+            const getHostPopup = () => (typeof detail.getPopup === 'function' ? detail.getPopup() : null) || detail.popup || null;
+            const registerCleanup = typeof detail.registerCleanup === 'function' ? detail.registerCleanup : null;
+
+            const buildPersistAfterWrite = (patchScriptType) => async ({ updatedScript }) => {
+                if (patchScriptType !== SCRIPT_TYPES.GLOBAL) {
+                    saveSettingsDebounced();
+                }
+                if (updatedScript) {
+                    showRegexScriptContentWarnings(updatedScript);
+                }
+                await loadRegexScripts();
+                const debuggerPopup = $('#regex_debugger_popup');
+                if (debuggerPopup.length) {
+                    populateDebuggerRuleList(debuggerPopup.parent());
+                }
+                await requestRegexChatReload();
+            };
+
+            if (mountContainer) {
+                const handle = mountRegexAiFixPanel({
+                    container: mountContainer,
+                    footerContainer,
+                    mode: 'popup',
+                    getScript: () => locateRegexScriptById(id)?.script || located.script,
+                    scriptType: located.scriptType,
+                    target: located.target,
+                    readOnly: located.readOnly,
+                    runtimeOwner: located.runtimeOwner,
+                    triggerSample: sample,
+                    stats: eventStats,
+                    autoStart: true,
+                    applyPatchFn: (params) => applyRegexScriptPatch({
+                        ...params,
+                        deps: {
+                            persistGlobal: () => saveSettingsNow(),
+                            onAfterWrite: buildPersistAfterWrite(params.scriptType),
+                        },
+                    }),
+                    onApplySaved: async ({ backupScript }) => {
+                        if (typeof toastr !== 'undefined') {
+                            const message = backupScript?.scriptName
+                                ? t`Regex fixed, saved, and chat reloaded. Disabled backup "${backupScript.scriptName}" created.`
+                                : t`Regex fixed, saved, and chat reloaded.`;
+                            toastr.success(message);
+                        }
+                        await getHostPopup()?.complete?.(POPUP_RESULT.AFFIRMATIVE);
+                    },
+                    onFillEditor: located.readOnly
+                        ? null
+                        : async (candidate) => {
+                            const hostPopup = getHostPopup();
+                            if (hostPopup?.complete) {
+                                await hostPopup.complete(POPUP_RESULT.CANCELLED);
+                            }
+                            await onRegexEditorOpenClick(id, located.scriptType, { draftOverride: candidate });
+                        },
+                });
+                registerCleanup?.(() => handle.destroy());
+                return;
+            }
+
+            if (!located.readOnly) {
+                await onRegexEditorOpenClick(id, located.scriptType, { openAiFix: true });
+                return;
+            }
+            const fallbackHost = document.createElement('div');
+            const fallbackFooterHost = document.createElement('div');
+            fallbackFooterHost.className = 'regex-ai-fix__popup-footer-host';
+            let fallbackHandle = null;
+            await callGenericPopup(fallbackHost, POPUP_TYPE.TEXT, '', {
+                okButton: t`Close`,
+                cancelButton: false,
+                wider: true,
+                allowVerticalScrolling: true,
+                onOpen: (popup) => {
+                    popup?.dlg?.classList.add('regex-ai-fix-dialog--expanded', 'regex-ai-fix-dialog--unified-footer');
+                    const okBtn = popup?.okButton || popup?.buttonControls?.querySelector('.popup-button-ok');
+                    if (okBtn instanceof HTMLElement) {
+                        okBtn.classList.remove('menu_button_default');
+                        okBtn.classList.add('regex-ai-fix__popup-close-btn');
+                    }
+                    if (popup?.buttonControls && fallbackFooterHost.parentElement !== popup.buttonControls) {
+                        popup.buttonControls.prepend(fallbackFooterHost);
+                    }
+                    fallbackHandle = mountRegexAiFixPanel({
+                        container: fallbackHost,
+                        footerContainer: fallbackFooterHost,
+                        mode: 'popup',
+                        getScript: () => located.script,
+                        scriptType: located.scriptType,
+                        readOnly: true,
+                        runtimeOwner: located.runtimeOwner,
+                        triggerSample: sample,
+                        stats: eventStats,
+                        autoStart: true,
+                    });
+                },
+                onClose: () => {
+                    fallbackHandle?.destroy?.();
+                    fallbackHandle = null;
+                    fallbackFooterHost.remove();
+                },
+            });
+        } catch (error) {
+            console.error('[Regex] Failed to mount AI fixer for slow script', { id, error });
+            reportMountFailure(t`AI diagnosis failed: ${extractErrorMessage(error)}`);
+        }
     });
 
     await refreshRegexEditorUi();
@@ -3328,6 +4117,7 @@ export async function init() {
     eventSource.on(event_types.MAIN_API_CHANGED, onMainApiChanged);
     eventSource.on(event_types.CHAT_CHANGED, checkCharEmbeddedRegexScripts);
     eventSource.on(event_types.CHARACTER_DELETED, purgeEmbeddedRegexScripts);
+    eventSource.on(event_types.CHARACTER_RENAMED, onCharacterRenamed);
     eventSource.on(event_types.PRESET_RENAMED_BEFORE, onPresetRenamed);
     eventSource.on(event_types.PRESET_CHANGED, checkPresetEmbeddedRegexScripts);
     eventSource.on(event_types.PRESET_DELETED, purgePresetEmbeddedRegexScripts);

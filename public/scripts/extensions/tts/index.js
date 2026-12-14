@@ -1,5 +1,5 @@
 import { cancelTtsPlay, eventSource, event_types, getCurrentChatId, isStreamingEnabled, name2, saveSettingsDebounced, substituteParams } from '../../../script.js';
-import { ModuleWorkerWrapper, extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
+import { ModuleWorkerWrapper, extension_settings, getContext } from '../../extensions.js';
 import { delay, escapeRegex, getBase64Async, getStringHash, onlyUnique, regexFromString } from '../../utils.js';
 import { accountStorage } from '../../util/AccountStorage.js';
 import { EdgeTtsProvider } from './edge.js';
@@ -38,8 +38,15 @@ import { ElectronHubTtsProvider } from './electronhub.js';
 import { ChutesTtsProvider } from './chutes.js';
 import { VolcengineTtsProvider } from './volcengine.js';
 import { applyLocale, t, translate } from '/scripts/i18n.js';
-import { renderTtsAttributionSelectors, loadAttributionMap, readAttributionFor, parseAndCacheAttribution, decorateMessageWithPlayButtons, ensureNpcVoiceMapEntries } from './npc-attribution.js';
+import { loadAttributionMap, readAttributionFor, parseAndCacheAttribution, decorateMessageWithPlayButtons, ensureNpcVoiceMapEntries } from './npc-attribution.js';
 import { extractQuoteSegments, attachQuoteIndices } from './quote-segments.js';
+import {
+    DEFAULT_VOICE_MARKER,
+    DISABLED_VOICE_MARKER,
+    SYSTEM_VOICE_ALIASES,
+    defaultSettings,
+} from './defaults.js';
+import { createTtsSettingsUi } from './settings-ui.js';
 
 const UPDATE_INTERVAL = 1000;
 const wrapper = new ModuleWorkerWrapper(moduleWorker);
@@ -52,10 +59,6 @@ let lastMessageHash = null;
 let periodicMessageGenerationTimer = null;
 let lastPositionOfParagraphEnd = -1;
 let currentInitVoiceMapPromise = null;
-
-const DEFAULT_VOICE_MARKER = '[Default Voice]';
-const DISABLED_VOICE_MARKER = 'disabled';
-const SYSTEM_VOICE_ALIASES = new Set(['Luker System', 'SillyTavern System']);
 
 export function isSystemVoiceAlias(name) {
     return SYSTEM_VOICE_ALIASES.has(name);
@@ -119,7 +122,7 @@ export function registerTtsProvider(name, provider) {
     }
     ttsProviders[name] = provider;
     console.info(`Registered TTS provider: ${name}`);
-    $('#tts_provider').append($('<option />').val(name).text(name));
+    settingsUi?.refresh();
 
     // Load if it was previously selected
     if (extension_settings.tts.currentProvider === name) {
@@ -916,60 +919,14 @@ function loadSettings() {
     if (extension_settings.tts.currentProvider === 'Coqui') {
         extension_settings.tts.currentProvider = 'System';
     }
-    $('#tts_provider').val(extension_settings.tts.currentProvider);
-    $('#tts_enabled').prop(
-        'checked',
-        extension_settings.tts.enabled,
-    );
-    $('#tts_narrate_dialogues').prop('checked', extension_settings.tts.narrate_dialogues_only);
-    $('#tts_narrate_quoted').prop('checked', extension_settings.tts.narrate_quoted_only);
-    $('#tts_auto_generation').prop('checked', extension_settings.tts.auto_generation);
-    $('#tts_periodic_auto_generation').prop('checked', extension_settings.tts.periodic_auto_generation);
-    $('#tts_narrate_by_paragraphs').prop('checked', extension_settings.tts.narrate_by_paragraphs);
-    $('#tts_narrate_translated_only').prop('checked', extension_settings.tts.narrate_translated_only);
-    $('#tts_narrate_user').prop('checked', extension_settings.tts.narrate_user);
-    $('#tts_pass_asterisks').prop('checked', extension_settings.tts.pass_asterisks);
-    $('#tts_skip_codeblocks').prop('checked', extension_settings.tts.skip_codeblocks);
-    $('#tts_skip_tags').prop('checked', extension_settings.tts.skip_tags);
-    $('#tts_multi_voice_enabled').prop('checked', extension_settings.tts.multi_voice_enabled);
-    $('#tts_apply_regex').prop('checked', extension_settings.tts.apply_regex);
-    $('#tts_regex_pattern').val(extension_settings.tts.regex_pattern);
-    $('#tts_regex_block').toggle(extension_settings.tts.apply_regex);
-    updateRegexPatternWarning();
-    $('#playback_rate').val(extension_settings.tts.playback_rate);
-    $('#playback_rate_counter').val(Number(extension_settings.tts.playback_rate).toFixed(2));
-    $('#playback_rate_block').toggle(extension_settings.tts.currentProvider !== 'System');
-
-    $('#tts_npc_attribution_enabled').prop('checked', extension_settings.tts.npcAttributionEnabled);
-    $('#tts_npc_attribution_retry_max').val(extension_settings.tts.npcAttributionRetryMax);
-    renderTtsAttributionSelectors(getContext());
-
+    delete extension_settings.tts.ttsEnabled;
     $('body').toggleClass('tts', extension_settings.tts.enabled);
 }
 
-const defaultSettings = {
-    voiceMap: '',
-    ttsEnabled: false,
-    currentProvider: 'ElevenLabs',
-    auto_generation: true,
-    narrate_user: false,
-    playback_rate: 1,
-    multi_voice_enabled: false,
-    apply_regex: false,
-    regex_pattern: '',
-    npcAttributionEnabled: false,
-    npcAttributionApiPresetName: '',
-    npcAttributionPresetName: '',
-    npcAttributionRetryMax: 2,
-};
+let settingsUi = null;
 
 function setTtsStatus(status, success) {
-    $('#tts_status').text(status);
-    if (success) {
-        $('#tts_status').removeAttr('style');
-    } else {
-        $('#tts_status').css('color', 'red');
-    }
+    settingsUi?.setStatus(String(status ?? ''), success);
 }
 
 function onRefreshClick() {
@@ -990,110 +947,20 @@ function onRefreshClick() {
     });
 }
 
-function onEnableClick() {
-    extension_settings.tts.enabled = $('#tts_enabled').is(
-        ':checked',
-    );
+function onEnabledChange() {
     updateUiAudioPlayState();
-    saveSettingsDebounced();
     $('body').toggleClass('tts', extension_settings.tts.enabled);
 }
 
-
-function onAutoGenerationClick() {
-    extension_settings.tts.auto_generation = !!$('#tts_auto_generation').prop('checked');
-    saveSettingsDebounced();
-}
-
-
-function onPeriodicAutoGenerationClick() {
-    extension_settings.tts.periodic_auto_generation = !!$('#tts_periodic_auto_generation').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNarrateByParagraphsClick() {
-    extension_settings.tts.narrate_by_paragraphs = !!$('#tts_narrate_by_paragraphs').prop('checked');
-    saveSettingsDebounced();
-}
-
-
-function onNarrateDialoguesClick() {
-    extension_settings.tts.narrate_dialogues_only = !!$('#tts_narrate_dialogues').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNarrateUserClick() {
-    extension_settings.tts.narrate_user = !!$('#tts_narrate_user').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNarrateQuotedClick() {
-    extension_settings.tts.narrate_quoted_only = !!$('#tts_narrate_quoted').prop('checked');
-    saveSettingsDebounced();
-}
-
-
-function onNarrateTranslatedOnlyClick() {
-    extension_settings.tts.narrate_translated_only = !!$('#tts_narrate_translated_only').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onSkipCodeblocksClick() {
-    extension_settings.tts.skip_codeblocks = !!$('#tts_skip_codeblocks').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onSkipTagsClick() {
-    extension_settings.tts.skip_tags = !!$('#tts_skip_tags').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onPassAsterisksClick() {
-    extension_settings.tts.pass_asterisks = !!$('#tts_pass_asterisks').prop('checked');
-    saveSettingsDebounced();
-    console.log('setting pass asterisks', extension_settings.tts.pass_asterisks);
-}
-
-function onMultiVoiceClick() {
-    extension_settings.tts.multi_voice_enabled = !!$('#tts_multi_voice_enabled').prop('checked');
-    saveSettingsDebounced();
-    // Reinitialize voice map to show/hide voices
-    initVoiceMap();
-}
-
-function onApplyRegexChange() {
-    extension_settings.tts.apply_regex = !!$('#tts_apply_regex').prop('checked');
-    saveSettingsDebounced();
-    $('#tts_regex_block').toggle(extension_settings.tts.apply_regex);
-    updateRegexPatternWarning();
-}
-
-function onRegexPatternChange() {
-    extension_settings.tts.regex_pattern = $('#tts_regex_pattern').val().toString();
-    saveSettingsDebounced();
-    updateRegexPatternWarning();
-}
-
-function onNpcAttributionEnabledClick() {
-    extension_settings.tts.npcAttributionEnabled = !!$('#tts_npc_attribution_enabled').prop('checked');
-    saveSettingsDebounced();
-}
-
-function onNpcAttributionApiPresetChange() {
-    extension_settings.tts.npcAttributionApiPresetName = String($('#tts_npc_attribution_api_preset').val() || '').trim();
-    saveSettingsDebounced();
-}
-
-function onNpcAttributionPresetChange() {
-    extension_settings.tts.npcAttributionPresetName = String($('#tts_npc_attribution_preset').val() || '').trim();
-    saveSettingsDebounced();
-}
-
-function onNpcAttributionRetryMaxChange() {
-    const clamped = Math.max(0, Math.floor(Number($('#tts_npc_attribution_retry_max').val()) || 0));
-    extension_settings.tts.npcAttributionRetryMax = clamped;
-    $('#tts_npc_attribution_retry_max').val(clamped);
-    saveSettingsDebounced();
+/**
+ * Sets one narration option (used by providers that need specific text
+ * handling, e.g. AllTalk's narrator). Goes through the settings store.
+ * @param {string} key
+ * @param {boolean} value
+ */
+export function setTtsNarrationOption(key, value) {
+    if (settingsUi) settingsUi.store.set(key, value);
+    else extension_settings.tts[key] = Boolean(value);
 }
 
 /**
@@ -1263,23 +1130,6 @@ async function onVoicemapManageClick() {
     await openVoiceMapPopup();
 }
 
-function updateRegexPatternWarning() {
-    const warning = $('#tts_regex_warning');
-    if (!extension_settings.tts.apply_regex) {
-        warning.hide();
-        return;
-    }
-
-    const pattern = extension_settings.tts.regex_pattern;
-    if (!pattern) {
-        warning.hide();
-        return;
-    }
-
-    const regex = regexFromString(pattern);
-    warning.toggle(!regex);
-}
-
 //##############//
 // TTS Provider //
 //##############//
@@ -1305,16 +1155,14 @@ async function loadTtsProvider(provider) {
     }
     await ttsProvider.loadSettings(extension_settings.tts[ttsProviderName]);
     await initVoiceMap();
+    settingsUi?.refresh();
 }
 
-function onTtsProviderChange() {
+function onTtsProviderChange(provider) {
     if (typeof ttsProvider?.dispose === 'function') {
         ttsProvider.dispose();
     }
-    const ttsProviderSelection = $('#tts_provider').val();
-    extension_settings.tts.currentProvider = ttsProviderSelection;
-    $('#playback_rate_block').toggle(extension_settings.tts.currentProvider !== 'System');
-    loadTtsProvider(ttsProviderSelection);
+    loadTtsProvider(provider);
 }
 
 // Ensure that TTS provider settings are saved to extension settings.
@@ -1561,7 +1409,7 @@ export function getCharacters(unrestricted) {
         for (let member of group.members) {
             const character = context.characters.find(char => char.avatar == member);
             if (character) {
-                characters.push(character.name);
+                characters.push(character?.data?.name ?? character.name);
             }
         }
     }
@@ -1626,7 +1474,7 @@ export function isNpcVoiceMapKey(key) {
         for (const member of group?.members ?? []) {
             const character = (context.characters ?? []).find(char => char.avatar == member);
             if (character) {
-                participants.push(character.name);
+                participants.push(character?.data?.name ?? character.name);
             }
         }
     }
@@ -1770,7 +1618,7 @@ async function initVoiceMapInternal(unrestricted) {
     // only drives the status indicator; it used to gate this build when
     // the panel rendered voice selects inline, but those now live in the
     // popup (see openVoiceMapPopup).
-    const enabled = $('#tts_enabled').is(':checked');
+    const enabled = Boolean(extension_settings.tts.enabled);
     if (enabled) {
         // Keep errors inside extension UI rather than toastr. Toastr errors for TTS are annoying.
         try {
@@ -1842,48 +1690,22 @@ export function enqueueSegmentPlayback(name, segmentText, message, messageId) {
 }
 
 export async function init() {
-    async function addExtensionControls() {
-        const settingsHtml = $(await renderExtensionTemplateAsync('tts', 'settings'));
-        $('#tts_container').append(settingsHtml);
-        $('#tts_refresh').on('click', onRefreshClick);
-        $('#tts_enabled').on('click', onEnableClick);
-        $('#tts_narrate_dialogues').on('click', onNarrateDialoguesClick);
-        $('#tts_narrate_quoted').on('click', onNarrateQuotedClick);
-        $('#tts_narrate_translated_only').on('click', onNarrateTranslatedOnlyClick);
-        $('#tts_skip_codeblocks').on('click', onSkipCodeblocksClick);
-        $('#tts_skip_tags').on('click', onSkipTagsClick);
-        $('#tts_pass_asterisks').on('click', onPassAsterisksClick);
-        $('#tts_auto_generation').on('click', onAutoGenerationClick);
-        $('#tts_periodic_auto_generation').on('click', onPeriodicAutoGenerationClick);
-        $('#tts_narrate_by_paragraphs').on('click', onNarrateByParagraphsClick);
-        $('#tts_narrate_user').on('click', onNarrateUserClick);
-        $('#tts_multi_voice_enabled').on('click', onMultiVoiceClick);
-        $('#tts_apply_regex').on('change', onApplyRegexChange);
-        $('#tts_regex_pattern').on('input', onRegexPatternChange);
-        $('#tts_npc_attribution_enabled').on('click', onNpcAttributionEnabledClick);
-        $('#tts_npc_attribution_api_preset').on('change', onNpcAttributionApiPresetChange);
-        $('#tts_npc_attribution_preset').on('change', onNpcAttributionPresetChange);
-        $('#tts_npc_attribution_retry_max').on('input', onNpcAttributionRetryMaxChange);
-        $('#tts_voicemap_manage').on('click', onVoicemapManageClick);
-
-        $('#playback_rate').on('input', function () {
-            const value = $(this).val();
-            const formattedValue = Number(value).toFixed(2);
-            extension_settings.tts.playback_rate = value;
-            $('#playback_rate_counter').val(formattedValue);
-            saveSettingsDebounced();
-        });
-
-        $('#tts_voices').on('click', onTtsVoicesClick);
-        for (const provider in ttsProviders) {
-            $('#tts_provider').append($('<option />').val(provider).text(provider));
-        }
-        $('#tts_provider').on('change', onTtsProviderChange);
-        $(document).on('click', '.mes_narrate', onNarrateOneMessage);
-    }
-    await addExtensionControls(); // No init dependencies
-    loadSettings(); // Depends on Extension Controls and loadTtsProvider
-    loadTtsProvider(extension_settings.tts.currentProvider); // No dependencies
+    loadSettings();
+    settingsUi = createTtsSettingsUi({
+        getSettings: () => extension_settings.tts,
+        getContext,
+        saveSettings: saveSettingsDebounced,
+        providerNames: () => Object.keys(ttsProviders),
+        onProviderChange: onTtsProviderChange,
+        onEnabledChange,
+        onMultiVoiceChange: () => { initVoiceMap(); },
+        onReload: onRefreshClick,
+        onShowVoices: onTtsVoicesClick,
+        onManageVoices: onVoicemapManageClick,
+    });
+    settingsUi.mount('#tts_container');
+    $(document).on('click', '.mes_narrate', onNarrateOneMessage);
+    loadTtsProvider(extension_settings.tts.currentProvider);
     addAudioControl(); // Depends on Extension Controls
     setInterval(wrapper.update.bind(wrapper), UPDATE_INTERVAL); // Init depends on all the things
     eventSource.on(event_types.MESSAGE_SWIPED, resetTtsPlayback);

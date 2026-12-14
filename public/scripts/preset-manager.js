@@ -4,6 +4,7 @@ import {
     amount_gen,
     buildObjectPatchOperationsAsync,
     characters,
+    cloneAsJsonWire,
     eventSource,
     event_types,
     getRequestHeaders,
@@ -24,13 +25,24 @@ import {
 import { groups, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
 import { instruct_presets } from './instruct-mode.js';
-import { kai_settings } from './kai-settings.js';
-import { convertNovelPreset } from './nai-settings.js';
-import { applyPresetBodyChangesToSettings, getActiveCardBoundGhostSnapshot, getChatCompletionPreset, getPresetApplicationPromise, maybeApplyCharacterBoundPreset, oai_settings, openai_setting_names, openai_settings, refreshCharacterBoundPresetRuntimeBody } from './openai.js';
-import { decodeCardBoundOptionValue } from './character/preset-ref-codec.js';
-import { getCharacterBoundPreset, renameCharacterBoundPreset, updateCharacterBoundPreset } from './character/presets.js';
+import { ensureKoboldPresetHydrated, kai_settings } from './kai-settings.js';
+import { convertNovelPreset, ensureNovelPresetHydrated } from './nai-settings.js';
+import { applyPresetBodyChangesToSettings, captureCharacterBoundSettingsSave, ensureOpenAIPresetHydrated, persistCapturedCharacterBoundSettings, getActiveCardBoundGhostSnapshot, getChatCompletionPreset, getPresetApplicationPromise, maybeApplyCharacterBoundPreset, oai_settings, openai_setting_names, openai_settings } from './openai.js';
+import { decodeCardBoundOptionValue } from './lib/preset-ref-codec.js';
+import {
+    ensureBuiltinPresetLoaded,
+    getBuiltinPresetSync,
+    isAnyBuiltinPresetRefSyntax,
+    isCurrentPresetSentinel,
+} from './lib/builtin-presets.js';
+import { readCharacterBoundStateRaw, renameCharacterBoundPreset } from './character/presets.js';
+import { createPresetLineage } from './character/preset-mutation.js';
 import { getContext } from './st-context.js';
 import { persistPreset } from './preset-persistence.js';
+import { readPresetDocument } from './named-resource-read.js';
+import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
+import { peekPresetSlot, removeLazyPresetSlot, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
+import { getTrackedPresetApplicationPromise, synthesizeCardBoundPresetList } from './util/preset-hydration.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { context_presets, getContextSettings, power_user } from './power-user.js';
 import { reasoning_templates } from './reasoning.js';
@@ -42,6 +54,7 @@ import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { checkForSystemPromptInInstructTemplate, system_prompts } from './sysprompt.js';
 import { renderTemplateAsync } from './templates.js';
 import {
+    ensureTextGenPresetHydrated,
     textgenerationwebui_settings as textgen_settings,
     textgenerationwebui_preset_names,
     textgenerationwebui_presets,
@@ -63,6 +76,8 @@ import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
 import { downloadTextFilesAsZip } from './zip-export.js';
 
 const presetManagers = {};
+const presetExtensionWrites = new WeakMap();
+const presetExtensionLineage = createPresetLineage();
 const PRESET_LOREBOOK_BINDABLE_APIS = new Set(['kobold', 'novel', 'openai', 'textgenerationwebui']);
 
 function shouldShowPresetLinkedLorebookButton(apiId) {
@@ -263,8 +278,10 @@ async function managePresetLinkedLorebook(apiId) {
 
 /**
  * Automatically select a preset for current API based on character or group name.
+ * Resolves only after the selected preset has finished applying.
+ * @returns {Promise<void>}
  */
-function autoSelectPreset() {
+export async function autoSelectPreset() {
     const presetManager = getPresetManager();
 
     if (!presetManager) {
@@ -279,7 +296,7 @@ function autoSelectPreset() {
         const rawBoundPreset = hasExplicitCharacterPresetConfig ? lukerExtensions.chat_completion_preset : undefined;
         const boundPresetName = typeof rawBoundPreset === 'string'
             ? rawBoundPreset.trim()
-            : String(rawBoundPreset?.name || '').trim();
+            : String(rawBoundPreset?.defaultPresetName || rawBoundPreset?.name || '').trim();
 
         if (hasExplicitCharacterPresetConfig) {
             if (boundPresetName) {
@@ -308,7 +325,7 @@ function autoSelectPreset() {
 
     if (preset !== undefined && preset !== null) {
         console.log(`Preset found for API: ${main_api}, name: ${name}`);
-        presetManager.selectPreset(preset);
+        await presetManager.selectPreset(preset);
     }
 }
 
@@ -337,71 +354,13 @@ export function getPresetManager(apiId = '') {
  * This keeps character-bound preset payloads in sync when extensions such as preset regex scripts mutate.
  *
  * @param {object} options
- * @param {string} options.presetName
- * @param {string} options.path
+ * @param {object} options.target
+ * @param {string|Array<string|number>} options.path
  * @param {any} options.value
  * @returns {Promise<void>}
  */
-async function syncCharacterBoundOpenAIPresetExtensionField({ presetName, path, value }) {
-    const chid = Number(this_chid);
-    if (!Number.isInteger(chid)) {
-        return;
-    }
-
-    const character = characters?.[chid];
-    if (!character?.avatar) {
-        return;
-    }
-
-    const nextExtensions = structuredClone(character?.data?.extensions ?? {});
-    const lukerExtensions = ensurePlainObject(nextExtensions.luker);
-    const boundPreset = ensurePlainObject(lukerExtensions.chat_completion_preset);
-    const boundName = String(boundPreset.name || '').trim();
-    const resolvedPresetName = String(presetName || '').trim();
-
-    if (!boundName || !resolvedPresetName || !areLookupNamesEqual(boundName, resolvedPresetName)) {
-        return;
-    }
-
-    const boundPresetBody = ensurePlainObject(boundPreset.preset);
-    const boundPresetExtensions = ensurePlainObject(boundPresetBody.extensions);
-    if (path) {
-        lodash.set(boundPresetExtensions, path, value);
-    }
-    boundPresetBody.extensions = path ? boundPresetExtensions : value;
-    boundPreset.preset = boundPresetBody;
-    lukerExtensions.chat_completion_preset = boundPreset;
-    nextExtensions.luker = lukerExtensions;
-
-    character.data = character.data || {};
-    character.data.extensions = nextExtensions;
-
-    if (Number(this_chid) === chid && character.json_data) {
-        try {
-            const jsonData = JSON.parse(character.json_data);
-            jsonData.data = jsonData.data || {};
-            jsonData.data.extensions = nextExtensions;
-            character.json_data = JSON.stringify(jsonData);
-            $('#character_json_data').val(character.json_data);
-        } catch {
-            // Ignore malformed json_data snapshots.
-        }
-    }
-
-    const response = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
-            avatar: character.avatar,
-            data: {
-                extensions: nextExtensions,
-            },
-        }),
-    });
-
-    if (!response.ok) {
-        console.error('Failed to sync character-bound OpenAI preset extensions', response.statusText);
-    }
+async function syncCharacterBoundOpenAIPresetExtensionField({ target, path, value }) {
+    return persistCapturedCharacterBoundSettings(target.captured, { path, value });
 }
 
 /**
@@ -751,7 +710,14 @@ class PresetManager {
      * @returns {string[]} List of preset names
      */
     getAllPresets() {
-        return $(this.select).find('option').map((_, el) => el.text).toArray();
+        return Array.from(new Set(
+            $(this.select)
+                .find('option')
+                .filter((_, el) => el.dataset?.presetGroupHeader !== 'true')
+                .map((_, el) => String(el.text ?? '').replace(/^[\u00A0]+/, ''))
+                .toArray()
+                .filter(Boolean),
+        ));
     }
 
     /**
@@ -771,6 +737,9 @@ class PresetManager {
     findPreset(name) {
         const resolvedName = this.resolvePresetName(name);
         return $(this.select).find('option').filter(function () {
+            if (this.dataset?.presetGroupHeader === 'true') {
+                return false;
+            }
             return $(this).text() === resolvedName;
         }).val();
     }
@@ -817,6 +786,10 @@ class PresetManager {
      * @returns {boolean}
      */
     canDeletePreset(name, optionElement = null) {
+        if (optionElement instanceof HTMLOptionElement && optionElement.dataset?.presetGroupHeader === 'true') {
+            return false;
+        }
+
         const resolvedName = this.resolvePresetName(name);
         if (!resolvedName) {
             return false;
@@ -825,16 +798,21 @@ class PresetManager {
         const resolvedOptionElement = optionElement instanceof HTMLOptionElement
             ? optionElement
             : $(this.select).find('option').filter(function () {
+                if (this.dataset?.presetGroupHeader === 'true') {
+                    return false;
+                }
                 return $(this).text() === resolvedName;
             }).get(0);
 
-        if (this.apiId === 'openai' && resolvedOptionElement instanceof HTMLOptionElement && resolvedOptionElement.getAttribute('data-luker-char-bound') === '1') {
+        if (!(resolvedOptionElement instanceof HTMLOptionElement)) {
             return false;
         }
 
-        const value = resolvedOptionElement instanceof HTMLOptionElement
-            ? String(resolvedOptionElement.value)
-            : String(this.findPreset(resolvedName) ?? '');
+        if (this.apiId === 'openai' && resolvedOptionElement.getAttribute('data-luker-char-bound') === '1') {
+            return false;
+        }
+
+        const value = String(resolvedOptionElement.value ?? '');
 
         return Boolean(value) && value !== 'gui';
     }
@@ -855,6 +833,8 @@ class PresetManager {
         $(this.select).val(value).trigger('change');
         if (this.apiId === 'openai') {
             await getPresetApplicationPromise();
+        } else {
+            await getTrackedPresetApplicationPromise(this.apiId);
         }
     }
 
@@ -873,7 +853,7 @@ class PresetManager {
         }
 
         const name = selected.text();
-        await this.savePreset(name, null, option);
+        await this.savePreset(name, undefined, option);
 
         const successToast = !this.isAdvancedFormatting() ? t`Preset updated` : t`Template updated`;
         toastr.success(successToast);
@@ -905,16 +885,16 @@ class PresetManager {
      * The selected ghost body is the live object exposed by
      * `getPresetList()`, so identity is the reliable signal for "this is the
      * active card-bound preset". A detached body under the same name is
-     * treated as the global path, which preserves the documented
-     * yield-to-global collision behavior and makes `savePreset(name, copy)`
-     * usable for creating a global preset with that name. Non-selected card
+     * treated as the global path, which makes `savePreset(name, copy)`
+     * usable for creating or updating a global preset with that name even when
+     * an active card-bound preset shares the name. Non-selected card
      * slots also stay on the global path; promoting a slot to the global
      * library is a legitimate operation, so a name alone cannot imply a card
      * write.
      *
      * @param {string} name
      * @param {object|undefined} settings
-     * @returns {{character: object, name: string, active: boolean} | null}
+     * @returns {{character: object, name: string, ghostValue: string} | null}
      */
     resolveCharacterBoundSaveTarget(name, settings) {
         if (this.apiId !== 'openai') {
@@ -941,7 +921,7 @@ class PresetManager {
         if (!character) {
             throw new Error(`savePreset: character not found for card-bound preset '${requestedName}'`);
         }
-        return { character, name: ghost.name, active: true };
+        return { character, name: ghost.name, ghostValue: ghost.ghostValue };
     }
 
     /**
@@ -951,7 +931,7 @@ class PresetManager {
      * it, the body is written to the character card instead of the global
      * preset library. Passing the live body from `getPresetList()` (or
      * omitting `settings`) targets the card; a detached body targets the
-     * global path, which preserves same-name collision semantics.
+     * global path.
      *
      * @param {string} name Name of the preset to save
      * @param {object} [settings] Settings to save as the preset. If not provided, uses the current preset settings.
@@ -960,6 +940,15 @@ class PresetManager {
      * @param {boolean} [options.select=true] If true, the freshly saved preset becomes the active one when the list updates.
      */
     async savePreset(name, settings, { skipUpdate = false, select = true } = {}) {
+        if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings) || settings._summary === true)) {
+            const receivedType = settings === null
+                ? 'null'
+                : (Array.isArray(settings) ? 'array' : (settings?._summary === true ? 'unhydrated summary stub' : typeof settings));
+            const errorMessage = `Cannot save preset "${name}": settings payload must be a hydrated object (received ${receivedType})`;
+            console.error(errorMessage);
+            throw new Error(errorMessage);
+        }
+
         if (this.apiId === 'instruct' && settings) {
             await checkForSystemPromptInInstructTemplate(name, settings);
         }
@@ -968,17 +957,24 @@ class PresetManager {
             settings = convertNovelPreset(settings);
         }
 
-        const preset = settings ?? this.getPresetSettings(name);
+        const preset = settings === undefined ? this.getPresetSettings(name) : settings;
 
         const characterBoundTarget = this.resolveCharacterBoundSaveTarget(name, settings);
         if (characterBoundTarget) {
-            const { character, name: cardName, active } = characterBoundTarget;
-            const previousBody = getCharacterBoundPreset(character, cardName)?.preset ?? {};
-            await updateCharacterBoundPreset(character, cardName, preset);
-            refreshCharacterBoundPresetRuntimeBody(cardName, preset);
-            if (active) {
-                applyPresetBodyChangesToSettings(previousBody, preset);
-                await saveSettings();
+            const target = captureCharacterBoundSettingsSave(oai_settings);
+            if (!target || target.ghostValue !== characterBoundTarget.ghostValue) {
+                throw new Error('Character-bound preset target changed before save');
+            }
+            target.body = cloneAsJsonWire(preset);
+            await persistCapturedCharacterBoundSettings(target);
+            const selected = getActiveCardBoundGhostSnapshot();
+            if (characters[target.id] === target.character && Number(this_chid) === target.id
+                && selected?.ghostValue === target.ghostValue && selected.body === target.cached.body) {
+                applyPresetBodyChangesToSettings(target.before, target.body);
+                // Card slot was already persisted above; pass cardPresetOwner so
+                // SETTINGS_UPDATED does not trigger a second card write.
+                const outcome = await saveSettings(0, { cardPresetOwner: { source: {} } });
+                if (!outcome?.ok && outcome?.status !== 'deferred') throw new Error(`Character-bound preset settings save ${outcome?.status}`);
             }
             return;
         }
@@ -1106,12 +1102,10 @@ class PresetManager {
      * For `openai` with an active card-bound ghost `<option>`, a
      * synthesized working row is appended so upstream third-party
      * consumers that read `presets[preset_names[name]]` or
-     * `presets[Number(getSelectedPreset())]` (JS-Slash-Runner /
-     * TavernHelper `usePresetSettingsStore`, `usePresetScriptsStore`,
-     * per-preset variable schemas, etc.) resolve to the active card
-     * body instead of `undefined`. Without this row those consumers
-     * silently drop their per-preset state whenever a card-bound
-     * preset is active.
+     * `presets[Number(getSelectedPreset())]` to look up the active
+     * preset body resolve to the card body instead of `undefined`.
+     * Without this row those consumers silently drop their per-preset
+     * state whenever a card-bound preset is active.
      *
      * The synthesized row's `body` is the live runtime body, not a
      * copy. Upstream consumers may mutate `presets[i]` in place; the
@@ -1121,17 +1115,14 @@ class PresetManager {
      *
      * Semantics:
      *   - Only applies to `openai` — no other API has ghost options.
-     *   - Same-name collision (a global preset already carries this
-     *     name) yields to the global entry so writes going through
-     *     the global `updateList` / `savePreset` path still target
-     *     the same array slot. Card-bound writes go through
-     *     `savePreset` (live-body identity) or
-     *     `writePresetExtensionField` → card sync at
-     *     `syncCharacterBoundOpenAIPresetExtensionField`, so this
-     *     bias is safe. Third-party consumers that read the
-     *     collided global body will see the source they bound
-     *     from — acceptable because card-body edits stay in sync
-     *     with the global via existing iter-studio propagation.
+     *   - Same-name collision (a global preset already carries this name)
+     *     always prefers the active card-bound `ghost.body` at that index
+     *     in the returned shallow copy, whether the global slot is `null`
+     *     or already hydrated. Callers reading the active preset therefore
+     *     receive the active card-bound preset consistently before and
+     *     after background preload, while internal global writers keep
+     *     using `getPresetListRaw()` and detached `savePreset(name, copy)`
+     *     still targets the global preset store.
      *   - Returned `presets` array and `preset_names` object are
      *     fresh shallow copies (only when synthesis occurs) so adding
      *     or replacing entries cannot mutate the upstream
@@ -1146,15 +1137,7 @@ class PresetManager {
         const resolvedApi = api === undefined ? this.apiId : api;
 
         if (resolvedApi === 'openai') {
-            const ghost = getActiveCardBoundGhostSnapshot();
-            if (ghost?.name && ghost?.body && raw.preset_names && !(ghost.name in raw.preset_names)) {
-                const synthIndex = raw.presets.length;
-                return {
-                    presets: [...raw.presets, ghost.body],
-                    preset_names: { ...raw.preset_names, [ghost.name]: synthIndex },
-                    settings: raw.settings,
-                };
-            }
+            return synthesizeCardBoundPresetList(raw, getActiveCardBoundGhostSnapshot());
         }
 
         return raw;
@@ -1353,11 +1336,116 @@ class PresetManager {
     }
 
     /**
+     * Ensures a single preset's full body is hydrated in memory, fetching only
+     * that preset from disk on demand when its slot is still `null` or a lazy
+     * summary placeholder (`_summary: true`).
+     *
+     * @param {string} name Preset name
+     * @param {{ signal?: AbortSignal }} [options]
+     * @returns {Promise<any>} Hydrated preset body, or null if not found
+     */
+    async ensurePresetHydrated(name, { signal } = {}) {
+        if (this.apiId === 'openai') {
+            if (isCurrentPresetSentinel(name)) {
+                return null;
+            }
+            if (isAnyBuiltinPresetRefSyntax(name)) {
+                return await ensureBuiltinPresetLoaded(name, { signal });
+            }
+        }
+
+        const resolvedName = this.resolvePresetName(name);
+        if (!resolvedName) {
+            return null;
+        }
+
+        if (this.apiId === 'openai') {
+            const ghost = getActiveCardBoundGhostSnapshot();
+            if (ghost?.name && ghost?.body && areLookupNamesEqual(ghost.name, resolvedName)) {
+                return ghost.body;
+            }
+            const raw = this.getPresetListRaw('openai');
+            if (!Object.prototype.hasOwnProperty.call(raw.preset_names || {}, resolvedName)) {
+                return null;
+            }
+            return await ensureOpenAIPresetHydrated(resolvedName, { signal });
+        }
+
+        if (this.apiId === 'kobold' || this.apiId === 'koboldhorde') {
+            if (resolvedName === 'gui') {
+                return null;
+            }
+            const raw = this.getPresetListRaw('kobold');
+            if (!Object.prototype.hasOwnProperty.call(raw.preset_names || {}, resolvedName)) {
+                return null;
+            }
+            return await ensureKoboldPresetHydrated(resolvedName, { signal });
+        }
+
+        if (this.apiId === 'novel') {
+            const raw = this.getPresetListRaw('novel');
+            if (!Object.prototype.hasOwnProperty.call(raw.preset_names || {}, resolvedName)) {
+                return null;
+            }
+            return await ensureNovelPresetHydrated(resolvedName, { signal });
+        }
+
+        if (this.apiId === 'textgenerationwebui') {
+            const raw = this.getPresetListRaw('textgenerationwebui');
+            if (!Array.isArray(raw.preset_names) || !raw.preset_names.includes(resolvedName)) {
+                return null;
+            }
+            return await ensureTextGenPresetHydrated(resolvedName, { signal });
+        }
+
+        const raw = this.getPresetListRaw();
+        if (!Array.isArray(raw.preset_names)) {
+            return null;
+        }
+        const index = raw.preset_names.indexOf(resolvedName);
+        if (index === -1) {
+            return null;
+        }
+        const existing = raw.presets[index];
+        if (existing && typeof existing === 'object' && existing._summary !== true) {
+            return existing;
+        }
+
+        const fetched = await readPresetDocument(this.apiId, resolvedName, { signal });
+        if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+            throw new Error(`Preset "${this.apiId}/${resolvedName}" payload is not a JSON object`);
+        }
+        const stamped = typeof fetched.name === 'string' && fetched.name
+            ? fetched
+            : { ...fetched, name: resolvedName };
+        const latestRaw = this.getPresetListRaw();
+        const latestIndex = Array.isArray(latestRaw.preset_names)
+            ? latestRaw.preset_names.indexOf(resolvedName)
+            : -1;
+        if (latestIndex !== -1) {
+            const latestEntry = latestRaw.presets[latestIndex];
+            if (!latestEntry || latestEntry._summary === true) {
+                latestRaw.presets[latestIndex] = stamped;
+            }
+            return latestRaw.presets[latestIndex];
+        }
+        return stamped;
+    }
+
+    /**
      * Retrieves a completion preset by name.
      * @param {string} name Name of the preset to retrieve
      * @returns {any} Preset object if found, otherwise undefined
      */
     getCompletionPresetByName(name) {
+        if (this.apiId === 'openai') {
+            if (isCurrentPresetSentinel(name)) {
+                return undefined;
+            }
+            if (isAnyBuiltinPresetRefSyntax(name)) {
+                return getBuiltinPresetSync(name);
+            }
+        }
         // Retrieve a completion preset by name. Return undefined if not found.
         let { presets, preset_names } = this.getPresetList();
         let preset;
@@ -1390,7 +1478,11 @@ class PresetManager {
      * @returns {any}
      */
     getStoredPreset(name) {
-        const presetName = this.resolvePresetName(name || this.getSelectedPresetName());
+        if (this.apiId === 'openai' && isAnyBuiltinPresetRefSyntax(name)) {
+            return getBuiltinPresetSync(name);
+        }
+        const requestedName = (this.apiId === 'openai' && isCurrentPresetSentinel(name)) ? '' : name;
+        const presetName = this.resolvePresetName(requestedName || this.getSelectedPresetName());
         const { presets, preset_names } = this.getPresetList();
 
         if (this.isKeyedApi()) {
@@ -1414,9 +1506,19 @@ class PresetManager {
         const files = [];
         const missing = [];
 
+        await mapWithConcurrency(uniqueNames, BULK_RESOURCE_READ_CONCURRENCY, async (name) => {
+            try {
+                await this.ensurePresetHydrated(name);
+            } catch (error) {
+                if (error?.status !== 404) {
+                    throw error;
+                }
+            }
+        }, { abortOnError: true });
+
         for (const name of uniqueNames) {
             const preset = this.getStoredPreset(name);
-            if (!preset) {
+            if (!preset || preset._summary === true) {
                 missing.push(name);
                 continue;
             }
@@ -1474,11 +1576,14 @@ class PresetManager {
             $(this.select).find(`option[value="${value}"]`).remove();
             const index = preset_names.indexOf(nameToDelete);
             preset_names.splice(index, 1);
-            presets.splice(index, 1);
+            removeLazyPresetSlot(presets, index);
         } else {
             const index = preset_names[nameToDelete];
             $(this.select).find(`option[value="${index}"]`).remove();
             delete preset_names[nameToDelete];
+            if (Number.isInteger(index)) {
+                setPresetSlotHydrated(presets, index, undefined);
+            }
         }
 
         this.removeDeletedPresetFromGroups(nameToDelete);
@@ -1512,6 +1617,11 @@ class PresetManager {
             return false;
         }
 
+        try {
+            await this.ensurePresetHydrated(resolvedName);
+        } catch (error) {
+            console.warn(`Could not hydrate preset "${resolvedName}" before delete`, error);
+        }
         const presetSnapshot = this.getStoredPreset(resolvedName);
         const extensions = this.readPresetExtensionField({ name: resolvedName, path: '' });
         const result = await this.deletePreset(resolvedName);
@@ -1576,6 +1686,11 @@ class PresetManager {
         /** @type {string[]} */
         const failedNames = [];
         for (const resolvedName of resolvedNames) {
+            try {
+                await this.ensurePresetHydrated(resolvedName);
+            } catch (error) {
+                console.warn(`Could not hydrate preset "${resolvedName}" before delete`, error);
+            }
             const presetSnapshot = this.getStoredPreset(resolvedName);
             const extensions = this.readPresetExtensionField({ name: resolvedName, path: '' });
             let result = false;
@@ -1668,7 +1783,7 @@ class PresetManager {
      * Reads a preset extension field from the preset.
      * @param {object} options
      * @param {string} [options.name] Name of the preset. If not provided, uses the currently selected preset name.
-     * @param {string} options.path Path to the preset extension field, e.g. 'myextension.data'. If empty, reads the entire extensions object.
+     * @param {string|Array<string|number>} options.path Path to the preset extension field, e.g. 'myextension.data'. An empty string reads the entire extensions object.
      * @return {any} The value of the preset extension field, or null if not found.
      */
     readPresetExtensionField({ name, path }) {
@@ -1684,7 +1799,7 @@ class PresetManager {
 
         // Otherwise, read from the preset by name
         const preset = this.getCompletionPresetByName(presetName);
-        if (!preset) {
+        if (!preset || preset._summary === true) {
             return null;
         }
 
@@ -1697,45 +1812,190 @@ class PresetManager {
      * Writes a value to a preset extension field.
      * @param {object} options
      * @param {string} [options.name] Name of the preset. If not provided, uses the currently selected preset name.
-     * @param {string} options.path Path to the preset extension field, e.g. 'myextension.data'. If empty, writes to the root of the extensions object.
+     * @param {string|Array<string|number>} options.path Path to the preset extension field, e.g. 'myextension.data'. An empty string replaces the extensions object; an empty array changes no field.
      * @param {any} options.value Value to write to the preset extension field.
-     * @return {Promise<void>} Resolves when the preset is saved.
+     * @return {Promise<void>} Resolves after all applicable settings, global preset and card writes acknowledge success.
+     * Rejects on a failed stage. Earlier acknowledged storage changes remain saved.
+     * Captured values and acknowledged read caches use the settings JSON-wire representation.
      */
     async writePresetExtensionField({ name, path, value }) {
-        const { settings } = this.getPresetListRaw();
+        const { settings, presets, preset_names } = this.getPresetListRaw();
         const selectedName = this.getSelectedPresetName();
         const presetName = this.resolvePresetName(name || selectedName);
         const selectedOption = $(this.select).find('option:selected');
         const isCharacterBoundOpenAIPreset = this.apiId === 'openai'
             && selectedOption.attr('data-luker-char-bound') === '1'
             && areLookupNamesEqual(selectedName, presetName);
+        // Capture consumer-owned arguments and the original card before any
+        // prerequisite yields. Synthetic read rows are never global save targets.
+        path = Array.isArray(path) ? path.slice() : path;
+        value = cloneAsJsonWire(value);
+        const id = Number(this_chid);
+        const character = characters[id];
+        const ref = isCharacterBoundOpenAIPreset ? decodeCardBoundOptionValue(selectedOption.val()) : null;
+        const boundState = isCharacterBoundOpenAIPreset ? readCharacterBoundStateRaw(character) : null;
+        const slot = boundState?.presets?.find(preset => preset.name === ref?.name);
+        let target;
+        if (isCharacterBoundOpenAIPreset) {
+            if (!slot || ref.avatar !== character?.avatar) throw new Error('Character-bound preset target is unavailable');
+            target = { character, id, name: slot.name, source: { defaultPresetName: boundState.defaultPresetName } };
+        }
+        let currentPresets = presets;
+        let index = !target ? (Array.isArray(preset_names) ? preset_names.indexOf(presetName) : preset_names?.[presetName]) : -1;
+        let hasIndex = !target && (Array.isArray(preset_names) ? index !== -1 : index !== undefined);
+        const isPresetUnhydrated = (entry) => !entry || entry._summary === true;
+        if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index))) {
+            let fetched = null;
+            let hydrationError = null;
+            try {
+                fetched = await readPresetDocument(this.apiId, presetName);
+            } catch (error) {
+                hydrationError = error;
+                console.error(`[PresetManager] Failed to hydrate preset "${presetName}" before extension write:`, error);
+            }
+            // Always re-read live preset arrays after yielding so a concurrent
+            // hydration is observed even if readPresetDocument failed.
+            const latestRaw = this.getPresetListRaw();
+            const latestIndex = Array.isArray(latestRaw.preset_names)
+                ? latestRaw.preset_names.indexOf(presetName)
+                : latestRaw.preset_names?.[presetName];
+            const latestHasIndex = Array.isArray(latestRaw.preset_names) ? latestIndex !== -1 : latestIndex !== undefined;
+            currentPresets = latestRaw.presets;
+            index = latestIndex;
+            hasIndex = latestHasIndex;
+            if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index)) && fetched && typeof fetched === 'object' && !Array.isArray(fetched)) {
+                const stamped = this.isKeyedApi() && !(typeof fetched.name === 'string' && fetched.name)
+                    ? { ...structuredClone(fetched), name: presetName }
+                    : structuredClone(fetched);
+                currentPresets[index] = stamped;
+            }
+            if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index)) && hydrationError) {
+                throw hydrationError;
+            }
+        }
+        const hasPreset = hasIndex && !isPresetUnhydrated(peekPresetSlot(currentPresets, index));
+        const invokedPreset = hasPreset ? peekPresetSlot(currentPresets, index) : null;
+        const invokedIdentity = invokedPreset ? presetExtensionLineage.capture(invokedPreset) : null;
+        let settingsSaved = false;
+
+        // Re-check live selection after any lazy hydration yield so switching
+        // presets mid-fetch cannot write into the newly selected preset's settings.
+        const currentSelectedOption = $(this.select).find('option:selected');
+        const currentSelectedIsCardBound = this.apiId === 'openai' && currentSelectedOption.attr('data-luker-char-bound') === '1';
+        const isTargetSelectedNow = Boolean(settings)
+            && areLookupNamesEqual(this.getSelectedPresetName(), presetName)
+            && (target ? currentSelectedIsCardBound : !currentSelectedIsCardBound);
 
         // Write to settings if the selected preset is the same as the provided name
-        if (settings && areLookupNamesEqual(selectedName, presetName)) {
-            // Set the value at the specified path
-            settings.extensions = ensurePlainObject(settings.extensions || {});
-            path ? lodash.set(settings.extensions, path, value) : (settings.extensions = value);
-            await saveSettings();
+        if (isTargetSelectedNow) {
+            const hadExtensions = Object.hasOwn(settings, 'extensions');
+            const previousExtensions = settings.extensions;
+            // Assemble privately so retained live subtrees cannot reach captured values.
+            const desiredExtensions = structuredClone(ensurePlainObject(settings.extensions || {}));
+            if (path) lodash.set(desiredExtensions, path, value);
+            const intendedExtensions = cloneAsJsonWire(path ? desiredExtensions : value);
+            const assignedExtensions = structuredClone(intendedExtensions);
+            settings.extensions = assignedExtensions;
+            const rollbackSettingsExtensions = () => {
+                if (settings.extensions !== assignedExtensions) return;
+                if (hadExtensions) settings.extensions = previousExtensions;
+                else delete settings.extensions;
+            };
+            if (target) {
+                target.captured = captureCharacterBoundSettingsSave(oai_settings, target);
+                if (!target.captured) {
+                    rollbackSettingsExtensions();
+                    throw new Error('Character-bound preset target is unavailable');
+                }
+            }
+            let outcome;
+            try {
+                outcome = await saveSettings(0, { cardPresetOwner: target });
+            } catch (error) {
+                rollbackSettingsExtensions();
+                throw error;
+            }
+            const isSaved = Boolean(outcome?.ok) && outcome.status === 'saved';
+            const isDeferred = outcome?.status === 'deferred';
+            if (!isSaved && !isDeferred) {
+                rollbackSettingsExtensions();
+                throw new Error('Preset extension settings could not be saved');
+            }
+            if (isSaved) {
+                const settingsKey = { openai: 'oai_settings', novel: 'nai_settings', kobold: 'kai_settings', textgenerationwebui: 'textgenerationwebui_settings' }[this.apiId];
+                const acknowledged = settingsKey ? outcome.payload?.[settingsKey] : outcome.payload?.power_user?.[this.apiId];
+                if (!lodash.isEqual(acknowledged?.extensions, intendedExtensions)) {
+                    rollbackSettingsExtensions();
+                    throw new Error('Preset extension settings acknowledgement changed');
+                }
+                settingsSaved = true;
+            }
         }
 
-        // Also update the preset by name
-        const preset = this.getCompletionPresetByName(presetName);
-        if (!preset) {
-            if (isCharacterBoundOpenAIPreset) {
-                await syncCharacterBoundOpenAIPresetExtensionField({ presetName, path, value });
+        const markPostSettingsError = (error) => {
+            if (settingsSaved && error && typeof error === 'object') {
+                error.settingsSaved = true;
+            }
+            return error;
+        };
+
+        // Card-bound OpenAI presets are isolated from same-name global presets.
+        if (target) {
+            try {
+                await syncCharacterBoundOpenAIPresetExtensionField({ target, path, value });
+            } catch (error) {
+                throw markPostSettingsError(error);
             }
             return;
         }
 
-        // Set the value at the specified path
-        preset.extensions = ensurePlainObject(preset.extensions || {});
-        path ? lodash.set(preset.extensions, path, value) : (preset.extensions = value);
+        // Built-in / non-stored active selections (e.g. Kobold 'gui') only live
+        // in active settings and have no backing preset file to update.
+        if (!hasIndex && isTargetSelectedNow) {
+            return;
+        }
 
-        // Save the updated preset
-        await this.savePreset(presetName, preset, { skipUpdate: true });
+        // Also update the global preset by name
+        if (!hasPreset) {
+            throw markPostSettingsError(new Error(`Preset ${presetName} not found`));
+        }
 
-        if (isCharacterBoundOpenAIPreset) {
-            await syncCharacterBoundOpenAIPresetExtensionField({ presetName, path, value });
+        // Compose global field edits after the preceding acknowledged save,
+        // rather than publishing a pending mutation into the shared cache.
+        let writes = presetExtensionWrites.get(this);
+        if (!writes) presetExtensionWrites.set(this, writes = new Map());
+        const previous = writes.get(presetName);
+        const task = (async () => {
+            if (previous) await previous.catch(() => {});
+            const current = this.getPresetListRaw();
+            const currentIndex = Array.isArray(current.preset_names)
+                ? current.preset_names.indexOf(presetName)
+                : current.preset_names?.[presetName];
+            const hasCurrentIndex = Array.isArray(current.preset_names) ? currentIndex !== -1 : currentIndex !== undefined;
+            const originalPreset = hasCurrentIndex ? peekPresetSlot(current.presets, currentIndex) : null;
+            if (!originalPreset) throw new Error('Preset collection changed');
+            if (!presetExtensionLineage.owns(originalPreset, invokedIdentity)) throw new Error('Preset source replaced');
+            const preset = structuredClone(originalPreset);
+            preset.extensions = ensurePlainObject(preset.extensions || {});
+            path ? lodash.set(preset.extensions, path, value) : (preset.extensions = value);
+            const written = cloneAsJsonWire(preset);
+            await this.savePreset(presetName, written, { skipUpdate: true });
+            const latest = this.getPresetListRaw();
+            const latestIndex = Array.isArray(latest.preset_names)
+                ? latest.preset_names.indexOf(presetName)
+                : latest.preset_names?.[presetName];
+            const hasLatestIndex = Array.isArray(latest.preset_names) ? latestIndex !== -1 : latestIndex !== undefined;
+            if (!hasLatestIndex || peekPresetSlot(latest.presets, latestIndex) !== originalPreset) throw new Error('Preset saved but target ownership changed');
+            latest.presets[latestIndex] = written;
+            presetExtensionLineage.acknowledge(written, invokedIdentity);
+        })();
+        writes.set(presetName, task);
+        try {
+            await task;
+        } catch (error) {
+            throw markPostSettingsError(error);
+        } finally {
+            if (writes.get(presetName) === task) writes.delete(presetName);
         }
     }
 
@@ -1783,21 +2043,12 @@ class PresetManager {
     }
 
     /**
-     * Check if a preset group is visible (all ancestor groups are expanded).
-     * @param {string} groupId
-     * @returns {boolean}
+     * Emits PRESET_GROUPS_CHANGED so secondary selectors can refresh live.
      */
-    isGroupVisible(groupId) {
-        const groups = this.getPresetGroups();
-        const groupMap = new Map(groups.map(g => [g.id, g]));
-        let current = groupMap.get(groupId);
-        while (current && current.parentId) {
-            const parent = groupMap.get(current.parentId);
-            if (!parent) break; // orphaned, treat as visible
-            if (parent.collapsed) return false;
-            current = parent;
+    emitPresetGroupsChanged() {
+        if (event_types.PRESET_GROUPS_CHANGED) {
+            void eventSource.emit(event_types.PRESET_GROUPS_CHANGED, { apiId: this.apiId });
         }
-        return true;
     }
 
     /**
@@ -1806,9 +2057,13 @@ class PresetManager {
      */
     getPresetGroupsSorted() {
         const groups = this.getPresetGroups();
-        const topLevel = groups.filter(g => !g.parentId);
+        const groupMap = new Map(groups.map(g => [g.id, g]));
+        const topLevel = groups.filter(g => !g.parentId || !groupMap.has(g.parentId));
         const result = [];
+        const visited = new Set();
         const addWithChildren = (parent) => {
+            if (!parent || visited.has(parent.id)) return;
+            visited.add(parent.id);
             result.push(parent);
             const children = groups.filter(g => (g.parentId ?? null) === parent.id);
             for (const child of children) {
@@ -1818,11 +2073,10 @@ class PresetManager {
         for (const g of topLevel) {
             addWithChildren(g);
         }
-        // Include any orphaned groups
-        const included = new Set(result.map(g => g.id));
+        // Include any cyclic components whose members all point inside the cycle
         for (const g of groups) {
-            if (!included.has(g.id)) {
-                result.push(g);
+            if (!visited.has(g.id)) {
+                addWithChildren(g);
             }
         }
         return result;
@@ -1847,6 +2101,7 @@ class PresetManager {
         const id = `pg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         groups.push({ id, name, presets: [], parentId });
         saveSettingsDebounced();
+        this.emitPresetGroupsChanged();
         return id;
     }
 
@@ -1860,6 +2115,7 @@ class PresetManager {
         if (group) {
             group.name = newName;
             saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 
@@ -1881,6 +2137,7 @@ class PresetManager {
             }
             groups.splice(index, 1);
             saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 
@@ -1895,6 +2152,7 @@ class PresetManager {
         if (group) {
             group.presets.push(presetName);
             saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 
@@ -1904,120 +2162,167 @@ class PresetManager {
      * @param {boolean} [skipSave=false]
      */
     removePresetFromGroup(presetName, skipSave = false) {
+        let removed = false;
         for (const group of this.getPresetGroups()) {
             const index = group.presets.indexOf(presetName);
             if (index !== -1) {
                 group.presets.splice(index, 1);
+                removed = true;
                 break;
             }
         }
-        if (!skipSave) {
+        if (!skipSave && removed) {
             saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 
     /**
      * Rebuilds the select element with group structure.
-     * Ungrouped presets go first, then each group as a collapsible section.
+     * Card-bound optgroup stays at the top; ungrouped global presets come next,
+     * followed by each group as a collapsible section.
      */
     rebuildSelectWithGroups() {
         const $select = $(this.select);
         const currentValue = $select.val();
         const groups = this.getPresetGroups();
-        const sortedGroups = this.getPresetGroupsSorted();
+        const hasStaleGroupDom = $select.find('option[data-preset-group-header="true"], option[data-preset-group-member="true"]').length > 0;
 
-        if (!groups.length) {
+        if (!groups.length && !hasStaleGroupDom) {
             return;
         }
 
-        // Collect all real options (skip existing group headers)
-        const allOptions = [];
+        const existingCardOptgroup = $select.find('optgroup[data-luker-card-bound="1"]').first();
+        const cardBoundLabel = existingCardOptgroup.length ? existingCardOptgroup.attr('label') : t`Card-bound`;
+        const cardBoundOptions = [];
+        const globalOptions = [];
+
         $select.find('option').each((_, el) => {
-            if (!el.dataset.presetGroupHeader) {
-                // Strip leading indentation (non-breaking spaces) that may have
-                // been added by a previous rebuild — textContent is used for
-                // matching against group.presets which stores clean names
-                const cleanText = el.textContent.replace(/^[\u00A0]+/, '');
-                allOptions.push({
-                    value: el.value,
-                    text: cleanText,
-                    selected: el.selected,
-                    attrs: {},
-                });
-                // Preserve data-luker-char-bound if present
-                if (el.getAttribute('data-luker-char-bound')) {
-                    allOptions[allOptions.length - 1].attrs['data-luker-char-bound'] = el.getAttribute('data-luker-char-bound');
-                }
+            if (el.dataset?.presetGroupHeader === 'true') {
+                return;
+            }
+            const cleanText = String(el.textContent ?? '').replace(/^[\u00A0]+/, '');
+            const isCardBound = el.getAttribute('data-luker-char-bound') === '1';
+            const record = {
+                value: el.value,
+                text: cleanText,
+                selected: el.selected,
+                isCardBound,
+            };
+            if (isCardBound) {
+                cardBoundOptions.push(record);
+            } else {
+                globalOptions.push(record);
             }
         });
 
-        // Track which presets are in groups
+        $select.empty();
+
+        if (cardBoundOptions.length > 0) {
+            const $cardGroup = $('<optgroup></optgroup>')
+                .attr('label', cardBoundLabel || t`Card-bound`)
+                .attr('data-luker-card-bound', '1');
+            for (const opt of cardBoundOptions) {
+                const $option = $('<option></option>')
+                    .val(opt.value)
+                    .text(opt.text)
+                    .attr('data-luker-char-bound', '1');
+                $cardGroup.append($option);
+            }
+            $select.append($cardGroup);
+        }
+
+        if (!groups.length) {
+            for (const opt of globalOptions) {
+                $select.append($('<option></option>').val(opt.value).text(opt.text));
+            }
+            if (currentValue) {
+                $select.val(currentValue);
+            }
+            if ($select.data('select2')) {
+                $select.trigger('change.select2');
+            }
+            return;
+        }
+
+        const groupMap = new Map(groups.map(g => [g.id, g]));
+        const renderedGroups = new Set();
+        const consumedGlobalIndices = new Set();
+
         const groupedPresets = new Set();
         for (const group of groups) {
-            for (const presetName of group.presets) {
+            for (const presetName of Array.isArray(group.presets) ? group.presets : []) {
                 groupedPresets.add(presetName);
             }
         }
 
-        // Clear and rebuild
-        $select.empty();
-
-        // Add ungrouped presets first
-        for (const opt of allOptions) {
+        // Add ungrouped global presets first
+        for (let i = 0; i < globalOptions.length; i++) {
+            const opt = globalOptions[i];
             if (!groupedPresets.has(opt.text)) {
-                const $option = $('<option></option>').val(opt.value).text(opt.text);
-                for (const [k, v] of Object.entries(opt.attrs)) {
-                    $option.attr(k, v);
-                }
-                $select.append($option);
+                consumedGlobalIndices.add(i);
+                $select.append($('<option></option>').val(opt.value).text(opt.text));
             }
         }
 
-        // Add group headers and their presets (hierarchically)
-        const renderGroup = (group, depth) => {
-            const indent = '\u00A0'.repeat(depth * 3);
-            const prefix = depth > 0 ? '└ ' : '';
+        const renderGroup = (group, depth, effectiveParentId) => {
+            if (!group || renderedGroups.has(group.id)) {
+                return;
+            }
+            renderedGroups.add(group.id);
 
             const $header = $('<option></option>')
                 .val(`__group_header__${group.id}`)
-                .text(indent + prefix + group.name)
+                .text(group.name)
                 .attr('data-preset-group-id', group.id)
                 .attr('data-preset-group-header', 'true')
                 .attr('data-depth', depth);
-            if (group.parentId) {
-                $header.attr('data-preset-group-parent-id', group.parentId);
+            if (effectiveParentId) {
+                $header.attr('data-preset-group-parent-id', effectiveParentId);
             }
             $header.prop('disabled', true);
             $select.append($header);
 
-            for (const presetName of group.presets) {
-                const opt = allOptions.find(o => o.text === presetName);
-                if (opt) {
+            for (const presetName of Array.isArray(group.presets) ? group.presets : []) {
+                const optIdx = globalOptions.findIndex((o, idx) => !consumedGlobalIndices.has(idx) && o.text === presetName);
+                if (optIdx !== -1) {
+                    consumedGlobalIndices.add(optIdx);
+                    const opt = globalOptions[optIdx];
                     const $option = $('<option></option>')
                         .val(opt.value)
                         .text(opt.text)
                         .attr('data-preset-group-id', group.id)
                         .attr('data-preset-group-member', 'true')
                         .attr('data-depth', depth);
-                    for (const [k, v] of Object.entries(opt.attrs)) {
-                        $option.attr(k, v);
-                    }
                     $select.append($option);
                 }
             }
 
-            // Render child groups
             const childGroups = this.getGroupChildren(group.id);
             for (const child of childGroups) {
-                const childFromSorted = sortedGroups.find(g => g.id === child.id) || child;
-                renderGroup(childFromSorted, depth + 1);
+                renderGroup(child, depth + 1, group.id);
             }
         };
 
-        // Render top-level groups and their descendants
-        const topLevelGroups = sortedGroups.filter(g => !g.parentId);
-        for (const group of topLevelGroups) {
-            renderGroup(group, 0);
+        // Top-level groups plus orphaned groups (whose parentId does not exist)
+        const rootGroups = groups.filter(g => !g.parentId || !groupMap.has(g.parentId));
+        for (const group of rootGroups) {
+            renderGroup(group, 0, null);
+        }
+
+        // Pure cycle components whose members all point to each other
+        for (const group of groups) {
+            if (!renderedGroups.has(group.id)) {
+                renderGroup(group, 0, null);
+            }
+        }
+
+        // Safety net: any remaining unconsumed global option stays visible
+        for (let i = 0; i < globalOptions.length; i++) {
+            if (!consumedGlobalIndices.has(i)) {
+                const opt = globalOptions[i];
+                $select.append($('<option></option>').val(opt.value).text(opt.text));
+            }
         }
 
         // Restore selection
@@ -2037,13 +2342,18 @@ class PresetManager {
      * @param {string} newName
      */
     updatePresetNameInGroups(oldName, newName) {
+        let changed = false;
         for (const group of this.getPresetGroups()) {
-            const index = group.presets.indexOf(oldName);
-            if (index !== -1) {
-                group.presets[index] = newName;
-                saveSettingsDebounced();
-                break;
+            for (let i = 0; i < group.presets.length; i++) {
+                if (group.presets[i] === oldName) {
+                    group.presets[i] = newName;
+                    changed = true;
+                }
             }
+        }
+        if (changed) {
+            saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 
@@ -2054,15 +2364,15 @@ class PresetManager {
     removeDeletedPresetFromGroups(presetName) {
         let changed = false;
         for (const group of this.getPresetGroups()) {
-            const index = group.presets.indexOf(presetName);
-            if (index !== -1) {
-                group.presets.splice(index, 1);
+            const before = group.presets.length;
+            group.presets = group.presets.filter(name => name !== presetName);
+            if (group.presets.length !== before) {
                 changed = true;
-                break;
             }
         }
         if (changed) {
             saveSettingsDebounced();
+            this.emitPresetGroupsChanged();
         }
     }
 }
@@ -2149,6 +2459,13 @@ async function waitForConnection() {
 
 export async function initPresetManager() {
     eventSource.on(event_types.CHAT_CHANGED, autoSelectPreset);
+    eventSource.on(event_types.PRESET_DELETED, ({ apiId, name } = {}) => {
+        if (!name) return;
+        const manager = getPresetManager(apiId);
+        if (!manager) return;
+        manager.removeDeletedPresetFromGroups(name);
+        manager.rebuildSelectWithGroups();
+    });
     registerPresetManagers();
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'preset',

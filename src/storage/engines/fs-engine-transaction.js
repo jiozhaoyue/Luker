@@ -11,16 +11,19 @@ import { PRESET_FOLDER_BY_API_ID } from '../repositories/preset-repo.js';
 import { BUCKET_TO_DIR } from '../repositories/named-doc-repo.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
 import { normalizeLookupText } from '../../util.js';
+import { getFileVersion } from '../file-version.js';
 import { encodePresetRecordRelativePath, presetRecordIdentity } from '../preset-paths.js';
 import { readPresetInventory, selectPresetEntry, readPresetEntry } from '../preset-inventory.js';
 import { assertConfinedPath } from '../path-confinement.js';
 import { assertDistinctFsDestinations } from '../path-identity.js';
-import { ConflictError } from '../errors.js';
+import { ConflictError, UnreadableResourceError } from '../errors.js';
 import { chatHeaderWithIntegrity, parseChatJson } from './chat-record.js';
 import { STAGING_PREFIX } from '../../sync/staging.js';
 import { failpoint, FAILPOINTS } from '../../sync/pipeline/failpoints.js';
-import { invalidateCurrentJsonFile, readCurrentJsonFile } from './current-json-file.js';
+import { invalidateCurrentJsonFile, readCurrentJsonFile, readCurrentJsonFileEntry } from './current-json-file.js';
 import { jsonTypeOf } from './json-value.js';
+import { HAS_WASM } from '../../runtime-capabilities.js';
+import { ByteBoundedLruMap } from '../../util/byte-budget.js';
 
 export class FsTransaction {
     constructor({ directoriesByHandle }) {
@@ -45,12 +48,16 @@ export class FsTransaction {
         return this._h(key.kind, 'getResource').get(key);
     }
 
+    async readResource(key) {
+        return this._h(key.kind, 'readResource').read(key);
+    }
+
     async putResource(key, record) {
         return this._h(key.kind, 'putResource').put(key, record);
     }
 
-    async deleteResource(key) {
-        return this._h(key.kind, 'deleteResource').delete(key);
+    async deleteResource(key, options) {
+        return this._h(key.kind, 'deleteResource').delete(key, options);
     }
 
     async listResources(filter) {
@@ -169,22 +176,29 @@ function registerChatHandler(tx) {
         confinedParent(key, file);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         const temporary = path.join(path.dirname(file), `${STAGING_PREFIX}chat-create-${randomUUID()}`);
-        const fd = fs.openSync(temporary, 'wx');
+        let fd = fs.openSync(temporary, 'wx');
+        let published = false;
         try {
             fs.writeFileSync(fd, content);
             fs.fsyncSync(fd);
+            const openFd = fd;
+            fd = undefined;
+            fs.closeSync(openFd);
             if (typeof updatedAt === 'number' && Number.isFinite(updatedAt)) fs.utimesSync(temporary, updatedAt / 1000, updatedAt / 1000);
             failpoint(FAILPOINTS.CHAT_PUBLICATION_BEFORE_LINK);
             // State writers and this publication are synchronous in the server.
-            // Keep the complete namespace check and parent link in one local epoch.
+            // Keep the complete namespace check, target absence check, and rename in one local epoch.
             if (requireEmptyState && listNamespaces(key).length > 0) return false;
-            try { fs.linkSync(temporary, file); } catch (error) {
-                if (error.code === 'EEXIST') return false;
-                throw error;
-            }
+            if (statEntry(key, file) !== null) return false;
+            fs.renameSync(temporary, file);
+            published = true;
             return true;
         } finally {
-            try { fs.closeSync(fd); } finally { fs.unlinkSync(temporary); }
+            try {
+                if (fd !== undefined) fs.closeSync(fd);
+            } finally {
+                if (!published) fs.unlinkSync(temporary);
+            }
         }
     };
 
@@ -228,9 +242,9 @@ function registerChatHandler(tx) {
         if (owned === null) return null;
         const { raw, stat } = owned;
         const lines = raw.split('\n').filter((l) => l.length > 0);
-        if (lines.length === 0) throw new Error(`Unreadable chat document at ${filePath}: empty file`);
+        if (lines.length === 0) throw new UnreadableResourceError('chat', `Unreadable chat document at ${filePath}: empty file`);
         const header = parseChatJson(lines[0], `${filePath} line 1`);
-        if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error(`Unreadable chat header at ${filePath} line 1: expected an object`);
+        if (!header || typeof header !== 'object' || Array.isArray(header)) throw new UnreadableResourceError('chat', `Unreadable chat header at ${filePath} line 1: expected an object`);
         const body = [];
         for (const [index, line] of lines.slice(1).entries()) body.push(parseChatJson(line, `${filePath} line ${index + 2}`));
         return {
@@ -478,13 +492,18 @@ function registerSettingsHandler(tx) {
             if (!fs.existsSync(fp)) return null;
             return JSON.parse(fs.readFileSync(fp, 'utf-8'));
         },
+        read(key) {
+            const entry = readCurrentJsonFileEntry(filePath(key));
+            if (entry == null) return { exists: false };
+            return { exists: true, valid: true, value: entry.value, cacheEntry: entry };
+        },
         getResourceField(key, segments) {
             const fp = filePath(key);
-            const doc = readCurrentJsonFile(fp);
-            if (doc == null) {
+            const entry = readCurrentJsonFileEntry(fp);
+            if (entry == null) {
                 return { exists: false };
             }
-            let current = doc;
+            let current = entry.value;
             let parentType;
             for (const segment of segments) {
                 if (current === null || typeof current !== 'object' || Array.isArray(current)
@@ -494,7 +513,7 @@ function registerSettingsHandler(tx) {
                 parentType = jsonTypeOf(current);
                 current = current[segment];
             }
-            return { exists: true, value: current, type: jsonTypeOf(current), parentType };
+            return { exists: true, value: current, type: jsonTypeOf(current), parentType, cacheEntry: entry };
         },
         getResourceFieldType(key, segments) {
             const fp = filePath(key);
@@ -534,9 +553,18 @@ function registerSettingsHandler(tx) {
 function registerPresetHandler(tx) {
     const document = key => ({ kind: 'preset', dirKey: key.dirKey, name: key.name });
     const state = (key, namespace) => ({ kind: 'preset-state', dirKey: key.dirKey, name: key.name, namespace });
+    const inventories = new Map();
+    const inventoryKey = key => `${key.handle}\0${key.dirKey}`;
     const inventory = key => {
-        const dirs = tx._directoriesByHandle(key.handle);
-        return readPresetInventory({ folder: dirs[key.dirKey], dirKey: key.dirKey, boundary: dirs.root });
+        const cacheKey = inventoryKey(key);
+        if (!inventories.has(cacheKey)) {
+            const dirs = tx._directoriesByHandle(key.handle);
+            inventories.set(cacheKey, readPresetInventory({ folder: dirs[key.dirKey], dirKey: key.dirKey, boundary: dirs.root }));
+        }
+        return inventories.get(cacheKey);
+    };
+    const invalidateInventory = key => {
+        inventories.delete(inventoryKey(key));
     };
     const get = (key, record) => {
         const entry = selectPresetEntry(inventory(key), record);
@@ -553,14 +581,36 @@ function registerPresetHandler(tx) {
         assertConfinedPath({ boundary: dirs.root, absolutePath });
         fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
         writeFileAtomic(absolutePath, JSON.stringify(doc, null, 4));
+        invalidateCurrentJsonFile(absolutePath);
+        invalidateInventory(key);
     };
     const remove = entry => {
         assertConfinedPath({ boundary: entry.boundary, absolutePath: entry.absolutePath });
         fs.unlinkSync(entry.absolutePath);
+        invalidateCurrentJsonFile(entry.absolutePath);
     };
     const namespaces = key => [...inventory(key).entries.values()].filter(entry => entry.record.kind === 'preset-state' && entry.record.name === key.name).map(entry => entry.record.namespace).sort();
     tx._handlers.set('preset', {
         get: key => get(key, document(key)),
+        read(key) {
+            const entry = inventory(key).entries.get(presetRecordIdentity(document(key)));
+            if (!entry) return { exists: false };
+            let cached;
+            try {
+                cached = readCurrentJsonFileEntry(entry.absolutePath);
+            } catch (error) {
+                if (error instanceof SyntaxError) {
+                    return { exists: true, valid: false, detail: `Invalid preset JSON at ${entry.absolutePath}; restore or import this resource` };
+                }
+                throw error;
+            }
+            if (!cached) return { exists: false };
+            const doc = cached.value;
+            if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+                return { exists: true, valid: false, detail: `Unsupported preset document shape at ${entry.absolutePath}; expected an object` };
+            }
+            return { exists: true, valid: true, value: doc, cacheEntry: cached };
+        },
         put(key, value) {
             assertSafeRepoNameShape(key.name, { field: 'preset.name' });
             return put(key, document(key), value.doc);
@@ -571,6 +621,7 @@ function registerPresetHandler(tx) {
             if (!entry) return false;
             for (const stateEntry of current.entries.values()) if (stateEntry.record.kind === 'preset-state' && stateEntry.record.name === key.name) remove(stateEntry);
             remove(entry);
+            invalidateInventory(key);
             return true;
         },
         list(filter) {
@@ -584,6 +635,7 @@ function registerPresetHandler(tx) {
             const entry = selectPresetEntry(inventory(key), state(key, namespace));
             if (!entry) return false;
             remove(entry);
+            invalidateInventory(key);
             return true;
         },
         listPresetSidecarNamespaces: namespaces,
@@ -591,6 +643,19 @@ function registerPresetHandler(tx) {
             return [...inventory(filter).entries.values()].filter(entry => entry.record.kind === 'preset-state').map(({ record }) => ({ name: record.name, namespace: record.namespace }));
         },
     });
+}
+
+// World metadata entries retain arbitrary `extensions` blobs per file; bound
+// total retained bytes so large world libraries on mobile (~300-500 MB heap
+// ceiling) or multi-account servers cannot grow this cache without limit.
+const IS_TIGHT_MEMORY_RUNTIME = process.platform === 'android' || !HAS_WASM;
+const WORLD_LIST_META_CACHE_BYTES = IS_TIGHT_MEMORY_RUNTIME
+    ? 4 * 1024 * 1024
+    : 16 * 1024 * 1024;
+const worldListMetaCache = new ByteBoundedLruMap(WORLD_LIST_META_CACHE_BYTES);
+
+function worldStatFingerprint(stat) {
+    return `${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 function registerWorldInfoHandler(tx) {
@@ -601,25 +666,60 @@ function registerWorldInfoHandler(tx) {
         return requested ? sanitizeFilename(requested) : '';
     };
 
-    const resolveCanonicalFilename = (key) => {
+    const detectCaseInsensitive = (dir, files) => {
+        if (files.length === 0) return false;
+        const sample = files[0];
+        const ext = path.extname(sample);
+        const flippedExt = ext === ext.toLowerCase() ? ext.toUpperCase() : ext.toLowerCase();
+        if (flippedExt === ext) return false;
+        const alt = sample.slice(0, -ext.length) + flippedExt;
+        try {
+            const sampleStat = fs.lstatSync(path.join(dir, sample), { bigint: true });
+            const altStat = fs.lstatSync(path.join(dir, alt), { bigint: true });
+            return sampleStat.dev === altStat.dev && sampleStat.ino === altStat.ino;
+        } catch (error) {
+            if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false;
+            throw error;
+        }
+    };
+
+    const readWorldCatalog = (handle) => {
+        const dir = worldsDir(handle);
+        if (!fs.existsSync(dir)) return { files: [], caseInsensitive: false };
+        const files = fs.readdirSync(dir)
+            .filter((f) => path.extname(f).toLowerCase() === '.json')
+            .sort();
+        return { files, caseInsensitive: detectCaseInsensitive(dir, files) };
+    };
+
+    const resolveCanonicalFilename = (key, catalog = readWorldCatalog(key.handle)) => {
         const requested = String(key.name || '').trim();
         const safe = sanitizeName(requested);
         const exactName = safe ? `${safe}.json` : '';
-        const dir = worldsDir(key.handle);
-        if (exactName) {
-            const exactPath = path.join(dir, exactName);
-            if (fs.existsSync(exactPath)) return exactName;
-        }
-        if (!fs.existsSync(dir)) return null;
-        const jsonFiles = fs.readdirSync(dir)
-            .filter((f) => path.extname(f).toLowerCase() === '.json');
+        const jsonFiles = catalog.files;
+        if (exactName && jsonFiles.includes(exactName)) return exactName;
         if (requested) {
             const exactMatch = jsonFiles.find((f) => path.parse(f).name === requested);
             if (exactMatch) return exactMatch;
+            if (catalog.caseInsensitive) {
+                if (exactName) {
+                    const exactLower = exactName.toLowerCase();
+                    const ciFilename = jsonFiles.find((f) => f.toLowerCase() === exactLower);
+                    if (ciFilename) return ciFilename;
+                }
+                const requestedLower = requested.toLowerCase();
+                const ciStem = jsonFiles.find((f) => path.parse(f).name.toLowerCase() === requestedLower);
+                if (ciStem) return ciStem;
+            }
             const normalizedRequested = normalizeLookupText(requested);
             if (normalizedRequested) {
                 const tolerant = jsonFiles.find((f) => normalizeLookupText(path.parse(f).name) === normalizedRequested);
                 if (tolerant) return tolerant;
+                if (catalog.caseInsensitive) {
+                    const normalizedLower = normalizedRequested.toLowerCase();
+                    const ciTolerant = jsonFiles.find((f) => normalizeLookupText(path.parse(f).name).toLowerCase() === normalizedLower);
+                    if (ciTolerant) return ciTolerant;
+                }
             }
         }
         return null;
@@ -645,6 +745,27 @@ function registerWorldInfoHandler(tx) {
                 return parsed;
             } catch { return null; }
         },
+        read(key) {
+            const filename = resolveCanonicalFilename(key);
+            if (!filename) return { exists: false };
+            const canonical = path.parse(filename).name;
+            const fp = path.join(worldsDir(key.handle), filename);
+            let cached;
+            try {
+                cached = readCurrentJsonFileEntry(fp);
+            } catch (error) {
+                if (error instanceof SyntaxError) {
+                    return { exists: true, valid: false, canonical };
+                }
+                throw error;
+            }
+            if (!cached) return { exists: false };
+            const parsed = cached.value;
+            if (!_.isObjectLike(parsed) || Array.isArray(parsed)) {
+                return { exists: true, valid: false, canonical };
+            }
+            return { exists: true, valid: true, canonical, value: parsed, cacheEntry: cached };
+        },
         put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'world.name' });
             const existing = resolveCanonicalFilename(key);
@@ -654,13 +775,23 @@ function registerWorldInfoHandler(tx) {
             if (!fp) throw new Error(`world put: invalid name ${key.name}`);
             fs.mkdirSync(path.dirname(fp), { recursive: true });
             writeFileAtomic(fp, JSON.stringify(record.doc, null, 4));
+            invalidateCurrentJsonFile(fp);
+            worldListMetaCache.delete(path.resolve(fp));
+            return getFileVersion(fp);
         },
-        delete(key) {
-            const filename = resolveCanonicalFilename(key);
-            if (!filename) return false;
-            const fp = path.join(worldsDir(key.handle), filename);
-            if (!fs.existsSync(fp)) return false;
+        delete(key, { expectedVersion, resolvedTarget } = {}) {
+            // A captured locator is the inspected filename, not its shared stem.
+            const filename = resolvedTarget === undefined ? resolveCanonicalFilename(key) : resolvedTarget?.locator;
+            const fp = filename ? path.join(worldsDir(key.handle), filename) : null;
+            if (!fp || !fs.existsSync(fp)) {
+                if (expectedVersion !== undefined) throw new ConflictError('world_changed');
+                return false;
+            }
+            if (expectedVersion !== undefined && getFileVersion(fp) !== expectedVersion) throw new ConflictError('world_changed');
+            // No asynchronous gap between resource version validation and unlink.
             fs.unlinkSync(fp);
+            invalidateCurrentJsonFile(fp);
+            worldListMetaCache.delete(path.resolve(fp));
             return true;
         },
         list(filter) {
@@ -672,22 +803,49 @@ function registerWorldInfoHandler(tx) {
             const out = [];
             for (const entry of entries) {
                 const fp = path.join(dir, entry.name);
+                const resolvedFp = path.resolve(fp);
+                const fileNameWithoutExt = path.parse(entry.name).name;
+                let stat = null;
+                try {
+                    stat = fs.statSync(resolvedFp, { bigint: true });
+                } catch (error) {
+                    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+                        worldListMetaCache.delete(resolvedFp);
+                        continue;
+                    }
+                    throw error;
+                }
+                const fpKey = worldStatFingerprint(stat);
+                const cached = worldListMetaCache.get(resolvedFp);
+                if (cached?.fingerprint === fpKey) {
+                    out.push({
+                        key: { kind: 'world', handle: filter.handle, name: fileNameWithoutExt },
+                        name: cached.name || fileNameWithoutExt,
+                        extensions: structuredClone(cached.extensions),
+                    });
+                    continue;
+                }
                 let parsed = null;
                 try {
-                    const raw = fs.readFileSync(fp, 'utf-8');
+                    const raw = fs.readFileSync(resolvedFp, 'utf-8');
                     parsed = JSON.parse(raw);
                 } catch {
                     parsed = null;
                 }
-                const fileNameWithoutExt = path.parse(entry.name).name;
                 const safeParsed = (_.isObjectLike(parsed) && !Array.isArray(parsed)) ? parsed : {};
+                const displayName = typeof safeParsed.name === 'string' && safeParsed.name ? safeParsed.name : fileNameWithoutExt;
                 const extensions = _.isObjectLike(safeParsed.extensions) && !Array.isArray(safeParsed.extensions)
                     ? safeParsed.extensions
                     : {};
+                worldListMetaCache.set(resolvedFp, {
+                    fingerprint: fpKey,
+                    name: displayName,
+                    extensions,
+                });
                 out.push({
                     key: { kind: 'world', handle: filter.handle, name: fileNameWithoutExt },
-                    name: safeParsed.name || fileNameWithoutExt,
-                    extensions,
+                    name: displayName,
+                    extensions: structuredClone(extensions),
                 });
             }
             return out;
@@ -706,6 +864,22 @@ function registerWorldInfoHandler(tx) {
     tx.resolveWorldName = async (key) => {
         const filename = resolveCanonicalFilename(key);
         return filename ? path.parse(filename).name : null;
+    };
+    tx.captureWorldInfoIdentity = handle => {
+        const catalog = readWorldCatalog(handle);
+        return {
+            resolve: requested => {
+                const filename = resolveCanonicalFilename({ handle, name: requested }, catalog);
+                return filename ? { name: path.parse(filename).name, locator: filename } : null;
+            },
+            has: locator => catalog.caseInsensitive
+                ? catalog.files.some(file => file.toLowerCase() === locator.toLowerCase())
+                : catalog.files.includes(locator),
+        };
+    };
+    tx.getWorldInfoVersion = async (key) => {
+        const filename = resolveCanonicalFilename(key);
+        return filename ? getFileVersion(path.join(worldsDir(key.handle), filename)) : null;
     };
 }
 
@@ -732,16 +906,39 @@ function registerNamedDocHandler(tx) {
                 return parsed;
             } catch { return null; }
         },
+        read(key) {
+            const name = String(key.name || '');
+            if (!name || /[/\\\0]/.test(name)) return { exists: false };
+            const fp = path.join(folderPath(key), `${name}.json`);
+            assertConfinedPath({ boundary: tx._directoriesByHandle(key.handle).root, absolutePath: fp });
+            let cached;
+            try {
+                cached = readCurrentJsonFileEntry(fp);
+            } catch (error) {
+                if (error instanceof SyntaxError) {
+                    return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
+                }
+                throw error;
+            }
+            if (!cached) return { exists: false };
+            const parsed = cached.value;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
+            }
+            return { exists: true, valid: true, value: parsed, cacheEntry: cached };
+        },
         put(key, record) {
             const name = assertSafeRepoNameShape(key.name, { field: 'named-doc.name' });
             const fp = filePath({ ...key, name });
             fs.mkdirSync(path.dirname(fp), { recursive: true });
             writeFileAtomic(fp, JSON.stringify(record.doc, null, 4));
+            invalidateCurrentJsonFile(fp);
         },
         delete(key) {
             const fp = filePath(key);
             if (!fs.existsSync(fp)) return false;
             fs.unlinkSync(fp);
+            invalidateCurrentJsonFile(fp);
             return true;
         },
         list(filter) {

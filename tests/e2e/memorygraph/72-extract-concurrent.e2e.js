@@ -16,17 +16,16 @@
 // proves the node requests overlapped. Unit tests stay out of the prompt body,
 // so the request shape is pinned here, through the real Fill Graph button.
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import { disableTagImportPopup, writeEmbeddedCharacter } from '../character/_helpers.js';
 import {
     awaitMainUI,
     selectCharacterByName,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import { fillMgGraph, setMgSettings } from '../_lib/ui-mg-varops.js';
 import { DEFAULT_EXTRACT_TEMPLATE } from '../../../public/scripts/extensions/memory-graph/default-prompts.js';
 import {
     EDGES_BLOCK_HEADING,
@@ -164,18 +163,14 @@ function installConcurrentRouter(mock, { failEdge = false } = {}) {
     });
 }
 
-// Enable MG and auto extraction, flip the concurrent setting through the real
-// Advanced control, then drive one round from the real Fill Graph button.
 async function enableConcurrentAndFill(page) {
-    await openExtensionsDrawer(page);
-    await openInlineDrawer(page, 'memory_graph_settings');
-    await page.locator('#luker_rpg_memory_enabled').check();
-    await page.locator('#luker_rpg_memory_auto_extraction_enabled').check();
-    await page.locator('#luker_rpg_memory_auto_compression_enabled').uncheck();
-    await page.locator('#luker_rpg_memory_tabs .luker-tabs-tab[data-luker-tab-key="advanced"]').click();
-    await page.locator('#luker_rpg_memory_advanced_extract_concurrent').check();
-    await page.locator('#luker_rpg_memory_tabs .luker-tabs-tab[data-luker-tab-key="graph"]').click();
-    await page.locator('#luker_rpg_memory_fill').click();
+    await setMgSettings(page, {
+        enabled: true,
+        autoExtractionEnabled: true,
+        autoCompressionEnabled: false,
+        extractConcurrent: true,
+    });
+    await fillMgGraph(page, { closeAfter: true });
 }
 
 // Record every distinct toast text the DOM ever renders. The in-round progress
@@ -257,11 +252,12 @@ async function waitForExtractionQuiescence(mock, { stableMs = 2500, timeoutMs = 
 test.describe('#72 — a concurrent round runs a node stage and an edge stage', () => {
     let server, mock;
 
-    test.beforeAll(async () => {
+    test.beforeAll(async ({ workerResources }, testInfo) => {
+        const scope = await workerResources.scenario(testInfo.file);
         // A little latency keeps the in-flight node requests overlapping and
         // makes the intermediate toast states observable.
         mock = await startMockLLM({ latencyMs: 250, scriptedReplies: [] });
-        server = await startServer({ batchKey: 'memorygraph', scenarioId: 'extract-concurrent' });
+        server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'extract-concurrent' });
         markOnboarded({ dataRoot: server.dataRoot });
         bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
         appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -271,7 +267,7 @@ test.describe('#72 — a concurrent round runs a node stage and an edge stage', 
     });
 
     test.afterAll(async () => {
-        await tearDownServer(server);
+
         await mock?.stop();
     });
 
@@ -361,9 +357,10 @@ test.describe('#72 — a concurrent round runs a node stage and an edge stage', 
 test.describe('#72 — a failed edge stage discards the round', () => {
     let server, mock;
 
-    test.beforeAll(async () => {
+    test.beforeAll(async ({ workerResources }, testInfo) => {
+        const scope = await workerResources.scenario(testInfo.file);
         mock = await startMockLLM({ scriptedReplies: [] });
-        server = await startServer({ batchKey: 'memorygraph', scenarioId: 'extract-concurrent-edge-fail' });
+        server = await startServer({ scope, batchKey: 'memorygraph', scenarioId: 'extract-concurrent-edge-fail' });
         markOnboarded({ dataRoot: server.dataRoot });
         bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
         appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: mock.baseURL });
@@ -373,7 +370,7 @@ test.describe('#72 — a failed edge stage discards the round', () => {
     });
 
     test.afterAll(async () => {
-        await tearDownServer(server);
+
         await mock?.stop();
     });
 

@@ -233,6 +233,75 @@ test.each(['missing', 'changed'])('a %s field stops the remaining directory from
     expect(requested.length).toBeLessThanOrEqual(64);
 });
 
+test('aborts sibling in-flight fields on conflict so a fresh assembly reads new validators', async () => {
+    let version = 1;
+    let slowRequests = 0;
+    let firstSlowStarted;
+    const slowEntered = new Promise(resolve => { firstSlowStarted = resolve; });
+    let releaseFirstSlow;
+    const firstSlowGate = new Promise(resolve => { releaseFirstSlow = resolve; });
+
+    const app = express();
+    app.get('/directory', (request, response) => {
+        response.json({
+            containers: [{ path: '', keys: ['fast', 'slow'] }],
+            fields: [
+                { path: '/fast', etag: `W/"fast-v${version}"` },
+                { path: '/slow', etag: `W/"slow-v${version}"` },
+            ],
+        });
+    });
+    app.get('/fast', async (request, response) => {
+        await slowEntered;
+        if (version === 1) {
+            version = 2;
+        }
+        response.set('Cache-Control', 'private, no-cache');
+        response.set('ETag', `W/"fast-v${version}"`);
+        response.type('application/json').send(`"fast-${version}"`);
+    });
+    app.get('/slow', async (request, response) => {
+        slowRequests += 1;
+        if (slowRequests === 1) {
+            firstSlowStarted();
+            await firstSlowGate;
+            response.set('Cache-Control', 'private, no-cache');
+            response.set('ETag', 'W/"slow-v1"');
+            response.type('application/json').send('"slow-1"');
+            return;
+        }
+        response.set('Cache-Control', 'private, no-cache');
+        response.set('ETag', `W/"slow-v${version}"`);
+        response.type('application/json').send(`"slow-${version}"`);
+    });
+
+    const { server, baseURL } = await listen(app);
+    try {
+        await expect(assembleResourceFields({
+            directoryUrl: `${baseURL}/directory`,
+            fieldUrl: path => `${baseURL}${path}`,
+        })).rejects.toMatchObject({
+            code: 'read_conflict',
+            path: '/fast',
+            expected: 'W/"fast-v1"',
+            actual: 'W/"fast-v2"',
+        });
+
+        const fresh = await assembleResourceFields({
+            directoryUrl: `${baseURL}/directory`,
+            fieldUrl: path => `${baseURL}${path}`,
+        });
+        expect(fresh.values.get('/fast')).toBe('fast-2');
+        expect(fresh.values.get('/slow')).toBe('slow-2');
+        expect(slowRequests).toBe(2);
+    } finally {
+        releaseFirstSlow();
+        resetResourceReads();
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+});
+
 test('preserves each subscriber when one caller cancels a shared request', async () => {
     let requests = 0;
     const app = express();
@@ -255,6 +324,87 @@ test('preserves each subscriber when one caller cancels a shared request', async
         await expect(survivor).resolves.toMatchObject({ text: '"shared"' });
         expect(requests).toBe(1);
     } finally {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+});
+
+test('starts a fresh read when the last subscriber aborts in the same turn', async () => {
+    let requests = 0;
+    let started;
+    const firstRequest = new Promise(resolve => { started = resolve; });
+    const app = express();
+    app.get('/shared', (request, response) => {
+        requests += 1;
+        if (requests === 1) {
+            started();
+            return;
+        }
+        response.json('fresh');
+    });
+
+    const { server, baseURL } = await listen(app);
+    const url = `${baseURL}/shared`;
+    try {
+        const controller = new AbortController();
+        const cancelled = readResourceText(url, { signal: controller.signal });
+        await firstRequest;
+
+        controller.abort();
+        const replacement = readResourceText(url);
+
+        await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+        await expect(replacement).resolves.toMatchObject({ text: '"fresh"' });
+        expect(requests).toBe(2);
+    } finally {
+        resetResourceReads();
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+});
+
+test('keeps a replacement read shared after the aborted request settles', async () => {
+    let requests = 0;
+    let firstStarted;
+    let replacementStarted;
+    let release;
+    const firstRequest = new Promise(resolve => { firstStarted = resolve; });
+    const replacementRequest = new Promise(resolve => { replacementStarted = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    const app = express();
+    app.get('/shared', async (request, response) => {
+        requests += 1;
+        if (requests === 1) {
+            firstStarted();
+            return;
+        }
+        replacementStarted();
+        await gate;
+        response.json('replacement');
+    });
+
+    const { server, baseURL } = await listen(app);
+    const url = `${baseURL}/shared`;
+    try {
+        const cancelled = readResourceText(url);
+        await firstRequest;
+
+        invalidateResourceReads([url]);
+        const replacement = readResourceText(url);
+        await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+        await replacementRequest;
+        const subscriber = readResourceText(url);
+        release();
+
+        await expect(Promise.all([replacement, subscriber])).resolves.toEqual([
+            expect.objectContaining({ text: '"replacement"' }),
+            expect.objectContaining({ text: '"replacement"' }),
+        ]);
+        expect(requests).toBe(2);
+    } finally {
+        release();
+        resetResourceReads();
+        server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
     }
 });
@@ -267,8 +417,16 @@ test('invalidates an in-flight read', async () => {
     app.get('/slow', async (request, response) => {
         requests += 1;
         started();
-        await new Promise(resolve => setTimeout(resolve, 100));
-        response.type('application/json').send('"late"');
+        await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 100);
+            response.once('close', () => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+        if (!response.writableEnded && !response.destroyed) {
+            response.type('application/json').send('"late"');
+        }
     });
 
     const { server, baseURL } = await listen(app);
@@ -281,6 +439,7 @@ test('invalidates an in-flight read', async () => {
         await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
         expect(requests).toBe(1);
     } finally {
+        server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
     }
 });
@@ -297,6 +456,7 @@ test('reports an invalid JSON body as a resource error', async () => {
             code: 'invalid_resource',
         });
     } finally {
+        server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
     }
 });

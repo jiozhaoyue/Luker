@@ -114,6 +114,19 @@ callPopup(text: string, type: string, ...): Promise<any>
 
 旧版弹窗助手，使用字符串键的类型（`'text'`、`'confirm'`、`'input'` 等）。请迁移到 `callGenericPopup`，使用数字 `POPUP_TYPE` 值。
 
+### openRequestInspector
+
+```ts
+openRequestInspector(requestId?: string): Promise<void>
+```
+
+打开 Luker 的请求检查器弹窗。传入非空 `requestId` 时直接展示对应请求的详情视图；若记录不存在或已过期，则回退到请求列表并给出提示。
+
+```js
+const ctx = Luker.getContext();
+await ctx.openRequestInspector('req_abc123');
+```
+
 ## 加载器
 
 ### loader.show / loader.hide
@@ -282,7 +295,7 @@ toastr.error('Import failed: ' + error.message);
 
 ## 共享组件
 
-用于常见扩展抽屉 / 弹窗 UI 模式的可复用 HTML 字符串生成器。每个组件均在各层 API 上暴露。
+用于常见扩展面板 / 弹窗 UI 模式的可复用 HTML 字符串生成器。每个组件均在各层 API 上暴露。
 
 ### renderLukerTabs
 
@@ -296,7 +309,7 @@ renderLukerTabs(options: {
 }): string
 ```
 
-为扩展抽屉或弹窗 UI 渲染一个分页面板。返回完整的 HTML 字符串；显隐由模块加载时挂载的委托点击处理器负责切换，调用方只需把返回的标记插入 DOM 即可。分页选择会持久化到 `extension_settings[moduleName].tabState[scope]`——同一个模块下不同的 `scope` 各自保存独立的选择。
+为扩展面板或弹窗 UI 渲染一个分页面板。返回完整的 HTML 字符串；显隐由模块加载时挂载的委托点击处理器负责切换，调用方只需把返回的标记插入 DOM 即可。分页选择会持久化到 `extension_settings[moduleName].tabState[scope]`——同一个模块下不同的 `scope` 各自保存独立的选择。
 
 各层暴露同一个函数：
 
@@ -344,7 +357,7 @@ renderFieldHelpButton(options: {
 }): string
 ```
 
-渲染一个小小的「?」图标按钮，点击后弹出标题 + 正文的弹窗。用于挂在标签或标题旁的通用字段说明。若需要基于预设槽位解析的帮助文本（preset-slot help），请使用 `renderPresetHelpButton`。
+渲染一个小小的「?」图标按钮，点击后弹出标题 + 正文的弹窗。用于挂在标签或标题旁的通用字段说明。
 
 各层暴露同一个函数：
 
@@ -372,4 +385,55 @@ const labelHtml = `<label>Query rewrite ${ctx.renderFieldHelpButton({
     title: 'About query rewrite',
     bodyHtml: escapeHtml('Rewrites the raw query for better vector search…'),
 })}</label>`;
+```
+
+## 主题
+
+通过 `context.themes` 查询主题列表、获取当前启用主题并按名称删除用户主题，无需操作 `#themes` DOM 元素或直接调用 `/api/themes/delete`。
+
+### themes.list / themes.getActive
+
+```ts
+interface ThemeSummary {
+    name: string;
+    source: 'user' | 'builtin';
+    builtin: boolean;
+    key: string;
+    active: boolean;
+}
+
+context.themes.list(): ThemeSummary[]
+context.themes.getActive(): ThemeSummary | null
+```
+
+`themes.list()` 按显示顺序返回客户端已知的全部内置与用户主题。当用户主题与内置主题同名共存时，两条记录均会返回，并分别携带 `source` 与偏好键 `key`：用户主题为 `<name>`，内置主题为 `builtin:<name>`。`themes.getActive()` 返回当前启用的主题记录，无启用主题时返回 `null`。
+
+### themes.delete
+
+```ts
+interface DeleteUserThemeResult {
+    deleted: true;
+    name: string;
+    wasActive: boolean;
+    activeTheme: ThemeSummary | null;
+    fallbackError: Error | null;
+}
+
+context.themes.delete(name: string): Promise<DeleteUserThemeResult>
+```
+
+按名称调用 `POST /api/themes/delete` 删除用户主题，并同步刷新主题选择器、客户端缓存、本地自定义 CSS 草稿、`power_user.theme_overrides` 覆盖配置与本地配色记录。
+
+- 删除未启用的用户主题时保持当前主题不变，不切换也不重新应用样式；若被删除的用户主题与当前启用的内置主题同名，Luker 自动将该内置主题的覆盖设置与配色键从 `builtin:<name>` 迁回 `<name>`。
+- 删除当前启用的用户主题时，自动回退至同名内置主题或剩余首套主题并重新应用样式。
+- `themes.delete()` 不弹出确认对话框，也不弹出通知提示，交互确认与反馈由调用方自行控制。
+- 参数非法、尝试删除只读内置主题或服务端删除失败时抛出带 `code` 与 `status` 的 `Error`，`code` 取值为 `'invalid_args'`、`'builtin_theme_readonly'`、`'not_found'` 或 `'delete_failed'`，失败时不改动本地缓存与设置。
+
+```js
+const ctx = Luker.getContext();
+
+const unusedUserThemes = ctx.themes.list().filter((entry) => !entry.builtin && !entry.active);
+for (const entry of unusedUserThemes) {
+    await ctx.themes.delete(entry.name);
+}
 ```

@@ -11,45 +11,32 @@
 import { extension_settings, getContext } from '../../extensions.js';
 import { saveSettingsDebounced } from '../../../script.js';
 import { getStringHash } from '../../utils.js';
-import { requestToolCallWithRetry } from '../../lib/iter-tool-calling.js';
+import { BUILTIN_PRESET_IDS, resolvePluginPresetRef } from '../../lib/builtin-presets.js';
+import {
+    renderConnectionProfileOptions as renderSharedConnectionProfileOptions,
+    renderPluginOpenAIPresetOptions,
+} from '../../lens-shared/preset-selectors.js';
+import {
+    executeToolTurn,
+    normalizeToolCallRetryMax,
+    requestToolTurn,
+} from '../../lib/iter-tool-calling.js';
 import { extractQuoteSegments } from './quote-segments.js';
 import { enqueueSegmentPlayback, initVoiceMap } from './index.js';
 import { translate } from '../../i18n.js';
 import { getChatCompletionConnectionProfiles } from '../connection-manager/profile-resolver.js';
+import {
+    ATTRIBUTION_SYSTEM_PROMPT,
+    ATTRIBUTION_TOOL_NAME,
+    ATTRIBUTION_TOOL_PARAMETERS,
+    DEFAULT_VOICE_MARKER,
+    DISABLED_VOICE_MARKER,
+} from './defaults.js';
+
+export { ATTRIBUTION_TOOL_PARAMETERS };
 
 const MODULE_NAME = 'tts-npc-attribution';
 const STATE_NAMESPACE = 'tts';
-const DEFAULT_VOICE_MARKER = '[Default Voice]';
-const DISABLED_VOICE_MARKER = 'disabled';
-const ATTRIBUTION_TOOL_NAME = 'report_dialogue_attribution';
-
-export const ATTRIBUTION_TOOL_PARAMETERS = {
-    type: 'object',
-    required: ['segments'],
-    properties: {
-        segments: {
-            type: 'array',
-            items: {
-                type: 'object',
-                required: ['quote_text', 'speaker'],
-                properties: {
-                    quote_text: { type: 'string' },
-                    speaker: { type: ['string', 'null'] },
-                },
-            },
-        },
-    },
-    additionalProperties: false,
-};
-
-const ATTRIBUTION_SYSTEM_PROMPT = [
-    'Attribute each quoted line of dialogue in the message to its speaker.',
-    'Work only from textual evidence: surrounding narration, action text, and speaker tags.',
-    'The message author is a valid speaker. Characters from the roster are valid speakers.',
-    'If a name is not on the roster but the text clearly shows who spoke, return that name as written.',
-    'When you cannot decide, set speaker to null. Do not guess.',
-    'Return one segment per quoted line, in message order, with quote_text matching the quoted text.',
-].join('\n');
 
 function buildUserPrompt(context, attributionMap, message) {
     const roster = buildRoster(context, attributionMap);
@@ -179,7 +166,7 @@ export function buildRoster(context, attributionMap) {
             for (const member of group?.members ?? []) {
                 const character = (context.characters ?? []).find(char => char.avatar == member);
                 if (character) {
-                    names.push(character.name);
+                    names.push(character?.data?.name ?? character.name);
                 }
             }
         }
@@ -244,6 +231,14 @@ export async function ensureNpcVoiceMapEntries(providerName, names) {
     return added;
 }
 
+function resolveTtsPresetRef(context, rawValue) {
+    const resolve = context?.presets?.builtins?.resolvePluginPreset;
+    if (typeof resolve === 'function') {
+        return resolve(rawValue, { defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly });
+    }
+    return resolvePluginPresetRef(rawValue, { defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly });
+}
+
 export async function parseAndCacheAttribution(context, messageId, { force = false } = {}) {
     const settings = extension_settings.tts;
     if (!settings.npcAttributionEnabled) return null;
@@ -266,17 +261,79 @@ export async function parseAndCacheAttribution(context, messageId, { force = fal
             { role: 'system', content: ATTRIBUTION_SYSTEM_PROMPT },
             { role: 'user', content: buildUserPrompt(context, attributionMap, message) },
         ];
-        const args = await requestToolCallWithRetry(context, {
-            toolCallRetryMax: settings.npcAttributionRetryMax,
-            rpmLimit: 0,
-        }, {
-            taskMessages,
-            apiPresetName: settings.npcAttributionApiPresetName || '',
-            llmPresetName: settings.npcAttributionPresetName || '',
-            functionName: ATTRIBUTION_TOOL_NAME,
-            functionDescription: 'Report the speaker for each quoted line of dialogue in the message.',
-            parameters: ATTRIBUTION_TOOL_PARAMETERS,
-        });
+        const attributionTools = [{
+            type: 'function',
+            function: {
+                name: ATTRIBUTION_TOOL_NAME,
+                description: 'Report the speaker for each quoted line of dialogue in the message.',
+                parameters: ATTRIBUTION_TOOL_PARAMETERS,
+            },
+        }];
+        const maxRetries = normalizeToolCallRetryMax(settings.npcAttributionRetryMax, 0);
+        const activeMessages = [...taskMessages];
+        const usedToolCallIds = new Set();
+        const emptyMsg = `Model response did not contain a '${ATTRIBUTION_TOOL_NAME}' tool call.`;
+        let args = null;
+        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            let turn;
+            try {
+                turn = await requestToolTurn(context, {
+                    toolCallRetryMax: settings.npcAttributionRetryMax,
+                    rpmLimit: 0,
+                }, {
+                    taskMessages: activeMessages,
+                    apiPresetName: settings.npcAttributionApiPresetName || '',
+                    llmPresetName: resolveTtsPresetRef(context, settings.npcAttributionPresetName),
+                    tools: attributionTools,
+                    toolChoice: { type: 'function', function: { name: ATTRIBUTION_TOOL_NAME } },
+                    requiredFunctionName: ATTRIBUTION_TOOL_NAME,
+                    retriesOverride: 0,
+                    reservedToolCallIds: usedToolCallIds,
+                    logLabel: `${MODULE_NAME}:${ATTRIBUTION_TOOL_NAME}`,
+                });
+            } catch (err) {
+                const nonRetryable = err?.name === 'AbortError'
+                    || err?.code === 'aborted'
+                    || err?.nonRetryable === true
+                    || err?.code === 'capability_conflict'
+                    || err?.cause?.nonRetryable === true
+                    || err?.cause?.code === 'capability_conflict';
+                if (nonRetryable || attempt >= maxRetries) {
+                    throw err;
+                }
+                continue;
+            }
+            const calls = Array.isArray(turn?.toolCalls) ? turn.toolCalls : [];
+            if (calls.length === 0) {
+                if (attempt >= maxRetries) {
+                    throw new Error(emptyMsg);
+                }
+                continue;
+            }
+            const { assistantMessage, toolMessages, outcomes } = await executeToolTurn(turn, {
+                tools: attributionTools,
+                allowedNames: [ATTRIBUTION_TOOL_NAME],
+                execute: (call) => {
+                    if (call.name === ATTRIBUTION_TOOL_NAME && args === null) {
+                        args = call.args;
+                    }
+                    return { ok: true };
+                },
+            });
+            if (args !== null) {
+                break;
+            }
+            if (attempt >= maxRetries) {
+                throw new Error(outcomes.find(o => !o.ok)?.error || emptyMsg);
+            }
+            for (const outcome of outcomes) {
+                if (outcome.id) usedToolCallIds.add(outcome.id);
+            }
+            activeMessages.push(assistantMessage, ...toolMessages);
+        }
+        if (args === null) {
+            throw new Error(emptyMsg);
+        }
         const segments = alignAttribution(Array.isArray(args?.segments) ? args.segments : [], quoteWindow);
         const commit = await commitAttribution(context, messageId, mesHash, segments);
         if (commit && commit.ok === false && !warnedMessages.has(messageId)) {
@@ -298,59 +355,20 @@ export async function parseAndCacheAttribution(context, messageId, { force = fal
     }
 }
 
-function escapeHtml(value) {
-    return String(value ?? '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;');
-}
-
-function getOpenAIPresetNames(context) {
-    const manager = context.getPresetManager?.('openai');
-    if (!manager || typeof manager.getAllPresets !== 'function') return [];
-    const names = manager.getAllPresets();
-    if (!Array.isArray(names)) return [];
-    return [...new Set(names.map(name => String(name || '').trim()).filter(Boolean))];
-}
-
 export function getTtsPresetOptions(context, selectedName = '') {
-    const selected = String(selectedName || '').trim();
-    const names = getOpenAIPresetNames(context);
-    const options = [`<option value="">${escapeHtml(translate('(Current preset)'))}</option>`];
-    for (const name of names) {
-        options.push(`<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`);
-    }
-    if (selected && !names.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(translate('(missing)'))}</option>`);
-    }
-    return options.join('');
+    return renderPluginOpenAIPresetOptions(context, selectedName, {
+        mode: 'root',
+        defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly,
+        missingLabel: translate('(missing)'),
+        translate,
+    });
 }
 
 export function getTtsConnectionOptions(selectedName = '') {
-    const selected = String(selectedName || '').trim();
-    const names = getChatCompletionConnectionProfiles().map(profile => profile.name);
-    const options = [`<option value="">${escapeHtml(translate('(Current API config)'))}</option>`];
-    for (const name of names) {
-        options.push(`<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`);
-    }
-    if (selected && !names.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(translate('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
-export function renderTtsAttributionSelectors(context) {
-    const apiSelect = $('#tts_npc_attribution_api_preset');
-    const presetSelect = $('#tts_npc_attribution_preset');
-    if (apiSelect.length) {
-        apiSelect.html(getTtsConnectionOptions(extension_settings.tts.npcAttributionApiPresetName));
-        apiSelect.val(String(extension_settings.tts.npcAttributionApiPresetName || '').trim());
-    }
-    if (presetSelect.length) {
-        presetSelect.html(getTtsPresetOptions(context, extension_settings.tts.npcAttributionPresetName));
-        presetSelect.val(String(extension_settings.tts.npcAttributionPresetName || '').trim());
-    }
+    return renderSharedConnectionProfileOptions(getChatCompletionConnectionProfiles(), selectedName, {
+        emptyLabel: translate('(Current API config)'),
+        missingLabel: translate('(missing)'),
+    });
 }
 
 /**

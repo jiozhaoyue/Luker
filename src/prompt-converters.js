@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
 import { getConfigValue, tryParse } from './util.js';
+import {
+    resolveModelCapabilities,
+    resolveReasoningEffort,
+} from '../public/scripts/lib/provider-capabilities.js';
 
 const PROMPT_PLACEHOLDER = getConfigValue('promptPlaceholder', 'Let\'s get started.');
 
@@ -264,18 +268,93 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
         return out;
     };
 
+    const canReplayNativeContentBlocks = (message) => {
+        if (message.role !== 'assistant' || !Array.isArray(message.native_content_blocks) || message.native_content_blocks.length === 0) {
+            return false;
+        }
+        if (message.name || Array.isArray(message.content)) {
+            return false;
+        }
+        const blocks = message.native_content_blocks.filter(block => block && typeof block === 'object');
+        if (blocks.length === 0) {
+            return false;
+        }
+        const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+        const nativeToolBlocks = blocks.filter(block => block.type === 'tool_use');
+        if (nativeToolBlocks.length !== toolCalls.length) {
+            return false;
+        }
+        if (toolCalls.length > 0) {
+            const nativeToolIds = new Set(
+                nativeToolBlocks
+                    .filter(block => typeof block.id === 'string' && block.id.length > 0)
+                    .map(block => block.id),
+            );
+            for (const tc of toolCalls) {
+                if (!tc?.id || !nativeToolIds.has(tc.id)) {
+                    return false;
+                }
+            }
+        }
+        if (typeof message.content === 'string') {
+            const expectedText = message.content.replace(/\r/g, '').trim();
+            const nativeText = blocks
+                .filter(block => block.type === 'text' && typeof block.text === 'string')
+                .map(block => block.text)
+                .join('')
+                .replace(/\r/g, '')
+                .trim();
+            if (expectedText !== nativeText) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     messages.forEach((message) => {
+        if (canReplayNativeContentBlocks(message)) {
+            // Replay exact ordered native Anthropic blocks verbatim (preserving
+            // interleaved thinking/text/citations/tool_use/server_tool_use/
+            // web_search_tool_result positions for prefix-bound signatures and
+            // pause_turn continuation).
+            message.content = message.native_content_blocks
+                .filter(block => block && typeof block === 'object')
+                .map(block => structuredClone(block));
+            delete message.name;
+            delete message.tool_calls;
+            delete message.tool_call_id;
+            delete message.reasoning_blocks;
+            delete message.reasoning;
+            delete message.signature;
+            delete message.reasoning_details;
+            delete message.native_content_blocks;
+            delete message.native_parts;
+            delete message.responses_output_items;
+            return;
+        }
+
         const reasoningBlocks = message.role === 'assistant'
             ? extractReasoningBlocks(message.reasoning_blocks)
             : [];
 
-        if (message.role === 'assistant' && message.tool_calls) {
-            message.content = message.tool_calls.map((tc) => ({
+        if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+            const prefixBlocks = [];
+            if (typeof message.content === 'string' && message.content.trim().length > 0) {
+                prefixBlocks.push({ type: 'text', text: message.name ? `${message.name}: ${message.content}` : message.content });
+            } else if (Array.isArray(message.content)) {
+                for (const block of message.content) {
+                    if (block && typeof block === 'object') {
+                        prefixBlocks.push(block);
+                    }
+                }
+            }
+            const toolUseBlocks = message.tool_calls.map((tc) => ({
                 type: 'tool_use',
                 id: tc.id,
                 name: tc.function.name,
                 input: parse(tc.function.arguments),
             }));
+            message.content = [...prefixBlocks, ...toolUseBlocks];
         }
 
         if (message.role === 'tool') {
@@ -359,6 +438,9 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
         delete message.reasoning;
         delete message.signature;
         delete message.reasoning_details;
+        delete message.native_content_blocks;
+        delete message.native_parts;
+        delete message.responses_output_items;
     });
 
     // Images in assistant messages should be moved to the next user message
@@ -452,6 +534,161 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
     return { messages: compactedMessages, systemPrompt: systemPrompt };
 }
 
+const CLAUDE_USER_CONTENT_BLOCK_TYPES = new Set([
+    'text',
+    'image',
+    'document',
+    'tool_result',
+    'search_result',
+]);
+
+/**
+ * Convert a trailing Claude assistant message into a valid user message when
+ * thinking or no-prefill constraints prohibit trailing assistant prefill.
+ * Strips assistant-only blocks (`thinking`, `redacted_thinking`, `tool_use`,
+ * `server_tool_use`, `web_search_tool_result`, etc.) and assistant-only block
+ * properties such as `citations`.
+ *
+ * @param {object[]} messages Converted Claude messages array (mutated in place)
+ */
+export function convertTrailingClaudeAssistantToUser(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+
+    while (messages.length > 0) {
+        const last = messages[messages.length - 1];
+        if (!last || last.role !== 'assistant') return;
+
+        const rawBlocks = Array.isArray(last.content)
+            ? last.content
+            : (typeof last.content === 'string' && last.content.trim() !== ''
+                ? [{ type: 'text', text: last.content }]
+                : []);
+        const sanitizedBlocks = [];
+        for (const block of rawBlocks) {
+            if (!block || typeof block !== 'object') continue;
+            if (!CLAUDE_USER_CONTENT_BLOCK_TYPES.has(block.type)) continue;
+            if (block.type === 'text') {
+                if (typeof block.text !== 'string' || block.text.trim() === '') continue;
+                const cleanText = { type: 'text', text: block.text };
+                if (block.cache_control) {
+                    cleanText.cache_control = block.cache_control;
+                }
+                sanitizedBlocks.push(cleanText);
+            } else {
+                sanitizedBlocks.push(block);
+            }
+        }
+
+        if (sanitizedBlocks.length === 0) {
+            if (messages.length > 1) {
+                messages.pop();
+                continue;
+            }
+            last.role = 'user';
+            last.content = [{ type: 'text', text: PROMPT_PLACEHOLDER }];
+            return;
+        }
+
+        last.role = 'user';
+        last.content = sanitizedBlocks;
+        return;
+    }
+}
+
+/**
+ * Strip provider-specific internal replay envelopes that non-owning chat
+ * completion endpoints reject as unknown message keys.
+ * @param {any} messages
+ * @returns {any}
+ */
+export function stripNonChatReplayFields(messages) {
+    if (!Array.isArray(messages)) return messages;
+    return messages.map((msg) => {
+        if (!msg || typeof msg !== 'object') return msg;
+        if (!('native_parts' in msg) && !('native_content_blocks' in msg)
+            && !('responses_output_items' in msg) && !('reasoning_blocks' in msg)) {
+            return msg;
+        }
+        const clone = { ...msg };
+        delete clone.native_parts;
+        delete clone.native_content_blocks;
+        delete clone.responses_output_items;
+        delete clone.reasoning_blocks;
+        return clone;
+    });
+}
+
+/**
+ * Prepends a speaker name prefix to a message's content whether it is a plain
+ * string or an array of multimodal content parts.
+ * @param {object} message Message object to mutate in place
+ * @param {string} prefix Speaker name prefix (without trailing colon)
+ * @param {((text: string) => boolean)|null} [extraSkipCheck] Optional predicate to skip prefixing
+ * @returns {void}
+ */
+function prependNamePrefixToMessage(message, prefix, extraSkipCheck = null) {
+    if (!prefix) {
+        return;
+    }
+
+    const formattedPrefix = `${prefix}: `;
+    if (typeof message.content === 'string') {
+        if (!message.content.startsWith(formattedPrefix) && !extraSkipCheck?.(message.content)) {
+            message.content = `${formattedPrefix}${message.content}`;
+        }
+        return;
+    }
+
+    if (Array.isArray(message.content)) {
+        const firstTextPart = message.content.find(part => part && part.type === 'text' && typeof part.text === 'string');
+        if (firstTextPart) {
+            if (!firstTextPart.text.startsWith(formattedPrefix) && !extraSkipCheck?.(firstTextPart.text)) {
+                firstTextPart.text = `${formattedPrefix}${firstTextPart.text}`;
+            }
+        } else {
+            message.content.unshift({ type: 'text', text: `${prefix}:` });
+        }
+    }
+}
+
+/**
+ * Appends string or multimodal array content onto an existing message without
+ * stringifying array parts.
+ * @param {object} targetMessage Target message to mutate in place
+ * @param {string|object[]} appendedContent Content to append
+ * @returns {void}
+ */
+function appendContentToMessage(targetMessage, appendedContent) {
+    if (typeof targetMessage.content === 'string' && typeof appendedContent === 'string') {
+        targetMessage.content += '\n\n' + appendedContent;
+        return;
+    }
+
+    const toParts = (content) => {
+        if (Array.isArray(content)) {
+            return content;
+        }
+        if (typeof content === 'string' && content.length > 0) {
+            return [{ type: 'text', text: content }];
+        }
+        return [];
+    };
+
+    const targetParts = [...toParts(targetMessage.content)];
+    for (const part of toParts(appendedContent)) {
+        if (part?.type === 'text' && targetParts.length > 0 && targetParts[targetParts.length - 1]?.type === 'text') {
+            targetParts[targetParts.length - 1] = {
+                ...targetParts[targetParts.length - 1],
+                text: `${targetParts[targetParts.length - 1].text}\n\n${part.text}`,
+            };
+        } else {
+            targetParts.push(part);
+        }
+    }
+
+    targetMessage.content = targetParts;
+}
+
 /**
  * Convert a prompt from the ChatML objects to the format used by Cohere.
  * @param {object[]} messages Array of messages
@@ -459,6 +696,7 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
  * @returns {{chatHistory: object[]}} Prompt for Cohere
  */
 export function convertCohereMessages(messages, names) {
+    messages = stripNonChatReplayFields(messages);
     if (messages.length === 0) {
         messages.unshift({
             role: 'user',
@@ -479,17 +717,13 @@ export function convertCohereMessages(messages, names) {
         // No names support (who would've thought)
         if (msg.name) {
             if (msg.role == 'system' && msg.name == 'example_assistant') {
-                if (names.charName && !msg.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(msg.content)) {
-                    msg.content = `${names.charName}: ${msg.content}`;
-                }
+                prependNamePrefixToMessage(msg, names.charName, text => names.startsWithGroupName(text));
             }
             if (msg.role == 'system' && msg.name == 'example_user') {
-                if (names.userName && !msg.content.startsWith(`${names.userName}: `)) {
-                    msg.content = `${names.userName}: ${msg.content}`;
-                }
+                prependNamePrefixToMessage(msg, names.userName);
             }
-            if (msg.role !== 'system' && !msg.content.startsWith(`${msg.name}: `)) {
-                msg.content = `${msg.name}: ${msg.content}`;
+            if (msg.role !== 'system') {
+                prependNamePrefixToMessage(msg, msg.name);
             }
             delete msg.name;
         }
@@ -529,9 +763,10 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
 
     const system_instruction = { parts: sysPrompt.map(text => ({ text })) };
     const toolNameMap = {};
+    const genuineToolCallIds = new Set();
 
-    // https://ai.google.dev/gemini-api/docs/latest-model#prefilled-model-turn-validation
-    const noPrefillModel = /gemini-3\.[67]-flash|gemini-3\.5-flash-lite|gemini-4/.test(model);
+    const geminiCaps = resolveModelCapabilities(model, { source: 'gemini' });
+    const noPrefillModel = geminiCaps.prefill === 'unsupported';
 
     const contents = [];
     messages.forEach((message, index) => {
@@ -543,23 +778,213 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
             message.role = noPrefillModel && index === messages.length - 1 ? 'user' : 'model';
         }
 
+        // When exact native Gemini Parts were captured for this model turn, replay them
+        // verbatim in original order so per-Part thoughtSignature, interleaved text,
+        // functionCall ids, and inlineData remain intact.
+        let replayedContentImages = [];
+        const canReplayNativeParts = (() => {
+            if (message.role !== 'model' || !Array.isArray(message.native_parts) || message.native_parts.length === 0) {
+                return false;
+            }
+            if (message.name) {
+                return false;
+            }
+            const parts = message.native_parts.filter(part => part && typeof part === 'object');
+            if (parts.length === 0) {
+                return false;
+            }
+            const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+            const nativeCalls = parts
+                .map(part => part.functionCall ?? part.function_call)
+                .filter(fc => fc && typeof fc === 'object' && fc.name);
+            if (nativeCalls.length !== toolCalls.length) {
+                return false;
+            }
+            if (toolCalls.length > 0) {
+                const nativeCallIds = new Set(
+                    nativeCalls
+                        .map(fc => (typeof fc.id === 'string' && fc.id.length > 0 ? fc.id : null))
+                        .filter(Boolean),
+                );
+                const nativeNameCounts = new Map();
+                for (const fc of nativeCalls) {
+                    const name = String(fc.name);
+                    nativeNameCounts.set(name, (nativeNameCounts.get(name) || 0) + 1);
+                }
+                for (const tc of toolCalls) {
+                    const tcId = typeof tc?.id === 'string' ? tc.id : '';
+                    const tcName = String(tc?.function?.name || '');
+                    if (nativeCallIds.size > 0 && tcId && !tcId.startsWith('gemini_call_') && !nativeCallIds.has(tcId)) {
+                        return false;
+                    }
+                    if (tcName) {
+                        const remaining = nativeNameCounts.get(tcName) || 0;
+                        if (remaining <= 0) {
+                            return false;
+                        }
+                        nativeNameCounts.set(tcName, remaining - 1);
+                    }
+                }
+            }
+            const nativeText = parts
+                .filter(part => !part.thought && typeof part.text === 'string')
+                .map(part => part.text)
+                .join('')
+                .replace(/\r/g, '')
+                .trim();
+            const normalizeImageMime = (mime) => {
+                const lower = String(mime || '').toLowerCase();
+                return lower === 'image/jpg' ? 'image/jpeg' : lower;
+            };
+            const nativeInlineImages = parts
+                .filter(part => !part.thought && (part.inlineData || part.inline_data || part.inlineDataRef))
+                .map(part => {
+                    const inline = part.inlineData ?? part.inline_data;
+                    if (inline && typeof inline === 'object') {
+                        return {
+                            kind: 'inline',
+                            mimeType: normalizeImageMime(inline.mimeType ?? inline.mime_type),
+                            data: String(inline.data ?? ''),
+                        };
+                    }
+                    const ref = part.inlineDataRef;
+                    return {
+                        kind: 'ref',
+                        mimeType: normalizeImageMime(ref?.mimeType ?? ref?.mime_type),
+                        url: String(ref?.url ?? ''),
+                    };
+                })
+                .filter(img => img.mimeType && (img.kind === 'ref' ? Boolean(img.url) : Boolean(img.data)));
+
+            if (Array.isArray(message.content)) {
+                const contentTexts = [];
+                const contentImages = [];
+                for (const item of message.content) {
+                    if (!item || typeof item !== 'object') {
+                        return false;
+                    }
+                    if (item.type === 'text' && typeof item.text === 'string') {
+                        contentTexts.push(item.text);
+                    } else if (item.type === 'image_url' && typeof item.image_url?.url === 'string') {
+                        const match = /^data:([^;]+);base64,(.*)$/s.exec(item.image_url.url);
+                        if (!match) {
+                            return false;
+                        }
+                        contentImages.push({ mimeType: normalizeImageMime(match[1]), data: match[2] });
+                    } else {
+                        return false;
+                    }
+                }
+                const expectedText = contentTexts.join('').replace(/\r/g, '').trim();
+                if (expectedText !== nativeText) {
+                    return false;
+                }
+                if (contentImages.length !== nativeInlineImages.length) {
+                    return false;
+                }
+                for (let imgIdx = 0; imgIdx < contentImages.length; imgIdx++) {
+                    if (contentImages[imgIdx].mimeType !== nativeInlineImages[imgIdx].mimeType) {
+                        return false;
+                    }
+                    if (nativeInlineImages[imgIdx].kind === 'inline'
+                        && contentImages[imgIdx].data !== nativeInlineImages[imgIdx].data) {
+                        return false;
+                    }
+                    if (nativeInlineImages[imgIdx].kind === 'ref' && !contentImages[imgIdx].data) {
+                        return false;
+                    }
+                }
+                replayedContentImages = contentImages;
+            } else {
+                if (nativeInlineImages.length > 0) {
+                    return false;
+                }
+                if (typeof message.content === 'string') {
+                    const expectedText = message.content.replace(/\r/g, '').trim();
+                    if (expectedText !== nativeText) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        })();
+
+        if (canReplayNativeParts) {
+            let replayedImageCursor = 0;
+            const nativeParts = message.native_parts
+                .filter(part => part && typeof part === 'object')
+                .map((part) => {
+                    const cloned = structuredClone(part);
+                    if (!cloned.thought && (cloned.inlineData || cloned.inline_data || cloned.inlineDataRef)) {
+                        const contentImage = replayedContentImages[replayedImageCursor++];
+                        if (!cloned.inlineData && !cloned.inline_data && cloned.inlineDataRef && contentImage) {
+                            cloned.inlineData = {
+                                mimeType: contentImage.mimeType,
+                                data: contentImage.data,
+                            };
+                            delete cloned.inlineDataRef;
+                        }
+                    }
+                    return cloned;
+                });
+            const fallbackToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+            let nativeCallIdx = 0;
+            for (const part of nativeParts) {
+                const fc = part.functionCall ?? part.function_call;
+                if (fc?.name) {
+                    const fallbackId = fallbackToolCalls[nativeCallIdx]?.id || `gemini_call_${nativeCallIdx + 1}`;
+                    nativeCallIdx += 1;
+                    if (typeof fc.id === 'string' && fc.id.length > 0) {
+                        toolNameMap[fc.id] = fc.name;
+                        genuineToolCallIds.add(fc.id);
+                    }
+                    if (fallbackId) {
+                        // Overwrite in chronological order so multi-turn fallback IDs
+                        // (`gemini_call_1`) resolve to the most recent model turn.
+                        toolNameMap[fallbackId] = fc.name;
+                        if (!(typeof fc.id === 'string' && fc.id.length > 0)) {
+                            genuineToolCallIds.delete(fallbackId);
+                        }
+                    }
+                }
+            }
+            for (const tc of fallbackToolCalls) {
+                if (tc?.id && tc?.function?.name && !Object.hasOwn(toolNameMap, tc.id)) {
+                    toolNameMap[tc.id] = tc.function.name;
+                }
+            }
+            if (nativeParts.length > 0) {
+                contents.push({
+                    role: message.role,
+                    parts: nativeParts,
+                });
+                return;
+            }
+        }
+        delete message.native_parts;
+        delete message.native_content_blocks;
+        delete message.responses_output_items;
+
         // Convert the content to an array of parts
         if (!Array.isArray(message.content)) {
-            const content = (() => {
-                const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-                const hasToolCallId = typeof message.tool_call_id === 'string' && message.tool_call_id.length > 0;
+            const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+            const hasToolCallId = typeof message.tool_call_id === 'string' && message.tool_call_id.length > 0;
 
-                if (hasToolCalls) {
-                    return { type: 'tool_calls', tool_calls: message.tool_calls };
+            if (hasToolCalls) {
+                const textStr = String(message.content ?? '');
+                const combined = [];
+                if (textStr.length > 0) {
+                    combined.push({ type: 'text', text: textStr });
                 }
-
-                if (hasToolCallId) {
-                    return { type: 'tool_call_id', tool_call_id: message.tool_call_id, content: String(message.content ?? '') };
-                }
-
-                return { type: 'text', text: String(message.content ?? '') };
-            })();
-            message.content = [content];
+                combined.push({ type: 'tool_calls', tool_calls: message.tool_calls });
+                message.content = combined;
+            } else if (hasToolCallId) {
+                message.content = [{ type: 'tool_call_id', tool_call_id: message.tool_call_id, content: String(message.content ?? '') }];
+            } else {
+                message.content = [{ type: 'text', text: String(message.content ?? '') }];
+            }
+        } else if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+            message.content = [...message.content, { type: 'tool_calls', tool_calls: message.tool_calls }];
         }
 
         // similar story as claude
@@ -603,7 +1028,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                     };
 
                     // https://ai.google.dev/gemini-api/docs/gemini-3#media_resolution
-                    if ((/gemini-3/.test(model) || /gemini-4/.test(model)) && mediaResolution) {
+                    if (geminiCaps.media.mediaResolution && mediaResolution) {
                         part.mediaResolution = {
                             level: mediaResolution,
                         };
@@ -617,23 +1042,36 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                 parts.push({ text: part.text });
             } else if (part.type === 'tool_call_id') {
                 const name = toolNameMap[part.tool_call_id] ?? 'unknown';
+                const hasGenuineId = Boolean(part.tool_call_id && genuineToolCallIds.has(part.tool_call_id));
                 parts.push({
                     functionResponse: {
                         name: name,
                         response: { name: name, content: part.content },
+                        ...(hasGenuineId ? { id: part.tool_call_id } : {}),
                     },
                 });
             } else if (part.type === 'tool_calls') {
                 part.tool_calls.forEach((toolCall) => {
+                    const rawId = typeof toolCall.id === 'string' ? toolCall.id : '';
+                    const isSyntheticFallback = /^gemini_call_\d+$/.test(rawId);
+                    const wireId = rawId && !isSyntheticFallback ? rawId : '';
                     parts.push({
                         functionCall: {
                             name: toolCall.function.name,
                             args: tryParse(toolCall.function.arguments) ?? toolCall.function.arguments,
+                            ...(wireId ? { id: wireId } : {}),
                         },
-                        ...(toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
+                        ...(message.role === 'model' && toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
                     });
 
-                    toolNameMap[toolCall.id] = toolCall.function.name;
+                    if (rawId) {
+                        toolNameMap[rawId] = toolCall.function.name;
+                        if (wireId) {
+                            genuineToolCallIds.add(wireId);
+                        } else {
+                            genuineToolCallIds.delete(rawId);
+                        }
+                    }
                 });
             } else if (part.type === 'image_url') {
                 const imageUrl = part.image_url?.url;
@@ -650,20 +1088,23 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
         });
 
         // https://ai.google.dev/gemini-api/docs/gemini-3#migrating_from_other_models
-        // Inject stored thought signatures, or fall back to bypass magic for Gemini 3
-        if (/gemini-3/.test(model) || /gemini-4/.test(model) || /gemini-2\.5/.test(model)) {
+        // Inject stored thought signatures, or fall back to bypass magic for Gemini 3/4
+        if (geminiCaps.media.thoughtSignature && message.role === 'model') {
             const skipSignatureMagic = 'skip_thought_signature_validator';
             const textSignature = message.signature;
 
             parts.forEach((part) => {
+                if (part.thoughtSignature) {
+                    return;
+                }
                 if (enableThoughtSignatures && textSignature && typeof part.text === 'string') {
                     part.thoughtSignature = textSignature;
-                } else if (/gemini-3/.test(model) || /gemini-4/.test(model)) {
-                    // Gemini 3: Fall back to bypass magic for function calls (mandatory) and images
+                } else if (geminiCaps.media.requiresToolThoughtSignature) {
+                    // Gemini 3/4: Fall back to bypass magic for function calls (mandatory) and images
                     if (part.functionCall && !part.thoughtSignature) {
                         part.thoughtSignature = skipSignatureMagic;
                     }
-                    if (/-image/.test(model) && message.role === 'model') {
+                    if (geminiCaps.media.requiresImageThoughtSignature) {
                         if (typeof part.text === 'string' || part.inlineData) {
                             part.thoughtSignature = skipSignatureMagic;
                         }
@@ -723,6 +1164,7 @@ export function convertAI21Messages(messages, names) {
     if (!Array.isArray(messages)) {
         return [];
     }
+    messages = stripNonChatReplayFields(messages);
 
     // Collect all the system messages up until the first instance of a non-system message, and then remove them from the messages array.
     let i = 0, systemPrompt = '';
@@ -795,6 +1237,7 @@ export function convertMistralMessages(messages, names) {
     if (!Array.isArray(messages)) {
         return [];
     }
+    messages = stripNonChatReplayFields(messages);
 
     // Make the last assistant message a prefill
     const prefixEnabled = getConfigValue('mistral.enablePrefix', false, 'boolean');
@@ -816,21 +1259,17 @@ export function convertMistralMessages(messages, names) {
             msg.tool_call_id = sanitizeToolId(msg.tool_call_id);
         }
         if (msg.role === 'system' && msg.name === 'example_assistant') {
-            if (names.charName && !msg.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(msg.content)) {
-                msg.content = `${names.charName}: ${msg.content}`;
-            }
+            prependNamePrefixToMessage(msg, names.charName, text => names.startsWithGroupName(text));
             delete msg.name;
         }
 
         if (msg.role === 'system' && msg.name === 'example_user') {
-            if (names.userName && !msg.content.startsWith(`${names.userName}: `)) {
-                msg.content = `${names.userName}: ${msg.content}`;
-            }
+            prependNamePrefixToMessage(msg, names.userName);
             delete msg.name;
         }
 
-        if (msg.name && msg.role !== 'system' && !msg.content.startsWith(`${msg.name}: `)) {
-            msg.content = `${msg.name}: ${msg.content}`;
+        if (msg.name && msg.role !== 'system') {
+            prependNamePrefixToMessage(msg, msg.name);
             delete msg.name;
         }
     });
@@ -847,7 +1286,7 @@ export function convertMistralMessages(messages, names) {
                 if (message.role === 'tool' && messages[i + 1].role === 'user') {
                     const lastUserMessage = messages.slice(0, i).findLastIndex(m => m.role === 'user' && m.content);
                     if (lastUserMessage !== -1) {
-                        messages[lastUserMessage].content += '\n\n' + messages[i + 1].content;
+                        appendContentToMessage(messages[lastUserMessage], messages[i + 1].content);
                         messages.splice(i + 1, 1);
                         rerun = true;
                     }
@@ -883,19 +1322,10 @@ export function convertXAIMessages(messages, names) {
             return;
         }
 
-        const needsCharNamePrefix = [
-            { role: 'assistant', condition: names.charName && !msg.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(msg.content) },
-            { role: 'system', name: 'example_assistant', condition: names.charName && !msg.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(msg.content) },
-            { role: 'system', name: 'example_user', condition: names.userName && !msg.content.startsWith(`${names.userName}: `) },
-        ];
-
-        const matchingRule = needsCharNamePrefix.find(rule =>
-            msg.role === rule.role && (!rule.name || msg.name === rule.name) && rule.condition,
-        );
-
-        if (matchingRule) {
-            const prefix = msg.role === 'system' && msg.name === 'example_user' ? names.userName : names.charName;
-            msg.content = `${prefix}: ${msg.content}`;
+        if (msg.role === 'assistant' || (msg.role === 'system' && msg.name === 'example_assistant')) {
+            prependNamePrefixToMessage(msg, names.charName, text => names.startsWithGroupName(text));
+        } else if (msg.role === 'system' && msg.name === 'example_user') {
+            prependNamePrefixToMessage(msg, names.userName);
         }
 
         delete msg.name;
@@ -921,6 +1351,17 @@ export function mergeMessages(messages, names, { strict = false, placeholders = 
     /** @type {Map<string,object>} */
     const contentTokens = new Map();
 
+    const prependPrefixKeepingTokens = (message, prefix) => {
+        const firstSegment = typeof message.content === 'string'
+            ? message.content.split('\n\n', 1)[0]
+            : '';
+        if (contentTokens.has(firstSegment)) {
+            message.content = `${prefix}:\n\n${message.content}`;
+        } else {
+            message.content = `${prefix}: ${message.content}`;
+        }
+    };
+
     // Remove names from the messages
     messages.forEach((message) => {
         if (!message.content) {
@@ -944,17 +1385,17 @@ export function mergeMessages(messages, names, { strict = false, placeholders = 
         }
         if (message.role === 'system' && message.name === 'example_assistant') {
             if (names.charName && !message.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(message.content)) {
-                message.content = `${names.charName}: ${message.content}`;
+                prependPrefixKeepingTokens(message, names.charName);
             }
         }
         if (message.role === 'system' && message.name === 'example_user') {
             if (names.userName && !message.content.startsWith(`${names.userName}: `)) {
-                message.content = `${names.userName}: ${message.content}`;
+                prependPrefixKeepingTokens(message, names.userName);
             }
         }
         if (message.name && message.role !== 'system') {
             if (!message.content.startsWith(`${message.name}: `)) {
-                message.content = `${message.name}: ${message.content}`;
+                prependPrefixKeepingTokens(message, message.name);
             }
         }
         if (message.role === 'tool' && !tools) {
@@ -963,28 +1404,51 @@ export function mergeMessages(messages, names, { strict = false, placeholders = 
         if (single) {
             if (message.role === 'assistant') {
                 if (names.charName && !message.content.startsWith(`${names.charName}: `) && !names.startsWithGroupName(message.content)) {
-                    message.content = `${names.charName}: ${message.content}`;
+                    prependPrefixKeepingTokens(message, names.charName);
                 }
             }
             if (message.role === 'user') {
                 if (names.userName && !message.content.startsWith(`${names.userName}: `)) {
-                    message.content = `${names.userName}: ${message.content}`;
+                    prependPrefixKeepingTokens(message, names.userName);
                 }
             }
 
             message.role = 'user';
+            delete message.native_content_blocks;
+            delete message.native_parts;
+            delete message.responses_output_items;
+            delete message.reasoning_blocks;
         }
         delete message.name;
         if (!tools) {
+            if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+                delete message.native_content_blocks;
+                delete message.native_parts;
+                delete message.responses_output_items;
+            }
             delete message.tool_calls;
             delete message.tool_call_id;
         }
     });
 
-    // Squash consecutive messages with the same role
+    const hasNativeReplayBlocks = (msg) => Boolean(
+        (Array.isArray(msg?.native_content_blocks) && msg.native_content_blocks.length > 0)
+        || (Array.isArray(msg?.native_parts) && msg.native_parts.length > 0)
+        || (Array.isArray(msg?.responses_output_items) && msg.responses_output_items.length > 0),
+    );
+
+    // Squash consecutive messages with the same role, refusing to merge across
+    // assistant turns carrying native replay envelopes (thinking signatures,
+    // pause_turn server tool blocks, encrypted reasoning items).
     messages.forEach((message) => {
-        if (mergedMessages.length > 0 && mergedMessages[mergedMessages.length - 1].role === message.role && message.content && message.role !== 'tool') {
-            mergedMessages[mergedMessages.length - 1].content += '\n\n' + message.content;
+        const prev = mergedMessages.length > 0 ? mergedMessages[mergedMessages.length - 1] : null;
+        if (prev
+            && prev.role === message.role
+            && message.content
+            && message.role !== 'tool'
+            && !hasNativeReplayBlocks(prev)
+            && !hasNativeReplayBlocks(message)) {
+            prev.content += '\n\n' + message.content;
         } else {
             mergedMessages.push(message);
         }
@@ -1367,59 +1831,12 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return budgetTokens;
     }
 
-    function getGemini3FlashBudget() {
-        // https://ai.google.dev/gemini-api/docs/models/gemini-3.7-flash
-        // Gemini 4 (Argon) drops `minimal` like Gemini 3.7 Flash and the Pro tier.
-        const noMinimalThinking = /gemini-3\.7-flash/.test(model) || /gemini-4/.test(model);
-        switch (reasoningEffort) {
-            case REASONING_EFFORT.auto:
-                return null;
-            case REASONING_EFFORT.min:
-            case 'minimal':
-                return noMinimalThinking ? 'low' : 'minimal';
-            case REASONING_EFFORT.low:
-                return 'low';
-            case REASONING_EFFORT.medium:
-                return 'medium';
-            case REASONING_EFFORT.high:
-                return 'high';
-            case REASONING_EFFORT.max:
-            case 'xhigh':
-                return 'high';
+    const geminiCaps = resolveModelCapabilities(model, { source: 'gemini' });
+    if (geminiCaps.reasoning.mode === 'thinking_level') {
+        if (reasoningEffort === 'off') {
+            return null;
         }
-
-        return null;
-    }
-
-    function getGemini3ProBudget() {
-        // Gemini 3.0 Pro only has low/high; 3.1+ adds medium.
-        const supportsMedium = /gemini-3\.[1-9]\d*-pro/.test(model);
-        switch (reasoningEffort) {
-            case REASONING_EFFORT.auto:
-                return null;
-            case REASONING_EFFORT.min:
-            case 'minimal':
-                return 'low';
-            case REASONING_EFFORT.low:
-                return 'low';
-            case REASONING_EFFORT.medium:
-                return supportsMedium ? 'medium' : 'low';
-            case REASONING_EFFORT.high:
-                return 'high';
-            case REASONING_EFFORT.max:
-            case 'xhigh':
-                return 'high';
-        }
-
-        return null;
-    }
-
-    if (/gemini-3[.\d]*-pro/.test(model)) {
-        return getGemini3ProBudget();
-    }
-
-    if (/gemini-3[.\d]*-flash/.test(model) || /gemini-4/.test(model)) {
-        return getGemini3FlashBudget();
+        return resolveReasoningEffort(reasoningEffort, geminiCaps) ?? null;
     }
 
     if (/flash-lite/.test(model)) {

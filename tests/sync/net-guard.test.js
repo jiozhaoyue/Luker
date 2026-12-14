@@ -7,7 +7,7 @@ import https from 'node:https';
 import storage from 'node-persist';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createSyncAgents, createSyncFetch, isProhibitedSyncAddress } from '../../src/sync/net-guard.js';
+import { createSyncAgents, createSyncFetch, isPrivateSyncPermitted, isProhibitedSyncAddress } from '../../src/sync/net-guard.js';
 import { ownerFromUser } from '../../src/sync/sync-service.js';
 import { startDnsFixture, startHttpFixture, startTlsFixture } from './_lib/network-fixtures.js';
 
@@ -245,14 +245,25 @@ describe('connection-bound sync policy', () => {
     test.each([
         ['8.8.8.8', 4, { a: ['8.8.8.8'], aaaa: [] }],
         ['2001:4860::8888', 6, { a: [], aaaa: ['2001:4860::8888'] }],
-    ])('validates public %s before local port-zero refusal without Internet access', async (address, family, answers) => {
+    ])('validates public %s before stopping dial without Internet access', async (address, family, answers) => {
         dns.setAnswers('peer.sync.test', answers);
         const observations = [];
-        const agents = createSyncAgents({ owner, enableAccounts: true, network: { resolveAll: dns.resolveAll, onValidatedDial: observation => observations.push(observation) } });
+        const stopped = Object.assign(new Error('Public dial stopped after validation'), { code: 'TEST_PUBLIC_DIAL_STOPPED' });
+        const agents = createSyncAgents({
+            owner,
+            enableAccounts: true,
+            network: {
+                resolveAll: dns.resolveAll,
+                onValidatedDial: observation => {
+                    observations.push(observation);
+                    throw stopped;
+                },
+            },
+        });
         cleanup.push(agents.destroy);
         await expect(new Promise((resolve, reject) => {
             http.get({ hostname: 'peer.sync.test', port: '0', agent: agents.httpAgent }, resolve).on('error', reject);
-        })).rejects.toMatchObject({ code: expect.stringMatching(/EADDRNOTAVAIL|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED/) });
+        })).rejects.toMatchObject({ code: 'TEST_PUBLIC_DIAL_STOPPED' });
         expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address, family, port: 0 })]);
         expect(server.hits).toEqual([]);
     });
@@ -302,16 +313,29 @@ describe('connection-bound sync policy', () => {
         expect(dns.queries).toHaveLength(4);
     });
     test('DNS rebinding blocks the next request without any profile change', async () => {
-        const agents = createSyncAgents({ owner, enableAccounts: true, network: { resolveAll: dns.resolveAll } });
+        const observations = [];
+        const stopped = Object.assign(new Error('Public dial stopped after validation'), { code: 'TEST_PUBLIC_DIAL_STOPPED' });
+        const agents = createSyncAgents({
+            owner,
+            enableAccounts: true,
+            network: {
+                resolveAll: dns.resolveAll,
+                onValidatedDial: observation => {
+                    observations.push(observation);
+                    throw stopped;
+                },
+            },
+        });
         cleanup.push(agents.destroy);
         dns.setAnswers('peer.sync.test', { a: ['8.8.8.8'], aaaa: [] });
         await expect(new Promise((resolve, reject) => {
             http.get({ hostname: 'peer.sync.test', port: '0', agent: agents.httpAgent }, resolve).on('error', reject);
-        })).rejects.toMatchObject({ code: 'EADDRNOTAVAIL' });
+        })).rejects.toMatchObject({ code: 'TEST_PUBLIC_DIAL_STOPPED' });
         dns.setAnswers('peer.sync.test', { a: ['127.0.0.1'], aaaa: [] });
         await expect(new Promise((resolve, reject) => {
             http.get(nameUrl(), { agent: agents.httpAgent }, resolve).on('error', reject);
         })).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
+        expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address: '8.8.8.8', family: 4, port: 0 })]);
         expect(server.hits).toEqual([]);
         expect(dns.queries).toHaveLength(4);
     });
@@ -377,5 +401,24 @@ describe('connection-bound sync policy', () => {
             transport.get(server.url.replace('http:', transport === https ? 'https:' : 'http:'), { agent: transport === https ? agents.httpsAgent : agents.httpAgent }, resolve).on('error', reject);
         })).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
         expect(server.hits).toEqual([]);
+    });
+});
+
+describe('isPrivateSyncPermitted', () => {
+    test('returns true when user accounts are disabled', async () => {
+        expect(await isPrivateSyncPermitted({}, { enableAccounts: false, allowPrivateAddressesForUsers: false })).toBe(true);
+    });
+    test('returns false when profile is missing or disabled', async () => {
+        const disabledOwner = { getCurrentProfile: async () => ({ handle: 'a', enabled: false, admin: true }) };
+        const missingOwner = { getCurrentProfile: async () => null };
+        expect(await isPrivateSyncPermitted(disabledOwner, { enableAccounts: true, allowPrivateAddressesForUsers: true })).toBe(false);
+        expect(await isPrivateSyncPermitted(missingOwner, { enableAccounts: true, allowPrivateAddressesForUsers: true })).toBe(false);
+    });
+    test('permits admins unconditionally and non-admins only when allowPrivateAddressesForUsers is true', async () => {
+        const adminOwner = { getCurrentProfile: async () => ({ handle: 'a', enabled: true, admin: true }) };
+        const userOwner = { getCurrentProfile: async () => ({ handle: 'u', enabled: true, admin: false }) };
+        expect(await isPrivateSyncPermitted(adminOwner, { enableAccounts: true, allowPrivateAddressesForUsers: false })).toBe(true);
+        expect(await isPrivateSyncPermitted(userOwner, { enableAccounts: true, allowPrivateAddressesForUsers: false })).toBe(false);
+        expect(await isPrivateSyncPermitted(userOwner, { enableAccounts: true, allowPrivateAddressesForUsers: true })).toBe(true);
     });
 });

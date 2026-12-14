@@ -9,7 +9,7 @@
 // "applied" globally: consumer plugins (vectors, memory-graph) look them up by id
 // and hand them to the EmbeddingService.
 
-import { event_types, eventSource, getRequestHeaders, saveSettingsDebounced } from '../../../script.js';
+import { event_types, eventSource, getRequestHeaders, saveSettings, saveSettingsDebounced } from '../../../script.js';
 import { extension_settings } from '../../extensions.js';
 import { EmbeddingService } from '../../embedding-service.js';
 import { Popup } from '../../popup.js';
@@ -593,27 +593,39 @@ export function createRerankProfileStub() {
 }
 
 /**
- * Delete a profile after confirmation.
+ * Delete a profile after optional confirmation, rolling back on save failure.
  * @param {'embed'|'rerank'} mode
  * @param {string} profileId
+ * @param {{ skipConfirm?: boolean }} [options]
  * @returns {Promise<boolean>}
  */
-async function deleteProfile(mode, profileId) {
+async function deleteProfile(mode, profileId, { skipConfirm = false } = {}) {
+    const profile = ensureProfilesArray().find(p => p && p.id === profileId && String(p.mode || '') === mode);
+    if (!profile) return false;
+    const confirmed = skipConfirm === true
+        ? true
+        : await Popup.show.confirm(t`Delete profile "${profile.name}"?`, '');
     const list = ensureProfilesArray();
-    const idx = list.findIndex(p => p && p.id === profileId && String(p.mode || '') === mode);
-    if (idx < 0) return false;
-    const profile = list[idx];
-    const confirmed = await Popup.show.confirm(t`Delete profile "${profile.name}"?`, '');
-    if (!confirmed) return false;
+    const idx = list.indexOf(profile);
+    if (!confirmed || idx < 0) return false;
 
     list.splice(idx, 1);
-    saveSettingsDebounced();
+    let saved;
+    try {
+        saved = await saveSettings();
+    } catch {
+        saved = { ok: false };
+    }
+    if (!saved?.ok) {
+        list.splice(idx, 0, profile);
+        return false;
+    }
     await eventSource.emit(event_types.CONNECTION_PROFILE_DELETED, profile);
     return true;
 }
 
-export const deleteEmbeddingProfile = (profileId) => deleteProfile(EMBED_MODE, profileId);
-export const deleteRerankProfile = (profileId) => deleteProfile(RERANK_MODE, profileId);
+export const deleteEmbeddingProfile = (profileId, options) => deleteProfile(EMBED_MODE, profileId, options);
+export const deleteRerankProfile = (profileId, options) => deleteProfile(RERANK_MODE, profileId, options);
 
 /**
  * Persist a pre-built embed profile (used by migrations).

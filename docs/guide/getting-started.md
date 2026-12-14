@@ -6,7 +6,7 @@ Luker runs on your own computer or phone. Pick the method that fits you — you 
 
 ## Standalone App
 
-Run the complete Luker server and interface inside a single app. Opening it shows the full interface — there is no terminal and no browser address.
+Run the Luker interface inside a native app. Full editions bundle the local Luker server inside the app, while mobile platforms also provide a Lite edition for connecting to an existing remote server.
 
 | Platform | How to get it | Requirements |
 | --- | --- | --- |
@@ -16,6 +16,15 @@ Run the complete Luker server and interface inside a single app. Opening it show
 | HarmonyOS | [Build from source](/guide/harmonyos) | Node.js >= 24.0, DevEco Studio |
 
 iPhone and iPad install Luker as a self-signed app, outside the App Store.
+
+### Full and Lite on Mobile
+
+Android, iOS, and HarmonyOS each provide two editions:
+
+- **Full** — bundles the local Luker server so the app runs standalone on the device and can also connect to a remote Luker server.
+- **Lite** — omits the local server for a smaller package and connects exclusively to an existing remote Luker server. Lite uses a separate app identifier and can be installed alongside Full on the same device.
+
+Desktop apps always include the local server.
 
 ## Docker
 
@@ -58,6 +67,58 @@ The default configuration binds the port to `127.0.0.1:8000`, allowing only loca
 ```bash
 docker compose pull
 docker compose up -d
+```
+
+## npm
+
+Install Luker as a global CLI command. Requires Node.js >= 24.0.
+
+### 1. Install
+
+```bash
+npm install -g @funnycups/luker
+```
+
+To install a pre-release or development build, append a channel tag:
+
+```bash
+# Release candidate
+npm install -g @funnycups/luker@rc
+
+# Rolling development build from the release branch
+npm install -g @funnycups/luker@dev
+```
+
+::: tip SQLite Storage Engine
+npm 11 skips native addon install scripts by default. To use the SQLite storage engine, pass `--allow-scripts=better-sqlite3` when installing:
+
+```bash
+npm install -g --allow-scripts=better-sqlite3 @funnycups/luker
+```
+:::
+
+### 2. Start the Server
+
+```bash
+luker
+```
+
+### 3. Data Directory
+
+The `luker` command stores its configuration, user data, server plugins, backups, and global third-party extensions under a single application data directory:
+
+| Platform | Location |
+| --- | --- |
+| macOS | `~/Library/Application Support/Luker` |
+| Windows | `%LOCALAPPDATA%\Luker\Data` |
+| Linux | `~/.local/share/Luker` |
+
+### 4. Update
+
+When a new release is available, confirm the in-app update prompt to install the target version, then restart the `luker` process. You can also update from the command line:
+
+```bash
+npm install -g @funnycups/luker
 ```
 
 ## Git Clone
@@ -118,7 +179,7 @@ http://localhost:8000
 ```
 
 ::: tip Standalone App Users
-The Desktop, Android, and HarmonyOS apps display the full interface when opened — there is no URL to visit in a separate browser.
+The Desktop app and the Full mobile editions open the full interface directly after launch. The Lite mobile editions prompt for a remote Luker server address on first launch.
 :::
 
 ### Configure API Connection
@@ -156,3 +217,4 @@ For a detailed migration guide, see [Migrating from SillyTavern](/guide/migratio
 - [Configure API Connections](/basics/connections) — Connect your LLM service
 - [Learn about Character Cards](/basics/character-cards) — Start your first roleplay
 - [Migrate from SillyTavern](/guide/migration) — If you're a SillyTavern user
+- [Explore User Settings](/features/user-settings-additions) — Find the desktop data directory, backup, sync and storage tools

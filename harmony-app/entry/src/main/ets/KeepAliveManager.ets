@@ -4,8 +4,12 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ImmersiveManager } from './ImmersiveManager';
+import { SafeAreaManager } from './SafeAreaManager';
 import { ExternalLinkSettings } from './ExternalLinkPolicy';
 import { RuntimeNotification } from './RuntimeNotification';
+import { AppConfig } from './AppConfig';
+import { BridgeEndpointInfo, buildBridgeEndpointInfo } from './LitePolicy';
+import { writeStartupDiagnostics as persistStartupDiagnostics } from './crash/StartupDiagnosticsStore';
 
 const TAG: string = 'luker.keepalive';
 const DOMAIN: number = 0xE1EC;
@@ -208,7 +212,8 @@ export class KeepAliveManager {
     }
     try {
       const mgr = context.resourceManager;
-      const title: string = mgr.getStringByNameSync('keepalive_notification_title');
+      const title: string = mgr.getStringByNameSync(
+        AppConfig.isLiteBuild() ? 'keepalive_notification_title_lite' : 'keepalive_notification_title');
       const text: string = mgr.getStringByNameSync('keepalive_notification_text',
         formatElapsed(Date.now() - KeepAliveManager.generationStartedAt));
       // A generation has no completion percentage; the elapsed time in the
@@ -256,6 +261,11 @@ function formatElapsed(ms: number): string {
 export class LukerHarmonyBridge {
   onOpenEndpointSettings: (() => void) | null = null;
   onReloadWebView: (() => void) | null = null;
+  onGetEndpoint: (() => BridgeEndpointInfo) | null = null;
+  onCaptureHeapSnapshot: (() => boolean) | null = null;
+  onStartPerformanceTrace: (() => boolean) | null = null;
+  onStopPerformanceTrace: (() => boolean) | null = null;
+  onIsPerformanceTraceRecording: (() => boolean) | null = null;
 
   setGenerationActive(active: boolean): void {
     KeepAliveManager.setGenerationActive(active === true);
@@ -263,6 +273,15 @@ export class LukerHarmonyBridge {
 
   setImmersiveModeEnabled(enabled: boolean): void {
     ImmersiveManager.setEnabled(enabled === true);
+  }
+
+  /**
+   * The page reports the background it is rendering (SillyTavern themes it),
+   * so the strips behind the system bars can match the current theme instead of
+   * being painted with a colour the app guessed at build time.
+   */
+  setPageBackgroundColor(color: string): void {
+    SafeAreaManager.setPageBackground(color);
   }
 
   setOpenExternalLinksInBrowser(enabled: boolean): void {
@@ -289,5 +308,41 @@ export class LukerHarmonyBridge {
 
   reloadWebView(): void {
     this.onReloadWebView?.();
+  }
+
+  getEndpoint(): BridgeEndpointInfo {
+    if (this.onGetEndpoint !== null) {
+      return this.onGetEndpoint();
+    }
+    return buildBridgeEndpointInfo(
+      AppConfig.resolveBaseUrl(),
+      AppConfig.usesLocalRuntime(),
+      AppConfig.isLiteBuild(),
+    );
+  }
+
+  writeStartupDiagnostics(json: string): void {
+    try {
+      const filesDir: string = KeepAliveManager.getAbilityContext().filesDir;
+      persistStartupDiagnostics(filesDir, String(json ?? ''));
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'writeStartupDiagnostics failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  captureHeapSnapshot(): boolean {
+    return this.onCaptureHeapSnapshot !== null ? this.onCaptureHeapSnapshot() : false;
+  }
+
+  startPerformanceTrace(): boolean {
+    return this.onStartPerformanceTrace !== null ? this.onStartPerformanceTrace() : false;
+  }
+
+  stopPerformanceTrace(): boolean {
+    return this.onStopPerformanceTrace !== null ? this.onStopPerformanceTrace() : false;
+  }
+
+  isPerformanceTraceRecording(): boolean {
+    return this.onIsPerformanceTraceRecording !== null ? this.onIsPerformanceTraceRecording() : false;
   }
 }

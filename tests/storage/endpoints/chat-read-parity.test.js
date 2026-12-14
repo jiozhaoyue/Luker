@@ -43,9 +43,6 @@ describe.each(ENDPOINT_HARNESSES)('chat read endpoints on $name', ({ mode }) => 
         });
     });
 
-    afterEach(async () => {
-        if (harness) await harness.cleanup();
-    });
 
     test('removed chat delta endpoints are no longer routed', async () => {
         await request(harness.server)
@@ -136,6 +133,17 @@ describe.each(ENDPOINT_HARNESSES)('chat read endpoints on $name', ({ mode }) => 
 
         const renamed = await getChatRepo().get(harness.handle, 'Alice', 'v1.2');
         expect(renamed).not.toBeNull();
+    });
+
+    test.each(['???', '..', '.'])('REGRESSION: /api/chats/rename returns 400 invalid_name for unsafe target %s', async (badTarget) => {
+        await getChatRepo().save(harness.handle, 'Alice', 'old', SAMPLE_HEADER, SAMPLE_MESSAGES, null);
+
+        const res = await request(harness.server)
+            .post('/api/chats/rename')
+            .send({ avatar_url: 'Alice.png', original_file: 'old.jsonl', renamed_file: badTarget, is_group: false })
+            .expect(400);
+        expect(res.body).toEqual({ error: 'invalid_name' });
+        expect(await getChatRepo().get(harness.handle, 'Alice', 'old')).not.toBeNull();
     });
 
     // --- /api/chats/delete ---
@@ -260,6 +268,14 @@ describe.each(ENDPOINT_HARNESSES)('chat read endpoints on $name', ({ mode }) => 
         const ids = res.body.map((r) => r.file_name);
         expect(ids).toContain('gchat-reef.jsonl');
         expect(ids.includes('gchat-harbor.jsonl')).toBe(false);
+    });
+
+    test.each(['..', '.', '..png'])('REGRESSION: /api/chats/search rejects unsafe avatar_url %s with 400 invalid_target', async (badAvatar) => {
+        const res = await request(harness.server)
+            .post('/api/chats/search')
+            .send({ query: '', avatar_url: badAvatar })
+            .expect(400);
+        expect(res.body).toEqual({ error: 'invalid_target' });
     });
 
     // --- /api/chats/recent ---

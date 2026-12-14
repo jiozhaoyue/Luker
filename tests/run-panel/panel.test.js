@@ -240,4 +240,209 @@ describe('createRunPanel', () => {
         expect(details.open).toBe(false);
         panel.destroy();
     });
+
+    describe('layout from the chat column gutter', () => {
+        const originalWidth = window.innerWidth;
+        function setViewport(width, sheldWidth) {
+            Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+            if (sheldWidth) document.documentElement.style.setProperty('--sheldWidth', sheldWidth);
+            else document.documentElement.style.removeProperty('--sheldWidth');
+        }
+        afterEach(() => setViewport(originalWidth, null));
+
+        test('desktop with a gutter that fits the sidebar auto-opens the sidebar', () => {
+            setViewport(1280, '50vw');
+            const store = createRunStore();
+            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-wide' });
+            panel.init();
+            store.startRun({ mode: 'search' });
+            const root = document.getElementById('test-run-panel-wide');
+            expect(root.dataset.layout).toBe('sidebar');
+            expect(root.dataset.state).toBe('open');
+            expect(document.getElementById('test-run-panel-wide-pill').hidden).toBe(true);
+            panel.destroy();
+        });
+
+        test('desktop with a gutter narrower than the sidebar uses the drawer, stays closed and shows the pill', async () => {
+            setViewport(1280, '70vw');
+            const store = createRunStore();
+            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-narrow' });
+            panel.init();
+            store.startRun({ mode: 'search' });
+            const root = document.getElementById('test-run-panel-narrow');
+            expect(root.dataset.layout).toBe('drawer');
+            expect(root.dataset.state).toBe('closed');
+            const pill = document.getElementById('test-run-panel-narrow-pill');
+            expect(pill.hidden).toBe(false);
+            pill.click();
+            await Promise.resolve();
+            expect(root.dataset.state).toBe('open');
+            panel.destroy();
+        });
+
+        test('mobile viewports keep auto-opening the drawer', () => {
+            setViewport(800, '100vw');
+            const store = createRunStore();
+            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-mobile' });
+            panel.init();
+            store.startRun({ mode: 'search' });
+            const root = document.getElementById('test-run-panel-mobile');
+            expect(root.dataset.layout).toBe('drawer');
+            expect(root.dataset.state).toBe('open');
+            panel.destroy();
+        });
+
+        test('changing Chat Width while mounted recomputes the layout', async () => {
+            setViewport(1280, '50vw');
+            const store = createRunStore();
+            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-recompute' });
+            panel.init();
+            store.startRun({ mode: 'search' });
+            const root = document.getElementById('test-run-panel-recompute');
+            expect(root.dataset.layout).toBe('sidebar');
+            document.documentElement.style.setProperty('--sheldWidth', '70vw');
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(root.dataset.layout).toBe('drawer');
+            panel.destroy();
+        });
+    });
+
+    test('pillOnStart keeps a closed panel and exposes capsule state across run lifecycle', async () => {
+        const store = createRunStore();
+        const pillFormatter = (run) => {
+            const active = run.rounds.filter(r => r.status === 'running').length;
+            if (active) return { visible: true, text: `Working ${active}`, tone: 'running', loading: true };
+            const failed = run.rounds.filter(r => r.status === 'failed').length;
+            return failed
+                ? { visible: true, text: `Failed ${failed}`, tone: 'error', loading: false }
+                : { visible: false };
+        };
+        const panel = createRunPanel({ store, t, idPrefix: 'pill-start-panel', autoOpen: false, pillOnStart: true, pillFormatter });
+        try {
+            panel.init();
+            const runId = store.startRun({ mode: 'image' });
+            const roundId = store.appendRound({ runId, round: { id: 'round-1', label: 'Generation #1' } });
+            const root = document.getElementById('pill-start-panel');
+            const pill = document.getElementById('pill-start-panel-pill');
+            expect(root.dataset.state).toBe('closed');
+            expect(pill.hidden).toBe(false);
+            expect(pill.textContent).toContain('Working 1');
+            expect(pill.dataset.tone).toBe('running');
+
+            store.setRoundStatus({ runId, roundId, status: 'failed' });
+            store.finishRun({ runId, status: 'error' });
+            expect(pill.hidden).toBe(false);
+            expect(pill.textContent).toContain('Failed 1');
+            expect(pill.dataset.tone).toBe('error');
+
+            pill.click();
+            await flushActivations();
+            expect(root.dataset.state).toBe('open');
+            expect(pill.hidden).toBe(true);
+            root.querySelector('[data-action="close"]').click();
+            expect(pill.hidden).toBe(false);
+            expect(pill.textContent).toContain('Failed 1');
+        } finally {
+            panel.destroy();
+        }
+    });
+
+    test('summaryFormatter replaces the default run counters', () => {
+        const store = createRunStore();
+        const panel = createRunPanel({
+            store,
+            t,
+            idPrefix: 'summary-panel',
+            autoOpen: true,
+            summaryFormatter: (run) => `Images ${run.rounds.length}`,
+        });
+        try {
+            panel.init();
+            const runId = store.startRun({ mode: 'image' });
+            store.appendRound({ runId, round: { id: 'round-1', label: 'Generation #1' } });
+            const summary = document.querySelector('#summary-panel .panel-summary');
+            expect(summary.textContent).toBe('Images 1');
+        } finally {
+            panel.destroy();
+        }
+    });
+
+    test('image section renders meta.imageUrl and keepOpenKinds leaves it expanded', () => {
+        const store = createRunStore();
+        const panel = createRunPanel({
+            store,
+            t,
+            idPrefix: 'image-panel',
+            autoOpen: true,
+            keepOpenKinds: ['image'],
+        });
+        try {
+            panel.init();
+            const runId = store.startRun({ mode: 'image' });
+            const roundId = store.appendRound({ runId, round: { id: 'round-1', label: 'Generation #1' } });
+            const sectionId = store.ensureSection({ runId, roundId, section: { id: 'image', kind: 'image', title: 'Image' } });
+            store.setSectionStatus({ runId, roundId, sectionId, status: 'done', meta: { imageUrl: '/user/images/result.png' } });
+            const section = document.querySelector('#image-panel [data-section-id="image"]');
+            const image = section.querySelector('img.section-image');
+            expect(image).not.toBeNull();
+            expect(image.getAttribute('src')).toBe('/user/images/result.png');
+            expect(section.querySelector('a.section-image-link').getAttribute('href')).toBe('/user/images/result.png');
+            expect(section.querySelector(':scope > details').open).toBe(true);
+        } finally {
+            panel.destroy();
+        }
+    });
+
+    test('pillOnStart exposes onOpen and refreshPill for custom capsule state', () => {
+        const store = createRunStore();
+        let capsuleText = 'alpha';
+        let opened = 0;
+        const panel = createRunPanel({
+            store,
+            t,
+            idPrefix: 'refresh-pill-panel',
+            autoOpen: false,
+            pillOnStart: true,
+            pillFormatter: () => ({ visible: true, text: capsuleText, tone: 'running', loading: true }),
+            onOpen: () => { opened += 1; },
+        });
+        try {
+            panel.init();
+            store.startRun({ mode: 'image' });
+            const root = document.getElementById('refresh-pill-panel');
+            const pill = document.getElementById('refresh-pill-panel-pill');
+            expect(pill.textContent).toContain('alpha');
+
+            capsuleText = 'beta';
+            panel.refreshPill();
+            expect(pill.textContent).toContain('beta');
+
+            panel.open();
+            expect(opened).toBe(1);
+            expect(root.dataset.state).toBe('open');
+        } finally {
+            panel.destroy();
+        }
+    });
+
+    test('autoCollapseRounds false leaves completed rounds expanded', () => {
+        const store = createRunStore();
+        const panel = createRunPanel({
+            store,
+            t,
+            idPrefix: 'rounds-open-panel',
+            autoOpen: true,
+            autoCollapseRounds: false,
+        });
+        try {
+            panel.init();
+            const runId = store.startRun({ mode: 'image' });
+            store.appendRound({ runId, round: { id: 'round-1', label: 'Generation #1' } });
+            store.finishRun({ runId, status: 'committed' });
+            const roundDetails = document.querySelector('#rounds-open-panel [data-round-id="round-1"] > details');
+            expect(roundDetails.open).toBe(true);
+        } finally {
+            panel.destroy();
+        }
+    });
 });

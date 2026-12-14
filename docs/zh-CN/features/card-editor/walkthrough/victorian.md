@@ -32,7 +32,7 @@
 ![Studio 入口](/images/walkthrough/victorian/step-01-studio-entry.png)
 
 ::: tip Studio 也适用于未启用 CardApp 的角色卡
-「角色卡编辑助手」对没有 CardApp 的角色卡使用[普通弹窗](/zh-CN/features/card-editor/popup)，包含 CardApp 的角色卡使用 Studio。Studio 按钮可以主动把任何卡引入 Studio，功能完整，涵盖记忆图节点类型、多 Agent 编排覆盖、正则脚本、世界书和角色卡内容；普通弹窗只支持修改角色卡内容和世界书条目。
+**「CardApp Studio」按钮可以为任意角色卡打开 Studio**，完整支持记忆图节点类型、多 Agent 编排覆盖、正则脚本、世界书与角色卡字段。
 :::
 
 ## 2. 描述题材，由 Studio 提出方案
@@ -125,15 +125,15 @@ Studio 会写出面板，并接入案件状态。
 
 ### b. 查看编排过程
 
-打开聊天区旁的**运行面板**（窄屏下从底部抽屉拉起），其中列出这个 agent 每一轮的思考、调用的工具与返回结果：
+打开**运行面板**悬浮窗（或打开**工作台 → 编排 → 运行**），其中列出这个 agent 每一轮的思考、调用的工具与返回结果：
 
 ![多 Agent 编排运行面板](/images/walkthrough/victorian/step-07b-stage-output.png)
 
-某一轮查错世界书、遗漏记忆或信息不足就提前结束时，可以在这里定位。编排失败时（API 配置错误、超时等），面板标出失败点，本轮改用普通生成。
+某一轮查错世界书、遗漏记忆或信息不足就提前结束时，可以在这里定位。编排失败时（API 配置错误等），面板标出失败点，本轮改用普通生成。
 
 ### c. 查看记忆图
 
-在扩展面板中打开 Memory 一节 →「查看图」，其中列出当前对话积累的节点与关系：
+打开**工作台**（快捷键 `Alt+W` 或魔杖菜单 → **工作台**），切换到**记忆图**标签页，即可查看当前对话积累的节点与关系：
 
 ![记忆图视图](/images/walkthrough/victorian/step-07c-memory-graph.png)
 

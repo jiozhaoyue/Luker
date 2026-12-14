@@ -1,8 +1,9 @@
 import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
-import { normalizeLookupText } from '../../util.js';
 import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
+import { randomUUID } from 'node:crypto';
+import { findNameMatch } from '../../util.js';
 
 // PgTransaction — pg-driver port of MysqlTransaction / SqliteTransaction.
 // Same handler surface and per-kind methods so Repos remain engine-agnostic.
@@ -50,8 +51,9 @@ export class PgTransaction {
     }
 
     async getResource(key)       { return this._h(key.kind, 'getResource').get(key); }
+    async readResource(key)      { return this._h(key.kind, 'readResource').read(key); }
     async putResource(key, rec)  { return this._h(key.kind, 'putResource').put(key, rec); }
-    async deleteResource(key)    { return this._h(key.kind, 'deleteResource').delete(key); }
+    async deleteResource(key, options) { return this._h(key.kind, 'deleteResource').delete(key, options); }
     async listResources(filter)  { return this._h(filter.kind, 'listResources').list(filter); }
 
     async putResourceIfMatch(key, expectedIntegrity, record) {
@@ -306,6 +308,11 @@ export function registerSettingsHandler(tx) {
             if (!r.rows.length) return null;
             return coerceJson(r.rows[0].doc);
         },
+        async read(key) {
+            const r = await client.query('SELECT doc FROM settings WHERE handle=$1', [key.handle]);
+            if (!r.rows.length) return { exists: false };
+            return { exists: true, valid: true, value: coerceJson(r.rows[0].doc) };
+        },
         async getResourceField(key, segments) {
             const r = await client.query(
                 'SELECT jsonb_typeof(doc #> $2::text[]) AS type, doc #> $2::text[] AS value FROM settings WHERE handle=$1',
@@ -360,6 +367,19 @@ export function registerPresetHandler(tx) {
             const parsed = coerceJson(r.rows[0].doc);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
             return null;
+        },
+        async read(key) {
+            const p = presetKeyToParams(key);
+            const r = await client.query(
+                'SELECT doc FROM presets WHERE handle=$1 AND dir_key=$2 AND name=$3',
+                [p.handle, p.dir_key, p.name],
+            );
+            if (!r.rows.length) return { exists: false };
+            const parsed = coerceJson(r.rows[0].doc);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { exists: true, valid: true, value: parsed };
+            }
+            return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
         },
         async put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'preset.name' });
@@ -445,11 +465,12 @@ export function registerWorldInfoHandler(tx) {
     const client = tx._client;
 
     async function listAllNames(handle) {
-        const r = await client.query('SELECT name FROM worlds WHERE handle=$1', [handle]);
+        const r = await client.query('SELECT name FROM worlds WHERE handle=$1 ORDER BY name ASC', [handle]);
         return r.rows;
     }
 
-    async function resolveCanonical(handle, requested) {
+    async function resolveCanonical(handle, requested, catalog) {
+        if (catalog) return findNameMatch(catalog, requested) || null;
         const trimmed = String(requested || '').trim();
         if (!trimmed) return null;
         // Exact match first (cheap path; VARCHAR comparison in Postgres is
@@ -460,11 +481,8 @@ export function registerWorldInfoHandler(tx) {
         );
         if (exactRows.rows.length) return exactRows.rows[0].name;
         // Tolerant fallback via normalizeLookupText (NFC + variation-selector strip).
-        const normalizedRequested = normalizeLookupText(trimmed);
-        if (!normalizedRequested) return null;
         const all = await listAllNames(handle);
-        const tolerant = all.find((r) => normalizeLookupText(r.name) === normalizedRequested);
-        return tolerant ? tolerant.name : null;
+        return findNameMatch(all.map(row => row.name), trimmed) || null;
     }
 
     tx._handlers.set('world', {
@@ -480,6 +498,20 @@ export function registerWorldInfoHandler(tx) {
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
             return parsed;
         },
+        async read(key) {
+            const canonical = await resolveCanonical(key.handle, key.name);
+            if (canonical == null) return { exists: false };
+            const r = await client.query(
+                'SELECT doc FROM worlds WHERE handle=$1 AND name=$2',
+                [key.handle, canonical],
+            );
+            if (!r.rows.length) return { exists: false };
+            const parsed = coerceJson(r.rows[0].doc);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return { exists: true, valid: false, canonical };
+            }
+            return { exists: true, valid: true, canonical, value: parsed, cacheEntry: null };
+        },
         async put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'world.name' });
             // Match FS behavior: if a tolerant match exists under a different
@@ -488,38 +520,45 @@ export function registerWorldInfoHandler(tx) {
             const canonical = await resolveCanonical(key.handle, key.name);
             const targetName = canonical ?? String(key.name || '').trim();
             if (!targetName) throw new Error(`world put: invalid name ${key.name}`);
+            const revision = randomUUID();
             await client.query(
-                `INSERT INTO worlds (handle, name, doc, updated_at) VALUES ($1, $2, $3::jsonb, $4)
-                 ON CONFLICT (handle, name) DO UPDATE SET doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at`,
-                [key.handle, targetName, JSON.stringify(record.doc), Date.now()],
+                `INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES ($1, $2, $3::jsonb, $4, $5)
+                 ON CONFLICT (handle, name) DO UPDATE SET doc = EXCLUDED.doc, updated_at = EXCLUDED.updated_at, revision = EXCLUDED.revision`,
+                [key.handle, targetName, JSON.stringify(record.doc), Date.now(), revision],
             );
+            return revision;
         },
-        async delete(key) {
-            const canonical = await resolveCanonical(key.handle, key.name);
-            if (canonical == null) return false;
+        async delete(key, { expectedVersion, resolvedTarget } = {}) {
+            const canonical = resolvedTarget === undefined ? await resolveCanonical(key.handle, key.name) : resolvedTarget?.locator ?? null;
+            if (canonical == null) {
+                if (expectedVersion !== undefined) throw new ConflictError('world_changed');
+                return false;
+            }
             const r = await client.query(
-                'DELETE FROM worlds WHERE handle=$1 AND name=$2',
-                [key.handle, canonical],
+                'DELETE FROM worlds WHERE handle=$1 AND name=$2' + (expectedVersion === undefined ? '' : ' AND revision=$3'),
+                expectedVersion === undefined ? [key.handle, canonical] : [key.handle, canonical, expectedVersion],
             );
+            if (expectedVersion !== undefined && !r.rowCount) throw new ConflictError('world_changed');
             return r.rowCount > 0;
         },
         async list(filter) {
             const r = await client.query(
-                'SELECT name, doc FROM worlds WHERE handle=$1 ORDER BY name ASC',
+                `SELECT name,
+                        CASE WHEN jsonb_typeof(doc) = 'object' AND jsonb_typeof(doc->'name') = 'string'
+                             THEN doc->>'name' END AS display_name,
+                        CASE WHEN jsonb_typeof(doc) = 'object' AND jsonb_typeof(doc->'extensions') = 'object'
+                             THEN doc->'extensions' END AS extensions
+                 FROM worlds WHERE handle=$1 ORDER BY name ASC`,
                 [filter.handle],
             );
             return r.rows.map((row) => {
-                let parsed = {};
-                const candidate = coerceJson(row.doc);
-                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-                    parsed = candidate;
-                }
-                const extensions = parsed.extensions && typeof parsed.extensions === 'object' && !Array.isArray(parsed.extensions)
-                    ? parsed.extensions
+                const candidateExt = row.extensions != null ? coerceJson(row.extensions) : null;
+                const extensions = candidateExt && typeof candidateExt === 'object' && !Array.isArray(candidateExt)
+                    ? candidateExt
                     : {};
                 return {
                     key: { kind: 'world', handle: filter.handle, name: row.name },
-                    name: parsed.name || row.name,
+                    name: row.display_name || row.name,
                     extensions,
                 };
             });
@@ -536,6 +575,22 @@ export function registerWorldInfoHandler(tx) {
 
     // Returns the canonical world name (no extension) — what WorldInfoRepo.get/save expect.
     tx.resolveWorldName = async (key) => resolveCanonical(key.handle, key.name);
+    tx.captureWorldInfoIdentity = async handle => {
+        const names = (await listAllNames(handle)).map(row => row.name);
+        return {
+            resolve: async requested => {
+                const name = await resolveCanonical(handle, requested, names);
+                return name === null ? null : { name, locator: name };
+            },
+            has: locator => names.includes(locator),
+        };
+    };
+    tx.getWorldInfoVersion = async (key) => {
+        const canonical = await resolveCanonical(key.handle, key.name);
+        if (canonical == null) return null;
+        const r = await client.query('SELECT revision FROM worlds WHERE handle=$1 AND name=$2', [key.handle, canonical]);
+        return r.rows[0]?.revision ?? null;
+    };
 }
 
 export function registerNamedDocHandler(tx) {
@@ -550,6 +605,18 @@ export function registerNamedDocHandler(tx) {
             const parsed = coerceJson(r.rows[0].doc);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
             return parsed;
+        },
+        async read(key) {
+            const r = await client.query(
+                'SELECT doc FROM named_docs WHERE handle=$1 AND bucket=$2 AND name=$3',
+                [key.handle, key.bucket, key.name],
+            );
+            if (!r.rows.length) return { exists: false };
+            const parsed = coerceJson(r.rows[0].doc);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { exists: true, valid: true, value: parsed };
+            }
+            return { exists: true, valid: false, detail: 'Document is not valid JSON.' };
         },
         async put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'named-doc.name' });

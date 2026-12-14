@@ -1,7 +1,135 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 const TICKET_PROTOCOL_PREFIX = 'luker-ws-ticket.';
+const TRANSIENT_SESSION_HEADER = 'X-Luker-Transient-Session';
+const RESPONSE_META_REQUEST_ID_HEADER = 'x-luker-request-id';
+const RESPONSE_META_GENERATION_ID_HEADER = 'x-luker-generation-id';
 const DEFAULT_RECONNECT_BACKOFF_MS = 500;
+// Retain request-id metadata lookup briefly after stream settle so outer fetch
+// wrappers that asynchronously construct a new Response from the drained body
+// can still resolve WS metadata via forwarded response headers.
+const SETTLED_META_RETENTION_MS = 60_000;
+
+/**
+ * Out-of-band Luker metadata store keyed by proxied `Response` instances.
+ * Internal server metadata (`generation_id`, `persisted`, `status`,
+ * `plain_text_function_call`, etc.) arrives on dedicated WS `meta` frames and
+ * is never mixed into `response.body`.
+ * @type {WeakMap<object, { latest: object | null, listeners: Set<(meta: object) => void> }>}
+ */
+const responseMetaStore = new WeakMap();
+
+/**
+ * Request-ID index (`requestId -> metaSlot`) used when an outer `window.fetch`
+ * wrapper returns a newly constructed `Response` (either preserving the
+ * `x-luker-request-id` / `x-luker-generation-id` headers, or correlated via
+ * `bindLukerResponseMeta` / explicit `requestId`).
+ * @type {Map<string, { latest: object | null, listeners: Set<(meta: object) => void> }>}
+ */
+const responseMetaByRequestId = new Map();
+
+function resolveResponseMetaSlot(response, requestId = '') {
+    const isObjectResponse = Boolean(response && (typeof response === 'object' || typeof response === 'function'));
+    if (isObjectResponse) {
+        const direct = responseMetaStore.get(response);
+        if (direct) return direct;
+        const headers = response.headers;
+        if (headers && typeof headers.get === 'function') {
+            const reqId = String(
+                headers.get(RESPONSE_META_REQUEST_ID_HEADER)
+                || headers.get(RESPONSE_META_GENERATION_ID_HEADER)
+                || '',
+            ).trim();
+            if (reqId) {
+                const byId = responseMetaByRequestId.get(reqId);
+                if (byId) {
+                    responseMetaStore.set(response, byId);
+                    return byId;
+                }
+            }
+        }
+    }
+    const explicitId = String(requestId || '').trim();
+    if (explicitId) {
+        const byExplicitId = responseMetaByRequestId.get(explicitId);
+        if (byExplicitId) {
+            if (isObjectResponse) {
+                responseMetaStore.set(response, byExplicitId);
+            }
+            return byExplicitId;
+        }
+    }
+    return null;
+}
+
+/**
+ * Bind an externally constructed `Response` (e.g., returned by an outer
+ * `window.fetch` wrapper that stripped custom headers) to an active or
+ * recently settled WS metadata slot using its request correlation ID.
+ * Returns `false` when no matching metadata slot exists.
+ * @param {Response|null|undefined} response
+ * @param {string} requestId
+ * @returns {boolean}
+ */
+export function bindLukerResponseMeta(response, requestId) {
+    if (!response || (typeof response !== 'object' && typeof response !== 'function')) return false;
+    const normalizedId = String(requestId || '').trim();
+    if (!normalizedId) return false;
+    const slot = responseMetaByRequestId.get(normalizedId);
+    if (!slot) return false;
+    responseMetaStore.set(response, slot);
+    return true;
+}
+
+/**
+ * Read the latest out-of-band Luker metadata received for a proxied Response.
+ * @param {Response|null|undefined} response
+ * @param {string} [requestId] Optional correlation request ID fallback when custom headers were stripped
+ * @returns {object|null}
+ */
+export function getLukerResponseMeta(response, requestId = '') {
+    const slot = resolveResponseMetaSlot(response, requestId);
+    return slot?.latest ? { ...slot.latest } : null;
+}
+
+/**
+ * Subscribe to out-of-band Luker metadata frames received for a proxied
+ * Response. Invokes `listener` immediately when metadata has already arrived.
+ * @param {Response|null|undefined} response
+ * @param {(meta: object) => void} listener
+ * @param {string} [requestId] Optional correlation request ID fallback when custom headers were stripped
+ * @returns {() => void} Disposer
+ */
+export function onLukerResponseMeta(response, listener, requestId = '') {
+    if ((!response && !requestId) || typeof listener !== 'function') return () => {};
+    const slot = resolveResponseMetaSlot(response, requestId);
+    if (!slot) return () => {};
+    if (slot.latest) {
+        try {
+            listener({ ...slot.latest });
+        } catch (err) {
+            console.error('[ws-delivery] onLukerResponseMeta listener threw:', err);
+        }
+    }
+    slot.listeners.add(listener);
+    return () => { slot.listeners.delete(listener); };
+}
+
+function readHeaderCaseInsensitive(headers, targetName) {
+    if (!headers || typeof headers !== 'object') return undefined;
+    const targetLower = String(targetName || '').toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (String(key).toLowerCase() === targetLower) {
+            const normalized = String(value ?? '').trim();
+            return normalized || undefined;
+        }
+    }
+    return undefined;
+}
+
+function readTransientSessionHeader(headers) {
+    return readHeaderCaseInsensitive(headers, TRANSIENT_SESSION_HEADER);
+}
 // Client-side stale-connection detector. The server pings on a fixed cadence
 // (see src/ws-delivery.js WS_SERVER_PING_INTERVAL_MS = 30_000). If we haven't
 // heard *anything* — ping frames, real data frames — from the server for
@@ -10,6 +138,19 @@ const DEFAULT_RECONNECT_BACKOFF_MS = 500;
 // a reconnect. Set to 3× the server ping interval so a single dropped ping
 // plus normal jitter doesn't trigger a false teardown.
 const CLIENT_STALE_THRESHOLD_MS = 90_000;
+// Active liveness probe window: the server pings every 30s, so 35s of silence
+// while requests are pending means one full ping interval plus 5s jitter has
+// elapsed without any inbound bytes; a 5s pong timeout tears down half-open
+// sockets instead of waiting out the full 90s stale threshold.
+const CLIENT_PROBE_IDLE_MS = 35_000;
+const CLIENT_PROBE_TIMEOUT_MS = 5_000;
+// Bound ticket minting + WebSocket handshake strictly below the server's 30s
+// ws-ticket TTL so a socket stuck in CONNECTING across background suspend or
+// network handoff cannot pin `connectInFlight` until OS TCP timeout (~100s).
+const CLIENT_CONNECT_TIMEOUT_MS = 10_000;
+// Coalesce bursty simultaneous online + visibilitychange triggers while letting
+// foreground return abort a CONNECTING handshake that has already stalled.
+const CLIENT_CONNECT_STALE_FOR_FORCE_MS = 3_000;
 // How often the client polls its own last-recv timestamp to detect the
 // zombie condition. Cheap timer; 10s cadence catches zombies within one
 // window without wasting cycles.
@@ -29,7 +170,15 @@ function uuidv4() {
     });
 }
 
-export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BACKOFF_MS } = {}) {
+export function createLukerDelivery({
+    reconnectBackoffMs = DEFAULT_RECONNECT_BACKOFF_MS,
+    staleThresholdMs = CLIENT_STALE_THRESHOLD_MS,
+    probeIdleMs = CLIENT_PROBE_IDLE_MS,
+    probeTimeoutMs = CLIENT_PROBE_TIMEOUT_MS,
+    staleCheckIntervalMs = CLIENT_STALE_CHECK_INTERVAL_MS,
+    connectTimeoutMs = CLIENT_CONNECT_TIMEOUT_MS,
+    connectStaleForForceMs = CLIENT_CONNECT_STALE_FOR_FORCE_MS,
+} = {}) {
     let ws = null;
     let ticketProvider = null;
     let closed = false;
@@ -39,6 +188,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
     // ws.readyState === OPEN in the browser but no bytes actually flow.
     let lastServerFrameAt = 0;
     let staleCheckTimer = null;
+    let probeTimer = null;
     // Concurrency guards for scheduleReconnect. Historically the reconnect
     // path could fire from FOUR independent sources (socket.onclose from a
     // network flap, `online` browser event, `visibilitychange:visible`, and
@@ -52,9 +202,94 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
     // any moment; extra calls collapse to no-ops.
     let reconnectTimer = null;
     let connectInFlight = null;
+    let connectGeneration = 0;
+    let connectingSocket = null;
+    let connectStartedAt = 0;
+    let connectTimer = null;
+    let abortCurrentConnect = null;
+
+    function clearConnectTimer() {
+        if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+        }
+    }
+
+    function abortInFlightConnect(reason) {
+        clearConnectTimer();
+        connectGeneration += 1;
+        const staleConnecting = connectingSocket;
+        connectingSocket = null;
+        if (staleConnecting) {
+            staleConnecting.onopen = null;
+            staleConnecting.onmessage = null;
+            staleConnecting.onerror = null;
+            staleConnecting.onclose = null;
+            try { staleConnecting.close(4001, reason); } catch { /* already closed */ }
+        }
+        const abortFn = abortCurrentConnect;
+        abortCurrentConnect = null;
+        connectInFlight = null;
+        connectStartedAt = 0;
+        if (typeof abortFn === 'function') {
+            abortFn(new Error(`ws connect aborted: ${reason}`));
+        }
+    }
+
+    function clearProbeTimer() {
+        if (probeTimer) {
+            clearTimeout(probeTimer);
+            probeTimer = null;
+        }
+    }
 
     function noteServerFrame() {
         lastServerFrameAt = Date.now();
+        clearProbeTimer();
+    }
+
+    function detachSocketAndReconnect(reason, closeCode = 4001) {
+        clearProbeTimer();
+        stopStaleCheck();
+        const oldSocket = ws;
+        ws = null;
+        if (oldSocket) {
+            // Detach listeners BEFORE closing so a half-open zombie socket
+            // stuck in WebSocket.CLOSING cannot stall reconnection or deliver
+            // late frames after we have moved on to a fresh socket.
+            oldSocket.onopen = null;
+            oldSocket.onmessage = null;
+            oldSocket.onerror = null;
+            oldSocket.onclose = null;
+            try { oldSocket.close(closeCode, reason); } catch { /* already closed */ }
+        }
+        if (!closed) {
+            scheduleReconnect();
+        }
+    }
+
+    function probeConnection(reason = 'probe') {
+        if (closed) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            if (!ws || pending.size > 0) {
+                forceReconnect(reason);
+            }
+            return;
+        }
+        if (probeTimer) return;
+        try {
+            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        } catch {
+            detachSocketAndReconnect(`${reason}:send-failed`, 4000);
+            return;
+        }
+        probeTimer = setTimeout(() => {
+            probeTimer = null;
+            if (closed) return;
+            console.warn(`[ws-delivery] probe timed out (${reason}) — force reconnect`);
+            detachSocketAndReconnect(`${reason}:probe-timeout`, 4000);
+        }, probeTimeoutMs);
+        if (typeof probeTimer?.unref === 'function') probeTimer.unref();
     }
 
     function startStaleCheck() {
@@ -63,17 +298,13 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             if (closed) return;
             if (!ws || ws.readyState !== WebSocket.OPEN) return;
             const age = Date.now() - lastServerFrameAt;
-            if (age > CLIENT_STALE_THRESHOLD_MS) {
-                // Zombie: no server frame in the whole window. ws.close() is
-                // graceful but may itself hang on a dead TCP; terminating the
-                // underlying socket is only possible via close() from the
-                // browser side. Call close() and let onclose fire scheduleReconnect.
-                // If the socket is truly dead the browser eventually surfaces
-                // onclose within a few seconds via its own OS-level detection.
+            if (age > staleThresholdMs) {
                 console.warn(`[ws-delivery] no server frame for ${age}ms — force reconnect`);
-                try { ws.close(4000, 'stale'); } catch { /* already closed */ }
+                detachSocketAndReconnect('stale', 4000);
+            } else if (pending.size > 0 && age > probeIdleMs) {
+                probeConnection('stale-probe');
             }
-        }, CLIENT_STALE_CHECK_INTERVAL_MS);
+        }, staleCheckIntervalMs);
         // Node's setInterval returns a Timeout with .unref(); browsers'
         // returns a number. In Jest (Node runtime) this prevents the interval
         // from keeping the event loop alive after tests finish. In the
@@ -115,14 +346,15 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
 
     function handleEntryTimeout(requestId, entry) {
         entry.timeoutTimer = null;
+        if (pending.get(requestId) !== entry) return;
         const secondsText = String(Math.round((entry.timeoutMs / 1000) * 10) / 10);
         const err = new DOMException(`No upstream activity for ${secondsText}s (request timed out)`, 'TimeoutError');
         console.warn(`[ws-delivery] request timed out request_id=${requestId} timeout_ms=${entry.timeoutMs}`);
-        unsubscribe(requestId, err);
+        unsubscribe(requestId, err, entry);
         try {
             if (typeof entry.onTimeout === 'function') entry.onTimeout(requestId);
         } catch (cbErr) {
-            console.warn('[ws-delivery] onTimeout callback threw:', cbErr?.message || cbErr);
+            console.error('[ws-delivery] onTimeout callback threw:', cbErr);
         }
     }
 
@@ -141,15 +373,67 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         // socket's onmessage handler stays wired up and delivers frames
         // into the same `pending` Map → chunk duplication.
         if (connectInFlight) return connectInFlight;
-        connectInFlight = (async () => {
-            const ticket = await ticketProvider();
+        const myGen = ++connectGeneration;
+        connectStartedAt = Date.now();
+        let rejectAttempt = null;
+        const attemptAbortPromise = new Promise((_, reject) => {
+            rejectAttempt = reject;
+        });
+        attemptAbortPromise.catch(() => {});
+        abortCurrentConnect = (err) => {
+            const rej = rejectAttempt;
+            rejectAttempt = null;
+            if (rej) rej(err);
+        };
+        if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+            clearConnectTimer();
+            connectTimer = setTimeout(() => {
+                connectTimer = null;
+                if (closed || connectGeneration !== myGen) return;
+                console.warn(`[ws-delivery] connect timed out after ${connectTimeoutMs}ms — aborting stalled handshake`);
+                abortInFlightConnect('connect-timeout');
+            }, connectTimeoutMs);
+            if (typeof connectTimer?.unref === 'function') connectTimer.unref();
+        }
+        const runConnect = (async () => {
+            const ticket = await Promise.race([ticketProvider(), attemptAbortPromise]);
+            if (closed || connectGeneration !== myGen) {
+                throw new Error('ws connect superseded');
+            }
             return new Promise((resolve, reject) => {
                 const proto = `${TICKET_PROTOCOL_PREFIX}${ticket}`;
                 const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
                 const socket = new WebSocket(`${wsProto}//${location.host}/api/ws-delivery`, [proto]);
+                connectingSocket = socket;
                 let settled = false;
-                socket.onopen = () => {
+                const failHandshake = (err) => {
+                    if (settled) return;
                     settled = true;
+                    socket.onopen = null;
+                    socket.onmessage = null;
+                    socket.onerror = null;
+                    socket.onclose = null;
+                    if (connectGeneration === myGen) clearConnectTimer();
+                    if (connectingSocket === socket) connectingSocket = null;
+                    reject(err);
+                };
+                abortCurrentConnect = (err) => {
+                    failHandshake(err);
+                };
+                socket.onopen = () => {
+                    if (closed || connectGeneration !== myGen) {
+                        socket.onopen = null;
+                        socket.onmessage = null;
+                        socket.onerror = null;
+                        socket.onclose = null;
+                        try { socket.close(4001, 'superseded'); } catch { /* ignore */ }
+                        failHandshake(new Error('ws connect superseded'));
+                        return;
+                    }
+                    settled = true;
+                    clearConnectTimer();
+                    if (connectingSocket === socket) connectingSocket = null;
+                    abortCurrentConnect = null;
                     ws = socket;
                     noteServerFrame();
                     setupHandlers(socket);
@@ -163,24 +447,37 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                     // longer clobbers this so mid-life protocol errors are logged
                     // instead of silently vanishing.
                     if (!settled) {
-                        settled = true;
                         console.warn('[ws-delivery] connect failed');
-                        reject(new Error('ws connection failed'));
+                        failHandshake(new Error('ws connection failed'));
                     } else {
                         console.warn('[ws-delivery] socket error', evt?.message || '');
                     }
                 };
                 socket.onclose = (evt) => {
-                    if (ws === socket) ws = null;
+                    if (!settled) {
+                        console.warn(`[ws-delivery] closed before open code=${evt?.code} reason="${evt?.reason || ''}"`);
+                        failHandshake(new Error(`ws closed before open (${evt?.code || 0})`));
+                        return;
+                    }
+                    if (ws !== socket) return;
+                    ws = null;
+                    clearProbeTimer();
                     stopStaleCheck();
                     console.warn(`[ws-delivery] closed code=${evt?.code} reason="${evt?.reason || ''}" wasClean=${evt?.wasClean}`);
                     if (!closed) scheduleReconnect();
                 };
             });
         })().finally(() => {
-            connectInFlight = null;
+            if (connectGeneration === myGen) {
+                clearConnectTimer();
+                connectingSocket = null;
+                abortCurrentConnect = null;
+                connectInFlight = null;
+                connectStartedAt = 0;
+            }
         });
-        return connectInFlight;
+        connectInFlight = runConnect;
+        return runConnect;
     }
 
     function setupHandlers(socket) {
@@ -197,6 +494,9 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 } catch { /* socket died mid-reply; onclose will fire */ }
                 return;
             }
+            if (msg.type === 'pong') {
+                return;
+            }
             const entry = pending.get(msg.request_id);
             if (!entry) {
                 // Late frame for a request_id we've already GC'd (unsubscribed
@@ -209,6 +509,10 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 return;
             }
             if (msg.type === 'head') {
+                if (typeof msg.seq === 'number') {
+                    if (msg.seq <= entry.lastSeq && entry.headResolved) return;
+                    if (msg.seq > entry.lastSeq) entry.lastSeq = msg.seq;
+                }
                 // Upstream status/headers passthrough. Resolves the promise
                 // proxiedFetch is awaiting so it can construct `new Response`
                 // with correct status. Server dispatch contract: always emit
@@ -221,7 +525,10 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 }
                 armEntryTimer(msg.request_id, entry);
             } else if (msg.type === 'chunk') {
-                if (typeof msg.seq === 'number') entry.lastSeq = msg.seq;
+                if (typeof msg.seq === 'number') {
+                    if (msg.seq <= entry.lastSeq) return;
+                    entry.lastSeq = msg.seq;
+                }
                 armEntryTimer(msg.request_id, entry);
                 // Fallback: if head frame never arrived (dispatch bug / very
                 // old server), resolve with 200 so the caller doesn't hang.
@@ -231,6 +538,19 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 }
                 const bytes = Uint8Array.from(atob(msg.data), c => c.charCodeAt(0));
                 try { entry.controller.enqueue(bytes); } catch { /* ignore */ }
+            } else if (msg.type === 'meta') {
+                if (typeof msg.seq === 'number') {
+                    if (msg.seq <= entry.lastSeq) return;
+                    entry.lastSeq = msg.seq;
+                }
+                armEntryTimer(msg.request_id, entry);
+                const incoming = (msg.meta && typeof msg.meta === 'object') ? msg.meta : {};
+                entry.meta = { ...(entry.meta || {}), ...incoming };
+                if (typeof entry.onMeta === 'function') {
+                    try { entry.onMeta({ ...entry.meta }); } catch (cbErr) {
+                        console.error('[ws-delivery] onMeta callback threw:', cbErr);
+                    }
+                }
             } else if (msg.type === 'end') {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
@@ -241,6 +561,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 }
                 try { entry.controller.close(); } catch { /* ignore */ }
                 pending.delete(msg.request_id);
+                entry.onSettle?.();
             } else if (msg.type === 'error') {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
@@ -258,29 +579,73 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                     }
                     try { entry.controller.error(abortErr); } catch { /* ignore */ }
                     pending.delete(msg.request_id);
+                    entry.onSettle?.();
                     if (typeof entry.onServerAbort === 'function') {
                         try { entry.onServerAbort(msg.request_id, msg); } catch (cbErr) {
-                            console.warn('[ws-delivery] onServerAbort callback threw:', cbErr?.message || cbErr);
+                            console.error('[ws-delivery] onServerAbort callback threw:', cbErr);
                         }
                     }
                     return;
                 }
+                // Replay buffer was released after server persisted the reply
+                // to chat storage. Surface as a tagged AbortError so retry loops
+                // never duplicate the generation, and notify the page to finalize
+                // the recovered message cleanly.
+                if (msg.code === 'replay_persisted') {
+                    const persistedErr = new DOMException(
+                        msg.message || 'Generation completed and persisted on server',
+                        'AbortError',
+                    );
+                    persistedErr.lukerReplayPersisted = true;
+                    if (!entry.headResolved) {
+                        entry.headResolved = true;
+                        entry.rejectHead(persistedErr);
+                    }
+                    try { entry.controller.error(persistedErr); } catch { /* ignore */ }
+                    pending.delete(msg.request_id);
+                    entry.onSettle?.();
+                    if (typeof entry.onReplayPersisted === 'function') {
+                        try { entry.onReplayPersisted(msg.request_id, msg); } catch (cbErr) {
+                            console.error('[ws-delivery] onReplayPersisted callback threw:', cbErr);
+                        }
+                    }
+                    return;
+                }
+                // Replay buffer was released/evicted without server persistence
+                // (e.g. already ACKed or evicted). Mark non-retriable so
+                // withProfileRetry never replays the whole generation request.
+                if (msg.code === 'replay_unavailable') {
+                    const unavailableErr = new Error(msg.message || 'Generation replay buffer is no longer available.');
+                    unavailableErr.code = 'replay_unavailable';
+                    unavailableErr.nonRetryable = true;
+                    if (!entry.headResolved) {
+                        entry.headResolved = true;
+                        entry.rejectHead(unavailableErr);
+                    }
+                    try { entry.controller.error(unavailableErr); } catch { /* ignore */ }
+                    pending.delete(msg.request_id);
+                    entry.onSettle?.();
+                    return;
+                }
                 // Structured error frame from dispatch (thrown Error path).
                 // If head hasn't resolved, surface as HTTP 502 with the
-                // error message as body so callers can do `await response.text()`
-                // or `await response.json()` for diagnostics without hanging.
-                // If head already resolved (error mid-stream), error the
-                // caller's stream so `for await response.body` throws.
+                // legacy handler's JSON error body so every backend client
+                // (chat-completion, kobold, text-generation) can parse the
+                // message and show the user-visible failure. If head already
+                // resolved (error mid-stream), error the caller's stream so
+                // `for await response.body` throws.
                 if (!entry.headResolved) {
                     entry.headResolved = true;
                     const errMsg = msg.message || msg.code || 'ws delivery error';
-                    entry.resolveHead({ status: 502, headers: { 'content-type': 'text/plain' } });
-                    try { entry.controller.enqueue(new TextEncoder().encode(errMsg)); } catch { /* ignore */ }
+                    const body = JSON.stringify({ error: { message: errMsg } });
+                    entry.resolveHead({ status: 502, headers: { 'content-type': 'application/json' } });
+                    try { entry.controller.enqueue(new TextEncoder().encode(body)); } catch { /* ignore */ }
                     try { entry.controller.close(); } catch { /* ignore */ }
                 } else {
                     try { entry.controller.error(new Error(msg.message || msg.code || 'ws delivery error')); } catch { /* ignore */ }
                 }
                 pending.delete(msg.request_id);
+                entry.onSettle?.();
             }
         };
         // NOTE: onclose and onerror are intentionally NOT re-installed here.
@@ -299,10 +664,12 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         // chunk fans out N times → `text += replyDelta` triplicates
         // streaming text (`"你你你好好好"` bug).
         if (closed) return;
+        if (ws && ws.readyState === WebSocket.OPEN) return;
         if (reconnectTimer || connectInFlight) return;
         reconnectTimer = setTimeout(async () => {
             reconnectTimer = null;
             if (closed) return;
+            if (ws && ws.readyState === WebSocket.OPEN) return;
             try {
                 await connectOnce();
                 // Re-subscribe / resume all pending. Always use `resume` with
@@ -312,9 +679,15 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 // head/first-chunk frame if it landed while the socket was
                 // closing.
                 for (const [requestId, entry] of pending.entries()) {
+                    if (closed || !ws || ws.readyState !== WebSocket.OPEN) break;
                     const fromSeq = entry.lastSeq > 0 ? entry.lastSeq + 1 : 1;
                     console.info(`[ws-delivery] resume request_id=${requestId} from_seq=${fromSeq}`);
-                    ws.send(JSON.stringify({ type: 'resume', request_id: requestId, from_seq: fromSeq }));
+                    ws.send(JSON.stringify({
+                        type: 'resume',
+                        request_id: requestId,
+                        from_seq: fromSeq,
+                        ...(entry.transientSessionId ? { transient_session_id: entry.transientSessionId } : {}),
+                    }));
                 }
             } catch (err) {
                 console.warn('[ws-delivery] reconnect failed, retrying:', err?.message || err);
@@ -330,10 +703,17 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
     // fires and reconnect runs the resume loop with pending intact.
     function forceReconnect(reason) {
         if (closed) return;
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        if (ws) {
             console.info(`[ws-delivery] force reconnect: ${reason}`);
-            try { ws.close(4001, reason); } catch { /* ignore */ }
-        } else if (!ws) {
+            detachSocketAndReconnect(reason, 4001);
+        } else if (connectInFlight) {
+            const connectAge = connectStartedAt > 0 ? Date.now() - connectStartedAt : 0;
+            if (connectAge >= connectStaleForForceMs) {
+                console.warn(`[ws-delivery] aborting stalled connect (${connectAge}ms): ${reason}`);
+                abortInFlightConnect(reason);
+                scheduleReconnect();
+            }
+        } else {
             // No live socket and none in-flight — kick off a reconnect
             // immediately instead of waiting for the next backoff tick.
             console.info(`[ws-delivery] force reconnect (no live socket): ${reason}`);
@@ -343,9 +723,13 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
 
     function subscribeInternal(requestId, initialHeaders, fromSeq, options = {}) {
         let controller;
+        let entry = null;
         const stream = new ReadableStream({
             start(c) { controller = c; },
-            cancel() { unsubscribe(requestId); },
+            cancel() {
+                if (!entry || pending.get(requestId) !== entry) return;
+                unsubscribe(requestId, null, entry);
+            },
         });
         // headPromise resolves with upstream {status, headers} from the
         // dispatch's `head` frame. proxiedFetch awaits this before
@@ -362,10 +746,14 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         let resolveHead;
         let rejectHead;
         const headPromise = new Promise((res, rej) => { resolveHead = res; rejectHead = rej; });
-        const entry = {
+        const transientSessionId = typeof options.transientSessionId === 'string' && options.transientSessionId.trim()
+            ? options.transientSessionId.trim()
+            : undefined;
+        entry = {
             controller,
             lastSeq: fromSeq > 0 ? fromSeq - 1 : 0,
             initialHeaders,
+            transientSessionId,
             resolveHead,
             rejectHead,
             headResolved: false,
@@ -378,14 +766,40 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             // its own AbortController so retry / auto-continue paths see a
             // user-style stop, not a retriable transport failure.
             onServerAbort: typeof options.onServerAbort === 'function' ? options.onServerAbort : null,
+            onReplayPersisted: typeof options.onReplayPersisted === 'function' ? options.onReplayPersisted : null,
+            onMeta: typeof options.onMeta === 'function' ? options.onMeta : null,
+            onSettle: typeof options.onSettle === 'function' ? options.onSettle : null,
+            meta: null,
             timeoutTimer: null,
             detachAbort: null,
         };
+        // Register the new entry BEFORE settling any superseded attempt so a
+        // re-entrant unsubscribe inside previousEntry.onSettle cannot touch us.
+        const previousEntry = pending.get(requestId);
         pending.set(requestId, entry);
+        if (previousEntry && previousEntry !== entry) {
+            disarmEntryTimer(previousEntry);
+            detachAbortListener(previousEntry);
+            if (!previousEntry.headResolved) {
+                previousEntry.headResolved = true;
+                previousEntry.rejectHead(new DOMException('ws-delivery: subscription superseded', 'AbortError'));
+            }
+            try { previousEntry.controller?.close(); } catch { /* ignore */ }
+            previousEntry.onSettle?.();
+        }
         if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify(fromSeq > 0
-                ? { type: 'resume', request_id: requestId, from_seq: fromSeq }
-                : { type: 'subscribe', request_id: requestId }));
+                ? {
+                    type: 'resume',
+                    request_id: requestId,
+                    from_seq: fromSeq,
+                    ...(transientSessionId ? { transient_session_id: transientSessionId } : {}),
+                }
+                : {
+                    type: 'subscribe',
+                    request_id: requestId,
+                    ...(transientSessionId ? { transient_session_id: transientSessionId } : {}),
+                }));
         } else {
             // Queued: pending is populated so reconnect's resume loop will
             // pick this up. Log so a hung request in this state is diagnosable.
@@ -401,11 +815,12 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         const callerSignal = options.signal;
         if (callerSignal && typeof callerSignal.addEventListener === 'function') {
             const onAbort = () => {
+                if (pending.get(requestId) !== entry) return;
                 const abortErr = new DOMException('The user aborted a request.', 'AbortError');
-                unsubscribe(requestId, abortErr);
+                unsubscribe(requestId, abortErr, entry);
                 if (typeof options.onAbort === 'function') {
                     try { options.onAbort(requestId); } catch (cbErr) {
-                        console.warn('[ws-delivery] onAbort callback threw:', cbErr?.message || cbErr);
+                        console.error('[ws-delivery] onAbort callback threw:', cbErr);
                     }
                 }
             };
@@ -419,12 +834,17 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         return {
             stream,
             headPromise,
-            unsubscribe: (reason) => unsubscribe(requestId, reason),
+            unsubscribe: (reason) => unsubscribe(requestId, reason, entry),
         };
     }
 
-    function unsubscribe(requestId, reason = null) {
+    function unsubscribe(requestId, reason = null, expectedEntry = null) {
         const entry = pending.get(requestId);
+        if (expectedEntry && entry !== expectedEntry) {
+            disarmEntryTimer(expectedEntry);
+            detachAbortListener(expectedEntry);
+            return;
+        }
         disarmEntryTimer(entry);
         detachAbortListener(entry);
         if (ws && ws.readyState === WebSocket.OPEN) {
@@ -460,12 +880,22 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             }
         }
         pending.delete(requestId);
+        entry?.onSettle?.();
     }
 
     return {
         async connect(provider) {
             ticketProvider = provider;
-            await connectOnce();
+            try {
+                await connectOnce();
+            } catch (err) {
+                // Keep retrying in the background even if the initial handshake
+                // fails or hits connectTimeoutMs (which detaches socket.onclose).
+                if (!closed) {
+                    scheduleReconnect();
+                }
+                throw err;
+            }
         },
         subscribe(requestId, initialHeaders, options = {}) {
             // Always request replay from seq 1 to avoid a race: server-side
@@ -475,8 +905,8 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             // `resume {from_seq: 1}` replays from the start of the stream.
             return subscribeInternal(requestId, initialHeaders || {}, 1, options);
         },
-        resume(requestId, fromSeq) {
-            return subscribeInternal(requestId, {}, fromSeq);
+        resume(requestId, fromSeq, options = {}) {
+            return subscribeInternal(requestId, {}, fromSeq, options);
         },
         isConnected() { return ws !== null && ws.readyState === WebSocket.OPEN; },
         // Exposed so page-lifecycle hooks (visibilitychange/online, installed
@@ -484,14 +914,24 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         // detect the tab just came out of a background/offline state where
         // the WS may have died silently.
         forceReconnect,
+        probeConnection,
         close() {
             closed = true;
+            clearProbeTimer();
+            abortInFlightConnect('closed');
             stopStaleCheck();
             if (reconnectTimer) {
                 clearTimeout(reconnectTimer);
                 reconnectTimer = null;
             }
-            if (ws) ws.close();
+            if (ws) {
+                ws.onopen = null;
+                ws.onmessage = null;
+                ws.onerror = null;
+                ws.onclose = null;
+                try { ws.close(); } catch { /* already closed */ }
+                ws = null;
+            }
             // Settle every pending entry before clearing the map. Otherwise
             // callers still `await`ing headPromise / reader.read() hang
             // forever, orphaning their async chains (see unsubscribe).
@@ -505,6 +945,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 if (entry.controller) {
                     try { entry.controller.error(new Error('ws-delivery: closed')); } catch { /* ignore */ }
                 }
+                entry.onSettle?.();
             }
             pending.clear();
         },
@@ -529,9 +970,11 @@ export function installLifecycleHooks(delivery) {
     const onVisibilityChange = () => {
         if (document.visibilityState !== 'visible') return;
         if (delivery.isConnected()) {
-            // Alive but may be a zombie the OS hasn't reaped — the stale-check
-            // timer will handle it within CLIENT_STALE_THRESHOLD_MS. No need
-            // to tear a good connection just because the tab was hidden.
+            // A socket returning from background suspend often still reports
+            // readyState === OPEN while its underlying TCP is half-open. Send
+            // a lightweight ping probe so live sockets stay untouched while
+            // zombies reconnect within seconds instead of waiting 90s.
+            delivery.probeConnection?.('visibilitychange:visible');
             return;
         }
         delivery.forceReconnect('visibilitychange:visible');
@@ -552,7 +995,11 @@ export const PROXY_PATTERNS = [
     '/api/backends/text-completions/generate',
     '/api/backends/kobold/generate',
     '/api/novelai/generate',
+    '/api/google/generate-image',
+    '/api/openai/generate-image',
+    '/api/openrouter/image/generate',
     '/api/sd/generate',
+    '/api/sd/chat-image/generate',
     '/api/sd/comfy/generate',
     '/api/sd/drawthings/generate',
     '/api/sd/together/generate',
@@ -579,12 +1026,12 @@ function defaultShouldProxy(url) {
 
 export function installFetchProxy(delivery, options = {}) {
     // Default target = top window; iframe callers pass `iframe.contentWindow`
-    // so the proxy lands in the iframe's realm. TavernHelper (JS-Slash-Runner)
-    // and similar third-party runtimes execute user scripts inside a
-    // `TH-render` iframe whose own `window.fetch` was never proxied, so calls
-    // to `/api/backends/*/generate` from those scripts hit the runner's
-    // immediate `{}` body and never subscribe to the WS delivery — see
-    // installFetchProxyForAllIframes below for the iframe lifecycle driver.
+    // so the proxy lands in the iframe's realm. Script runtimes that sandbox
+    // user scripts inside their own same-origin iframe leave that iframe's
+    // `window.fetch` unproxied, so calls to `/api/backends/*/generate` from
+    // those scripts hit the runner's immediate `{}` body and never subscribe
+    // to the WS delivery — see installFetchProxyForAllIframes below for the
+    // iframe lifecycle driver.
     const targetWindow = options.targetWindow || window;
 
     // Idempotency: re-install on the same window is a no-op that returns the
@@ -619,13 +1066,15 @@ export function installFetchProxy(delivery, options = {}) {
     // Fire-and-forget POST to notify the server that a proxied generation
     // was aborted client-side. The server endpoint may not exist yet; any
     // error (404, network) is swallowed so aborts remain best-effort.
-    function sendAbortNotification(requestId) {
+    function sendAbortNotification(requestId, transientSessionId, attempt = '') {
         try {
             const p = originalFetch(`/api/generation/${encodeURIComponent(requestId)}/abort`, {
                 method: 'POST',
                 headers: {
                     ...getExtraHeaders(),
                     'x-luker-request-id': requestId,
+                    ...(attempt ? { 'x-luker-generation-attempt': String(attempt) } : {}),
+                    ...(transientSessionId ? { [TRANSIENT_SESSION_HEADER]: transientSessionId } : {}),
                 },
             });
             if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -636,32 +1085,45 @@ export function installFetchProxy(delivery, options = {}) {
 
     async function proxiedFetch(url, init) {
         if (!shouldProxy(url)) return originalFetch(url, init);
-        // Client-provided request id: reuse body.luker_generation.job_id when
-        // caller pre-generated one (openai.js:4201 does this so it can poll
-        // /jobs/status?id= with the same uuid). Otherwise mint a fresh one
-        // and let the server echo it via x-luker-generation-id.
-        let requestId = uuidv4();
-        let requestTimeoutMs = 0;
-        try {
-            const b = init?.body;
-            if (typeof b === 'string') {
-                const parsed = JSON.parse(b);
-                const bodyId = String(parsed?.luker_generation?.job_id || '').trim();
-                if (bodyId) requestId = bodyId;
-                const bodyTimeout = Number(parsed?.luker_generation?.request_timeout_ms);
-                if (Number.isFinite(bodyTimeout) && bodyTimeout > 0) {
-                    requestTimeoutMs = Math.floor(bodyTimeout);
-                }
-            }
-        } catch { /* body not JSON or unparseable — keep the minted uuid */ }
         // Normalize caller headers to a plain object so `spread` works even
         // when the caller passed a `Headers` instance (spread on Headers
         // yields empty because Headers isn't a plain object).
         const callerHeaders = init?.headers;
         const normalizedHeaders = callerHeaders instanceof Headers
             ? Object.fromEntries(callerHeaders.entries())
-            : (callerHeaders || {});
-        const headers = { ...normalizedHeaders, 'x-luker-request-id': requestId };
+            : Array.isArray(callerHeaders)
+                ? Object.fromEntries(callerHeaders)
+                : (callerHeaders || {});
+        const transientSessionId = readTransientSessionHeader(normalizedHeaders);
+        const callerHeaderRequestId = readHeaderCaseInsensitive(normalizedHeaders, RESPONSE_META_REQUEST_ID_HEADER);
+        // Client-provided request id: reuse body.luker_generation.job_id when
+        // caller pre-generated one, else caller's x-luker-request-id header,
+        // else mint a fresh uuid and let the server echo it via
+        // x-luker-generation-id.
+        let bodyJobId = '';
+        let requestTimeoutMs = 0;
+        let isStreamRequest = false;
+        try {
+            const b = init?.body;
+            if (typeof b === 'string') {
+                const parsed = JSON.parse(b);
+                isStreamRequest = Boolean(parsed?.stream || parsed?.streaming);
+                bodyJobId = String(parsed?.luker_generation?.job_id || '').trim();
+                const bodyTimeout = Number(parsed?.luker_generation?.request_timeout_ms);
+                if (!transientSessionId && Number.isFinite(bodyTimeout) && bodyTimeout > 0) {
+                    requestTimeoutMs = Math.floor(bodyTimeout);
+                }
+            }
+        } catch { /* body not JSON or unparseable — keep caller header or minted uuid */ }
+        const clientCorrelationId = bodyJobId || callerHeaderRequestId || '';
+        let requestId = clientCorrelationId || uuidv4();
+        const sanitizedHeaders = {};
+        for (const [key, value] of Object.entries(normalizedHeaders)) {
+            if (String(key).toLowerCase() !== RESPONSE_META_REQUEST_ID_HEADER) {
+                sanitizedHeaders[key] = value;
+            }
+        }
+        const headers = { ...sanitizedHeaders, [RESPONSE_META_REQUEST_ID_HEADER]: requestId };
         const httpResp = await originalFetch(url, { ...(init || {}), headers });
         if (!httpResp.ok) return httpResp;
         try { await httpResp.clone().json(); } catch { /* body may be empty */ }
@@ -671,26 +1133,66 @@ export function installFetchProxy(delivery, options = {}) {
         if (serverJobId && serverJobId !== requestId) {
             requestId = serverJobId;
         }
+        const serverAttempt = String(httpResp.headers.get('x-luker-generation-attempt') || '').trim();
         const initialHeaders = {};
         httpResp.headers.forEach((v, k) => {
             if (k.toLowerCase().startsWith('x-luker-')) initialHeaders[k] = v;
         });
+        const metaSlot = {
+            latest: null,
+            listeners: new Set(),
+        };
+        const metaKeys = new Set([requestId]);
+        if (clientCorrelationId && clientCorrelationId !== requestId) {
+            metaKeys.add(clientCorrelationId);
+        }
+        let metaCleanupTimer = null;
+        const scheduleMetaCleanup = () => {
+            if (metaCleanupTimer) return;
+            metaCleanupTimer = setTimeout(() => {
+                metaCleanupTimer = null;
+                for (const key of metaKeys) {
+                    if (responseMetaByRequestId.get(key) === metaSlot) {
+                        responseMetaByRequestId.delete(key);
+                    }
+                }
+            }, SETTLED_META_RETENTION_MS);
+            if (typeof metaCleanupTimer?.unref === 'function') metaCleanupTimer.unref();
+        };
+        for (const key of metaKeys) {
+            responseMetaByRequestId.set(key, metaSlot);
+        }
         const { stream, headPromise } = delivery.subscribe(requestId, initialHeaders, {
+            transientSessionId,
             timeoutMs: requestTimeoutMs,
-            onTimeout: () => sendAbortNotification(requestId),
+            onTimeout: () => sendAbortNotification(requestId, transientSessionId, serverAttempt),
             // Caller-supplied AbortSignal is wired inside the delivery so the
             // listener is removed on every entry teardown (unsubscribe / end /
             // error / timeout / close). The handler terminates the caller's
             // ReadableStream with an AbortError and notifies the server so
             // upstream generation stops. Server endpoint is best-effort.
             signal: init?.signal,
-            onAbort: () => sendAbortNotification(requestId),
+            onAbort: () => sendAbortNotification(requestId, transientSessionId, serverAttempt),
             // Server-initiated abort (request inspector). The callback lets
             // the owning page abort its local generation controller so
             // retry / auto-continue / auto-swipe paths see a user stop.
             onServerAbort: typeof options.onServerAbort === 'function'
                 ? options.onServerAbort
                 : null,
+            onReplayPersisted: typeof options.onReplayPersisted === 'function'
+                ? options.onReplayPersisted
+                : null,
+            onMeta: (meta) => {
+                metaSlot.latest = { ...(metaSlot.latest || {}), ...(meta || {}) };
+                for (const listener of [...metaSlot.listeners]) {
+                    try {
+                        listener({ ...metaSlot.latest });
+                    } catch (err) {
+                        console.error('[ws-delivery] response meta listener threw:', err);
+                    }
+                }
+            },
+            onSettle: scheduleMetaCleanup,
         });
         console.info(`[ws-delivery] proxiedFetch subscribe request_id=${requestId} url=${String(url).split('?')[0]}`);
         // Wait for the dispatch to publish upstream {status, headers} via a
@@ -700,17 +1202,29 @@ export function installFetchProxy(delivery, options = {}) {
         // reflects the real upstream status (401/429/500/etc) instead of a
         // synthetic 200, so existing client-side branches that check
         // `response.status` or `!response.ok` fire correctly.
-        const head = await headPromise;
+        let head;
+        try {
+            head = await headPromise;
+        } catch (err) {
+            scheduleMetaCleanup();
+            throw err;
+        }
         console.info(`[ws-delivery] head resolved request_id=${requestId} status=${head.status}`);
+        const defaultContentType = isStreamRequest
+            ? 'text/event-stream; charset=utf-8'
+            : 'application/json; charset=utf-8';
         const mergedHeaders = {
             ...initialHeaders,
-            'content-type': 'text/event-stream',
+            [RESPONSE_META_REQUEST_ID_HEADER]: requestId,
+            'content-type': defaultContentType,
             ...(head.headers || {}),
         };
-        return new Response(stream, {
+        const resp = new Response(stream, {
             status: head.status || 200,
             headers: mergedHeaders,
         });
+        responseMetaStore.set(resp, metaSlot);
+        return resp;
     }
 
     targetWindow.fetch = proxiedFetch;
@@ -730,8 +1244,8 @@ export function installFetchProxy(delivery, options = {}) {
  * `contentWindow` access is the browser contract for cross-origin isolation,
  * not an actionable failure).
  *
- * Motivation: TavernHelper's JS-Slash-Runner (and any script runtime that
- * sandboxes user scripts inside `<iframe>`) gives each script its own
+ * Motivation: any script runtime that sandboxes user scripts inside
+ * `<iframe>` gives each script its own
  * `window.fetch` untouched by the top-window proxy. Under the runner-based
  * `/generate` architecture (src/luker-dispatch/runner.js) the HTTP body is
  * always `{}` and the real payload lands over WebSocket delivery, so iframe
@@ -741,11 +1255,11 @@ export function installFetchProxy(delivery, options = {}) {
  *
  * Lifecycle coverage is deliberately three-step and none is optional:
  *   1. Patch existing iframes at install time — covers iframes that already
- *      landed in the DOM before delivery boot (unlikely for TH-render at
- *      first-load, but not zero for pre-warmed / pinned messages).
- *   2. MutationObserver — TH-render iframes are runtime-created (per rendered
+ *      landed in the DOM before delivery boot (unlikely for sandbox iframes
+ *      at first-load, but not zero for pre-warmed / pinned messages).
+ *   2. MutationObserver — sandbox iframes are runtime-created (per rendered
  *      message / per script activation); without this, we cover exactly zero
- *      TavernHelper scripts in the common case.
+ *      such scripts in the common case.
  *   3. `iframe.load` event re-patch — browsers reset `contentWindow.fetch`
  *      on navigate / reload / srcdoc rewrite. `installFetchProxy` is
  *      idempotent per-window so redundant patch calls are harmless.
@@ -773,7 +1287,7 @@ export function installFetchProxyForAllIframes(delivery, options = {}) {
             // exotic iframe type) surface loudly — swallowing would hide the
             // exact "generate requests silently fail" class of bug this whole
             // module exists to prevent.
-            console.warn('[ws-delivery] iframe fetch patch failed:', err?.message || err);
+            console.error('[ws-delivery] iframe fetch patch failed:', err);
         }
     }
 
@@ -788,7 +1302,7 @@ export function installFetchProxyForAllIframes(delivery, options = {}) {
     }
 
     // Step 2 + 3: watch for iframes added at any depth. `subtree: true` so we
-    // pick up iframes wrapped inside a container element (TH-render wraps
+    // pick up iframes wrapped inside a container element (sandbox runtimes wrap
     // iframes inside a `.mes` bubble subtree, not as direct <body> children).
     const mo = new MutationObserver(mutations => {
         for (const m of mutations) {

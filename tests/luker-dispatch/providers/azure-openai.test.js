@@ -104,6 +104,80 @@ describe('dispatchAzureOpenAI', () => {
         await dispatchAzureOpenAI(drop);
         const dropped = JSON.parse(drop.fetch.mock.calls[0][1].body);
         expect(dropped.reasoning_effort).toBeUndefined();
+
+        const sol = fakeCtx({ body: { model: 'gpt-6.1-sol', reasoning_effort: 'off' } });
+        await dispatchAzureOpenAI(sol);
+        const solBody = JSON.parse(sol.fetch.mock.calls[0][1].body);
+        expect(solBody.reasoning_effort).toBe('low');
+    });
+
+    test('strips unsupported penalties, stop, logit_bias, sampling, and max_tokens on gpt-6 models', async () => {
+        const ctx = fakeCtx({
+            body: {
+                model: 'gpt-6.1-sol',
+                max_tokens: 512,
+                temperature: 0.7,
+                top_p: 0.9,
+                presence_penalty: 0,
+                frequency_penalty: 0,
+                logit_bias: { '1': -5 },
+                stop: ['END'],
+                logprobs: 3,
+            },
+        });
+        await dispatchAzureOpenAI(ctx);
+        const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(sent.max_completion_tokens).toBe(512);
+        expect('max_tokens' in sent).toBe(false);
+        expect('temperature' in sent).toBe(false);
+        expect('top_p' in sent).toBe(false);
+        expect('presence_penalty' in sent).toBe(false);
+        expect('frequency_penalty' in sent).toBe(false);
+        expect('logit_bias' in sent).toBe(false);
+        expect('stop' in sent).toBe(false);
+        expect('logprobs' in sent).toBe(false);
+        expect('top_logprobs' in sent).toBe(false);
+    });
+
+    test('disables reasoning on Azure gpt-5.6 when native tools are present and rewrites o1 system messages to user', async () => {
+        const gpt56Ctx = fakeCtx({
+            body: {
+                model: 'gpt-5.6',
+                reasoning_effort: 'high',
+                tools: [{ type: 'function', function: { name: 'ping', parameters: { type: 'object' } } }],
+            },
+        });
+        await dispatchAzureOpenAI(gpt56Ctx);
+        expect(JSON.parse(gpt56Ctx.fetch.mock.calls[0][1].body).reasoning_effort).toBe('none');
+
+        const o1Ctx = fakeCtx({
+            body: {
+                model: 'o1',
+                messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+                n: 2,
+            },
+        });
+        await dispatchAzureOpenAI(o1Ctx);
+        const o1Sent = JSON.parse(o1Ctx.fetch.mock.calls[0][1].body);
+        expect(o1Sent.messages[0].role).toBe('user');
+        expect('n' in o1Sent).toBe(false);
+    });
+
+    test('rejects Chat Completions tool calls on gpt-6-astra and gpt-6.1-sol with 400 conflict', async () => {
+        for (const model of ['gpt-6-astra', 'gpt-6.1-sol']) {
+            const ctx = fakeCtx({
+                body: {
+                    model,
+                    tools: [{ type: 'function', function: { name: 'ping', parameters: { type: 'object' } } }],
+                },
+            });
+            await dispatchAzureOpenAI(ctx);
+            expect(ctx.fetch).not.toHaveBeenCalled();
+            expect(ctx._emitted.find(e => e.kind === 'head')?.data.status).toBe(400);
+            const payload = JSON.parse(new TextDecoder().decode(ctx._emitted.find(e => e.kind === 'chunk').data));
+            expect(payload.error.code).toBe('openai_chat_tools_require_responses');
+            expect(payload.error.non_retryable).toBe(true);
+        }
     });
 
     test('missing configuration (no api key): emits error, no fetch', async () => {

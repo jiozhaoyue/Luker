@@ -16,11 +16,13 @@
  *
  * Character scope is deliberately omitted from `runtimeContext` so
  * character-scope skills never leak into an orchestrator-preset export.
- * They stay on the character card and export with it via the character
- * card export path.
+ * They are bundled by the character card export instead, which packs the
+ * character scope server-side when the user chooses Include.
  */
 
+import { isAnyBuiltinPresetRefSyntax, isCurrentPresetSentinel } from '../../lib/builtin-presets.js';
 import { resolveAgentVisibleSkills, invalidateSkillInventory } from './skill-resolution.js';
+import { resolveStoredIdReference } from './editable-spec.js';
 
 /**
  * Enumerate every per-agent config inside a portable orchestrator payload
@@ -39,7 +41,11 @@ function enumerateAgents(mode, profile) {
 
     const pushAgent = (agentConfig, presetName) => {
         if (!agentConfig || typeof agentConfig !== 'object') return;
-        out.push({ agentConfig, presetName: String(presetName || '').trim() });
+        const trimmed = String(presetName || '').trim();
+        const normalized = (trimmed && !isAnyBuiltinPresetRefSyntax(trimmed) && !isCurrentPresetSentinel(trimmed))
+            ? trimmed
+            : '';
+        out.push({ agentConfig, presetName: normalized });
     };
 
     if (mode === 'director') {
@@ -85,7 +91,7 @@ function enumerateAgents(mode, profile) {
             for (const node of stage.nodes) {
                 if (!node) continue;
                 const presetName = typeof node === 'string' ? node : String(node?.preset || node?.id || '').trim();
-                const presetConfig = presetName ? presetMap[presetName] : null;
+                const presetConfig = presetName ? presetMap[resolveStoredIdReference(presetMap, presetName)] : null;
                 // Synthesize an agentConfig: node.skills wins over preset.skills;
                 // promptPresetName comes from the preset entry.
                 const nodeSkills = (typeof node === 'object' && node?.skills) || null;
@@ -142,7 +148,10 @@ export async function collectResolvedSkillsForOrchPreset(payload) {
     const byScope = new Map();
     for (const probe of probeList) {
         const runtimeContext = { orchPreset: { mode, name } };
-        if (probe.presetName) runtimeContext.presetName = probe.presetName;
+        const probePresetName = String(probe.presetName || '').trim();
+        if (probePresetName && !isAnyBuiltinPresetRefSyntax(probePresetName) && !isCurrentPresetSentinel(probePresetName)) {
+            runtimeContext.presetName = probePresetName;
+        }
         // NOTE: `characterFile` intentionally omitted — character-scope
         // skills stay on the character card and are not part of the
         // orchestrator preset's "active" set for export purposes.

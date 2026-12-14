@@ -3,9 +3,10 @@
 //
 // Flow:
 //   1. acquireMigrationLock + setReadOnly(true)
-//   2. snapshot live destination (overwrite mode only) — so a failure can roll back
-//   3. materializeTransientSource(engineMeta, zip, scratchCreds) — build a live
-//      source engine instance populated from the ZIP's dump
+//   2. materializeTransientSource(engineMeta, zip, scratchCreds) — build a live
+//      source engine instance populated from the ZIP's dump; an invalid dump
+//      fails here, before any destination work
+//   3. snapshot live destination (overwrite mode only) — so a failure can roll back
 //   4. MigrationRunner(transient→liveEngine, categories=selectionToRunnerCategories,
 //      skipInternalSnapshot=true, destHandle=realHandle).migrateUser(scratchHandle)
 //   5. extractFsTreeCategories(zip, dirs, selection) — secrets/characters/etc.
@@ -30,12 +31,20 @@ import { NamedDocRepo } from '../repositories/named-doc-repo.js';
 import { GroupRepo } from '../repositories/group-repo.js';
 import { StatsRepo } from '../repositories/stats-repo.js';
 import { ENGINE_DUMP_ENTRY, ENGINE_META_ENTRY, SCRATCH_HANDLE_PREFIX } from '../engine-backup-entries.js';
+import { hasGitMetadataSegment } from '../../util.js';
+import {
+    classifyExtensionGitPath,
+    hasNonCanonicalGitSegment,
+    readStreamUtf8,
+    sanitizeGitEntryContent,
+} from '../../git/safe-git-archive.js';
 import { setReadOnly } from '../read-only-mode.js';
 import { MigrationRunner } from './runner.js';
 import { snapshotUser, restoreFromSnapshot, removeSnapshot } from './backup.js';
 import { acquireMigrationLock, releaseMigrationLock, makeHolderId, startHeartbeat, stopHeartbeat } from './lock.js';
 import { materializeTransientSource } from './transient-source.js';
-import { selectionToRunnerCategories, FS_TREE_CATEGORIES } from './selection-mapping.js';
+import { selectionToRunnerCategories, FS_TREE_CATEGORIES, classifyBackupDirEntry } from './selection-mapping.js';
+import { RestoreDumpInvalidError } from '../errors.js';
 import {
     CrossModeScratchCredsRequiredError,
     CrossModeScratchConnectionError,
@@ -91,6 +100,7 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
     const startedAt = Date.now();
 
     let snapshotPath = null;
+    let destinationStarted = false;
     let transient = null;
     let heartbeat = null;
     const lockAcquired = await tryAcquireLock(dataRoot, holderId);
@@ -113,7 +123,12 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
 
     let cleanupWarning = null;
     try {
-        // 1. Snapshot live destination (overwrite mode only — merge mode
+        // 1. Materialize transient source engine populated from the ZIP.
+        transient = await materializeTransientSource(engineMeta, zipPath, {
+            dataRoot, scratchHandle, scratchCreds,
+        });
+
+        // 2. Snapshot live destination (overwrite mode only — merge mode
         //    intentionally has no rollback per spec §4.2/4.3).
         if (mode === 'overwrite') {
             try {
@@ -125,16 +140,11 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
                 });
             } catch (err) {
                 throw new CrossModeConversionFailedError(err, {
-                    rollback: 'merge-no-snapshot',
+                    rollback: 'not-started',
                     snapshotPath: null,
                 });
             }
         }
-
-        // 2. Materialize transient source engine populated from the ZIP.
-        transient = await materializeTransientSource(engineMeta, zipPath, {
-            dataRoot, scratchHandle, scratchCreds,
-        });
 
         // 3. MigrationRunner: scratch source → live destination.
         const sourceRepos = buildRepos(transient.engine);
@@ -152,6 +162,7 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
             skipInternalSnapshot: true,
         });
 
+        destinationStarted = true;
         const migrationStats = await runner.migrateUser(scratchHandle, {
             destHandle: handle,
             onProgress: (event) => {
@@ -210,66 +221,13 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
         // Always try to clean up the transient last so a leaked scratch
         // doesn't survive the failure.
         //
-        // Don't re-wrap if `err` is already a typed cross-mode error: those
-        // carry their own HTTP code (400 for creds/connection, 500 for the
-        // generic conversion failure). Wrapping a creds-required error in a
+        // Don't re-wrap if `err` is already a typed cross-mode error or an
+        // invalid engine dump: those carry their own HTTP code (400 for
+        // creds/connection/invalid dump, 500 for the generic conversion
+        // failure). Wrapping a creds-required error in a
         // generic conversion failure would silently degrade it to 500 and
         // lose the structured payload the UI uses to prompt the operator.
-        if (err instanceof CrossModeConversionFailedError
-            || err instanceof CrossModeScratchCredsRequiredError
-            || err instanceof CrossModeScratchConnectionError) {
-            if (transient) {
-                try { await transient.cleanup(); } catch { /* best-effort */ }
-            }
-            // Restore snapshot before re-throwing typed errors that don't
-            // signal a partial rollback themselves — otherwise the dest
-            // might already have been partially mutated.
-            if (snapshotPath) {
-                try {
-                    await restoreFromSnapshot({
-                        handle,
-                        userRoot: dirs.root,
-                        backupPath: snapshotPath,
-                        engine: currentEngine,
-                    });
-                } catch { /* best-effort */ }
-            }
-            throw err;
-        }
-        if (snapshotPath) {
-            try {
-                await restoreFromSnapshot({
-                    handle,
-                    userRoot: dirs.root,
-                    backupPath: snapshotPath,
-                    engine: currentEngine,
-                });
-                if (transient) {
-                    try { await transient.cleanup(); } catch { /* best-effort */ }
-                }
-                throw new CrossModeConversionFailedError(err, {
-                    rollback: 'ok',
-                    snapshotPath,
-                });
-            } catch (rbErr) {
-                if (rbErr instanceof CrossModeConversionFailedError) throw rbErr;
-                if (transient) {
-                    try { await transient.cleanup(); } catch { /* best-effort */ }
-                }
-                throw new CrossModeConversionFailedError(err, {
-                    rollback: 'partial',
-                    rollbackError: rbErr,
-                    snapshotPath,
-                });
-            }
-        }
-        if (transient) {
-            try { await transient.cleanup(); } catch { /* best-effort */ }
-        }
-        throw new CrossModeConversionFailedError(err, {
-            rollback: 'merge-no-snapshot',
-            snapshotPath: null,
-        });
+        return await recoverCrossModeFailure(err, { destinationStarted, snapshotPath, transient, handle, dirs, currentEngine });
     } finally {
         try { setReadOnly(false); } catch { /* best-effort */ }
         if (heartbeat) {
@@ -277,6 +235,37 @@ export async function crossModeRestore(zipPath, engineMeta, dirs, selection, mod
         }
         try { await releaseMigrationLock({ dataRoot, holderId }); } catch { /* best-effort */ }
     }
+}
+
+/** Recover the destination before preserving a typed refusal or reporting partial data. */
+export async function recoverCrossModeFailure(error, { destinationStarted, snapshotPath, transient, handle, dirs, currentEngine }) {
+    const typed = error instanceof CrossModeConversionFailedError
+        || error instanceof CrossModeScratchCredsRequiredError
+        || error instanceof CrossModeScratchConnectionError
+        || error instanceof RestoreDumpInvalidError;
+    let rollback = destinationStarted ? 'merge-no-snapshot' : 'not-started';
+    let rollbackError = null;
+    try {
+        if (destinationStarted && snapshotPath) {
+            try {
+                await restoreFromSnapshot({ handle, userRoot: dirs.root, backupPath: snapshotPath, engine: currentEngine });
+                rollback = 'ok';
+            } catch (error) {
+                rollback = 'partial';
+                rollbackError = error;
+            }
+        }
+    } finally {
+        if (transient) {
+            try { await transient.cleanup(); } catch (cleanupError) {
+                // Keep the recovery error authoritative, but retain cleanup
+                // diagnostics rather than suppressing them.
+                error.cleanupError = cleanupError;
+            }
+        }
+    }
+    if (typed && (rollback === 'not-started' || rollback === 'ok')) throw error;
+    throw new CrossModeConversionFailedError(error, { rollback, rollbackError, snapshotPath });
 }
 
 function buildRepos(engine) {
@@ -329,14 +318,15 @@ export async function extractFsTreeCategories(zipPath, dirs, selection, opts = {
         if (cat === 'globalExtensions' && !includeGlobalExtensions) continue;
         if (selection?.[cat]) enabled.add(cat);
     }
-    if (enabled.size === 0) {
+    const hasBackupSelection = Boolean(selection?.chats || selection?.settings || selection?.secrets);
+    if (enabled.size === 0 && !hasBackupSelection) {
         return { restoredCount: 0, failedCount: 0 };
     }
 
     // Each entry: { prefix: zip-entry-prefix (relative, posix), targetDir: absolute }.
     // Empty prefix means "exact filename" (settings.json, secrets.json, stats.json
     // — single-file categories).
-    const rules = buildFsTreeRules(enabled, dirs);
+    const rules = buildFsTreeRules(enabled, dirs, selection);
     if (rules.length === 0) {
         return { restoredCount: 0, failedCount: 0 };
     }
@@ -363,7 +353,12 @@ export async function extractFsTreeCategories(zipPath, dirs, selection, opts = {
             const finish = (err) => {
                 if (finished) return;
                 finished = true;
-                if (err) reject(err); else resolve();
+                if (err) {
+                    try { zipfile.close(); } catch { /* best-effort */ }
+                    reject(err);
+                } else {
+                    resolve();
+                }
             };
 
             zipfile.readEntry();
@@ -380,17 +375,42 @@ export async function extractFsTreeCategories(zipPath, dirs, selection, opts = {
                         zipfile.readEntry();
                         return;
                     }
-                    const target = matchFsTreeRule(name, rules);
-                    if (!target) {
+                    const unixFileType = (entry.externalFileAttributes >> 16) & 0o170000;
+                    if (unixFileType === 0o120000) {
                         zipfile.readEntry();
                         return;
                     }
-                    await fsPromises.mkdir(path.dirname(target), { recursive: true });
+                    const matched = matchFsTreeRule(name, rules);
+                    if (!matched) {
+                        zipfile.readEntry();
+                        return;
+                    }
+                    const { targetPath: target, gitMeta } = matched;
+                    const isTextGitMetadata = Boolean(gitMeta && gitMeta.kind !== 'binary');
+                    if (!isTextGitMetadata) {
+                        await fsPromises.mkdir(path.dirname(target), { recursive: true });
+                    }
                     zipfile.openReadStream(entry, async (streamErr, readStream) => {
                         if (streamErr) return finish(streamErr);
                         try {
-                            await fsPromises.chmod(target, 0o644).catch(() => {});
-                            await pipeline(readStream, fs.createWriteStream(target, { mode: 0o644 }));
+                            if (isTextGitMetadata) {
+                                const rawText = await readStreamUtf8(readStream);
+                                const sanitized = sanitizeGitEntryContent(gitMeta.kind, rawText, gitMeta.gitRelPath);
+                                if (sanitized === null) {
+                                    zipfile.readEntry();
+                                    return;
+                                }
+                                await fsPromises.mkdir(path.dirname(target), { recursive: true });
+                                await fsPromises.chmod(target, 0o644).catch(() => {});
+                                await fsPromises.writeFile(target, sanitized, { encoding: 'utf8', mode: 0o644 });
+                            } else {
+                                await fsPromises.chmod(target, 0o644).catch(() => {});
+                                await pipeline(readStream, fs.createWriteStream(target, { mode: 0o644 }));
+                            }
+                            const lastModDate = typeof entry.getLastModDate === 'function' ? entry.getLastModDate() : null;
+                            if (lastModDate instanceof Date && Number.isFinite(lastModDate.getTime())) {
+                                await fsPromises.utimes(target, lastModDate, lastModDate).catch(() => {});
+                            }
                             restoredCount += 1;
                             reportProgress(restoredCount + failedCount, extractTotal, false);
                             zipfile.readEntry();
@@ -420,7 +440,7 @@ export async function extractFsTreeCategories(zipPath, dirs, selection, opts = {
  *
  * The category→prefix map mirrors getUserBackupTargets in src/users.js.
  */
-function buildFsTreeRules(enabled, dirs) {
+function buildFsTreeRules(enabled, dirs, selection = {}) {
     const rules = [];
     if (enabled.has('secrets')) {
         rules.push({ prefix: 'secrets.json', targetPath: path.resolve(dirs.root, 'secrets.json'), exact: true });
@@ -437,7 +457,7 @@ function buildFsTreeRules(enabled, dirs) {
         rules.push({ prefix: 'user/workflows/', targetDir: path.resolve(dirs.comfyWorkflows), exact: false });
     }
     if (enabled.has('extensions')) {
-        rules.push({ prefix: 'extensions/', targetDir: path.resolve(dirs.extensions), exact: false });
+        rules.push({ prefix: 'extensions/', targetDir: path.resolve(dirs.extensions), exact: false, allowSanitizedGit: true });
     }
     if (enabled.has('vectors')) {
         rules.push({ prefix: 'vectors/', targetDir: path.resolve(dirs.vectors), exact: false });
@@ -449,35 +469,63 @@ function buildFsTreeRules(enabled, dirs) {
         // to stay self-contained) we expose the rule via dirs.globalExtensions
         // if the caller passed it; otherwise skip silently.
         if (dirs.globalExtensions) {
-            rules.push({ prefix: 'public/scripts/extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false });
-            rules.push({ prefix: 'scripts/extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false });
-            rules.push({ prefix: 'extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false });
-            rules.push({ prefix: 'third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false });
+            rules.push({ prefix: 'public/scripts/extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false, allowSanitizedGit: true });
+            rules.push({ prefix: 'scripts/extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false, allowSanitizedGit: true });
+            rules.push({ prefix: 'extensions/third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false, allowSanitizedGit: true });
+            rules.push({ prefix: 'third-party/', targetDir: path.resolve(dirs.globalExtensions), exact: false, allowSanitizedGit: true });
+        }
+    }
+    if (selection?.chats || selection?.settings || selection?.secrets) {
+        const backupsDir = dirs.backups ? path.resolve(dirs.backups) : (dirs.root ? path.resolve(dirs.root, 'backups') : null);
+        if (backupsDir) {
+            rules.push({
+                prefix: 'backups/',
+                targetDir: backupsDir,
+                exact: false,
+                match: (suffix) => Boolean(selection[classifyBackupDirEntry(suffix)]),
+            });
         }
     }
     return rules;
 }
 
 function matchFsTreeRule(zipEntryName, rules) {
-    // Refuse traversal-style entries.
-    if (zipEntryName.includes('..') || zipEntryName.startsWith('/') || zipEntryName.includes('\0')) {
+    // Refuse traversal-style entries and non-canonical Git metadata segments.
+    if (zipEntryName.includes('..') || zipEntryName.startsWith('/') || zipEntryName.includes('\0') || hasNonCanonicalGitSegment(zipEntryName)) {
         return null;
     }
+    const containsGitSegment = hasGitMetadataSegment(zipEntryName);
     for (const rule of rules) {
         if (rule.exact) {
-            if (zipEntryName === rule.prefix) return rule.targetPath;
+            if (!containsGitSegment && zipEntryName === rule.prefix) {
+                return { targetPath: rule.targetPath, gitMeta: null };
+            }
             continue;
         }
         if (zipEntryName.startsWith(rule.prefix)) {
             const suffix = zipEntryName.slice(rule.prefix.length);
             if (!suffix) continue;
+            if (typeof rule.match === 'function' && !rule.match(suffix)) {
+                continue;
+            }
+            let gitMeta = null;
+            if (containsGitSegment) {
+                if (!rule.allowSanitizedGit) {
+                    return null;
+                }
+                const classified = classifyExtensionGitPath(suffix);
+                if (classified.kind === 'reject' || classified.kind === 'normal') {
+                    return null;
+                }
+                gitMeta = classified;
+            }
             const resolved = path.resolve(rule.targetDir, suffix);
             const root = path.resolve(rule.targetDir);
             if (resolved !== root && !resolved.startsWith(root + path.sep)) {
                 // Sandbox check — refuse anything that resolves outside.
                 continue;
             }
-            return resolved;
+            return { targetPath: resolved, gitMeta };
         }
     }
     return null;

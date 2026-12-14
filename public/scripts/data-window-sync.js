@@ -52,7 +52,7 @@ const CATEGORY_GROUPS = [
     [() => t`Presets`, ['openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets', 'instruct', 'context', 'sysprompt', 'reasoning']],
     [() => t`Appearance`, ['themes', 'movingUI', 'quickreplies', 'backgrounds', 'avatars']],
     [() => t`Files`, ['assets', 'user-files', 'comfy-workflows', 'user-images', 'image-metadata', 'vectors', 'stats']],
-    [() => t`System`, ['settings', 'extensions', 'secrets']],
+    [() => t`System`, ['settings', 'global-states', 'extensions', 'secrets']],
 ];
 
 /**
@@ -87,6 +87,7 @@ const PATH_CATEGORIES = [
     ['User Avatars/', 'avatars'],
     ['vectors/', 'vectors'],
     ['extensions/', 'extensions'],
+    ['states/', 'global-states'],
     ['image-metadata.json', 'image-metadata'],
     ['stats.json', 'stats'],
     ['settings.json', 'settings'],
@@ -220,6 +221,7 @@ export function createSyncSource(state, emit) {
     let backendsSequence = 0;
     let backendsRefresh = null;
     let backendsAgain = false;
+    let listenerSelectSeq = 0;
     /** The pending pairing the last link of this window created. */
     let lastPairing = null;
 
@@ -234,6 +236,7 @@ export function createSyncSource(state, emit) {
         backends: [],
         conflicts: [],
         notices: [],
+        lanListener: null,
     };
     for (const [field, value] of Object.entries(defaults)) {
         if (!(field in state)) state[field] = value;
@@ -365,6 +368,7 @@ export function createSyncSource(state, emit) {
         });
         state.device = { ...state.device, label: registry.device?.label || '' };
         state.schedule = { idle: Number(registry.schedule?.idleSeconds) || 0, poll: Number(registry.schedule?.pollSeconds) || 0 };
+        state.lanListener = registry.lanListener ?? null;
     }
 
     /** Availability, categories and handle; read again until they load. */
@@ -624,6 +628,7 @@ export function createSyncSource(state, emit) {
             if (!response.ok || !body.peerId) {
                 throw fail(describeSyncFailure({ stage: 'pair start', status: response.status, code: body.code, body }), body.code);
             }
+            listenerSelectSeq++;
             // A new link for the same device replaces the one before it, if
             // that one was never used.
             const previous = lastPairing;
@@ -635,9 +640,29 @@ export function createSyncSource(state, emit) {
             await refreshBackends();
             const pairing = { peerId: body.peerId, label: body.label, categories: body.categories, pairCode: body.pairCode };
             return {
+                peerId: body.peerId,
                 addresses: pairLinkBaseUrls(body),
+                details: Array.isArray(body.candidateDetails) ? body.candidateDetails : [],
+                lanListener: body.lanListener ?? null,
                 link: address => buildPairLink({ ...pairing, peerBaseUrl: address }),
             };
+        },
+
+        async selectPairAddress(peerId, address) {
+            const seq = ++listenerSelectSeq;
+            const { response, body } = await requestJson(SYNC_ENDPOINTS.listenerSelect, {
+                method: 'POST',
+                body: JSON.stringify({ peerId, address }),
+            });
+            if (!response.ok) {
+                throw fail(describeSyncFailure({ stage: 'listener select', status: response.status, code: body.code, body }), body.code);
+            }
+            if (seq === listenerSelectSeq) {
+                state.lanListener = body.lanListener ?? state.lanListener;
+                if (registry) registry.lanListener = body.lanListener ?? registry.lanListener;
+                emit();
+            }
+            return body.lanListener ?? null;
         },
 
         parsePairLink(link) {
@@ -856,7 +881,7 @@ export function createSyncSource(state, emit) {
         async openNotice(id) {
             const notice = notices.get(id);
             if (!notice) throw fail(t`The chat could not be found.`, 'CHAT_MISSING');
-            await openSyncNoticeTarget(notice);
+            return await openSyncNoticeTarget(notice);
         },
     };
 }

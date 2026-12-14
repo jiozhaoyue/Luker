@@ -410,6 +410,21 @@ export async function createLanMigrationLink(handle, selection) {
     return response.json();
 }
 
+export async function selectLanMigrationAddress(token, address) {
+    const response = await fetch('/api/users/lan-migration/address', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ token, address }),
+    });
+
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw Object.assign(new Error(data.error || 'Could not select migration listener address'), { code: data.code });
+    }
+
+    return response.json();
+}
+
 export function isLocalOnlyHostName(hostname) {
     const normalized = String(hostname || '').trim().toLowerCase();
     return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1' || normalized === '[::1]';
@@ -1071,6 +1086,50 @@ export async function requestSaveRuntimeConfig(content) {
 }
 
 /**
+ * Reads backup settings from config.yaml along with active env overrides.
+ * @returns {Promise<{fileConfig: any, effectiveConfig: any, envOverrides: Record<string, {envKey: string, value: boolean|number}>}>}
+ */
+export async function fetchBackupConfig() {
+    const response = await postUserApi('/api/users/backups/config/get');
+    return response.json();
+}
+
+/**
+ * Saves backup settings to config.yaml and applies them live.
+ * @param {any} config Backup config payload
+ * @returns {Promise<{ok: boolean, fileConfig: any, effectiveConfig: any, envOverrides: Record<string, {envKey: string, value: boolean|number}>}>}
+ */
+export async function requestSaveBackupConfig(config) {
+    try {
+        const response = await postUserApi('/api/users/backups/config/save', config);
+        return response.json();
+    } catch (error) {
+        const localized = localizeConfigValidationCodes(error.data?.codes);
+        if (localized) error.message = localized;
+        throw error;
+    }
+}
+
+/**
+ * Prunes existing native backup files across all users using the active retention limits.
+ * @param {{ dryRun?: boolean }} [options] Prune options
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   dryRun: boolean,
+ *   deletedCount: number,
+ *   freedBytes: number,
+ *   chatDeletedCount: number,
+ *   settingsDeletedCount: number,
+ *   usersProcessed: number,
+ *   limits: { numberOfBackups: number, maxTotalChatBackups: number },
+ * }>}
+ */
+export async function requestPruneBackups({ dryRun = false } = {}) {
+    const response = await postUserApi('/api/users/backups/prune', { dryRun: Boolean(dryRun) });
+    return response.json();
+}
+
+/**
  * Lists the installed server plugins.
  * @returns {Promise<{ok: boolean, enabled: boolean, pluginsPath: string, plugins: Array<any>}>} Plugins
  */
@@ -1222,6 +1281,20 @@ export async function triggerStorageBackendMigration(targetMode, dbCreds = {}) {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { ok: response.ok, status: response.status, data };
+}
+
+/**
+ * Clears the migration resume state retained after a failed run.
+ * @returns {Promise<{ok: boolean, status: number, data: any}>} The server's report
+ */
+export async function requestStorageMigrationReset() {
+    const response = await fetch('/api/users/storage/migrate/reset', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ confirm: true }),
     });
     const data = await response.json().catch(() => ({}));
     return { ok: response.ok, status: response.status, data };

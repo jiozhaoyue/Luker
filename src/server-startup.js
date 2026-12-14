@@ -9,6 +9,7 @@ import { router as usersPrivateRouter } from './endpoints/users-private.js';
 import { router as usersAdminRouter } from './endpoints/users-admin.js';
 import { router as movingUIRouter } from './endpoints/moving-ui.js';
 import { router as imagesRouter } from './endpoints/images.js';
+import { guardTransientMediaRead, router as transientSessionsRouter } from './endpoints/transient-sessions.js';
 import { router as mediaCleanupRouter } from './endpoints/media-cleanup.js';
 import { router as quickRepliesRouter } from './endpoints/quick-replies.js';
 import { router as avatarsRouter } from './endpoints/avatars.js';
@@ -26,6 +27,7 @@ import { router as assetsRouter } from './endpoints/assets.js';
 import { router as filesRouter } from './endpoints/files.js';
 import { router as charactersRouter } from './endpoints/characters.js';
 import { router as chatsRouter } from './endpoints/chats.js';
+import { router as stateRouter } from './endpoints/state.js';
 import { router as groupsRouter } from './endpoints/groups.js';
 import { router as worldInfoRouter } from './endpoints/worldinfo.js';
 import { router as statsRouter } from './endpoints/stats.js';
@@ -35,6 +37,7 @@ import { router as settingsRouter } from './endpoints/settings.js';
 import { router as backgroundsRouter } from './endpoints/backgrounds.js';
 import { router as spritesRouter } from './endpoints/sprites.js';
 import { router as stableDiffusionRouter } from './endpoints/stable-diffusion.js';
+import { router as sdCharacterSourcesRouter } from './endpoints/sd-character-sources.js';
 import { router as hordeRouter } from './endpoints/horde.js';
 import { router as vectorsRouter } from './endpoints/vectors.js';
 import { router as translateRouter } from './endpoints/translate.js';
@@ -76,15 +79,41 @@ import { generationControlRouter } from './endpoints/generation-control.js';
  */
 
 /**
+ * The skillResourcesByUser cache stores one { repository, memoryIndex }
+ * pair per user-handle for the lifetime of the server process.
+ * @type {Map<string, { repository: ReturnType<typeof createSkillRepository>, memoryIndex: ReturnType<typeof createMemoryIndex> }>}
+ */
+const skillResourcesByUser = new Map();
+
+/**
+ * Invalidates the cached skill memory index for a user handle when present.
+ * @param {string} handle User handle
+ * @returns {void}
+ */
+export function invalidateSkillMemoryIndex(handle) {
+    if (typeof handle !== 'string' || !handle) {
+        return;
+    }
+    const pending = skillResourcesByUser.get(handle)?.memoryIndex?.invalidate?.();
+    if (pending && typeof pending.catch === 'function') {
+        pending.catch((e) => {
+            console.warn(`[skills] memoryIndex invalidate failed for ${handle}:`, e?.message ?? e);
+        });
+    }
+}
+
+/**
  * Setup the routers for the endpoints.
  * @param {import('express').Express} app The Express app to use
  */
 export function setupPrivateEndpoints(app) {
+    app.use('/user/images/*', guardTransientMediaRead);
     app.use('/', userDataRouter);
     app.use('/api/users', usersPrivateRouter);
     app.use('/api/users', usersAdminRouter);
     app.use('/api/moving-ui', movingUIRouter);
     app.use('/api/images', imagesRouter);
+    app.use('/api/transient-sessions', transientSessionsRouter);
     app.use('/api/media', mediaCleanupRouter);
     app.use('/api/quick-replies', quickRepliesRouter);
     app.use('/api/avatars', avatarsRouter);
@@ -102,6 +131,7 @@ export function setupPrivateEndpoints(app) {
     app.use('/api/files', filesRouter);
     app.use('/api/characters', charactersRouter);
     app.use('/api/chats', chatsRouter);
+    app.use('/api/state', stateRouter);
     app.use('/api/groups', groupsRouter);
     app.use('/api/worldinfo', worldInfoRouter);
     app.use('/api/stats', statsRouter);
@@ -110,6 +140,7 @@ export function setupPrivateEndpoints(app) {
     app.use('/api/content', contentManagerRouter);
     app.use('/api', bootstrapRouter);
     app.use('/api/settings', settingsRouter);
+    app.use('/api/sd/character-sources', sdCharacterSourcesRouter);
     app.use('/api/sd', stableDiffusionRouter);
     app.use('/api/horde', hordeRouter);
     app.use('/api/vector', vectorsRouter);
@@ -155,7 +186,6 @@ export function setupPrivateEndpoints(app) {
     // Populate failures are logged and swallowed: a broken default/skills
     // tree should never block the user from listing their existing skills.
     const populatedUsers = new Set();
-    const skillResourcesByUser = new Map();
 
     function getSkillResources(req) {
         const handle = req.user?.profile?.handle;
@@ -308,7 +338,10 @@ export class ServerStartup {
             const server = https.createServer(sslOptions, this.app);
             this.servers.push(server);
             server.on('error', reject);
-            server.on('listening', resolve);
+            server.on('listening', () => {
+                if (this.cliArgs.port === 0) this.cliArgs.port = server.address().port;
+                resolve();
+            });
 
             let host = url.hostname;
             if (ipVersion === 6) host = urlHostnameToIPv6(url.hostname);
@@ -332,7 +365,10 @@ export class ServerStartup {
             const server = http.createServer(this.app);
             this.servers.push(server);
             server.on('error', reject);
-            server.on('listening', resolve);
+            server.on('listening', () => {
+                if (this.cliArgs.port === 0) this.cliArgs.port = server.address().port;
+                resolve();
+            });
 
             let host = url.hostname;
             if (ipVersion === 6) host = urlHostnameToIPv6(url.hostname);
@@ -364,10 +400,9 @@ export class ServerStartup {
                 await createFunc(this.cliArgs.getIPv6ListenUrl(), 6);
             } catch (error) {
                 console.error('Warning: failed to start server on IPv6');
+                console.error(error);
                 if (this.#isAddressInUseError(error)) {
                     console.error(this.#getAddressInUseMessage(this.cliArgs.getIPv6ListenUrl(), 6));
-                } else {
-                    console.error(error);
                 }
 
                 v6Failed = true;
@@ -380,10 +415,9 @@ export class ServerStartup {
                 await createFunc(this.cliArgs.getIPv4ListenUrl(), 4);
             } catch (error) {
                 console.error('Warning: failed to start server on IPv4');
+                console.error(error);
                 if (this.#isAddressInUseError(error)) {
                     console.error(this.#getAddressInUseMessage(this.cliArgs.getIPv4ListenUrl(), 4));
-                } else {
-                    console.error(error);
                 }
 
                 v4Failed = true;

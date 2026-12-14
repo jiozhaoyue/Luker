@@ -81,6 +81,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -106,7 +108,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var contentRoot: View
     private lateinit var webView: WebView
     private lateinit var loadingOverlay: View
+    private lateinit var loadingProgress: View
     private lateinit var loadingText: TextView
+    private lateinit var configureEndpointButton: Button
     private lateinit var fullscreenContainer: FrameLayout
     private var endpointDialog: AlertDialog? = null
     private var endpointFailureDialog: AlertDialog? = null
@@ -304,8 +308,11 @@ class MainActivity : AppCompatActivity() {
         contentRoot = findViewById(android.R.id.content)
         webView = findViewById(R.id.lukerWebView)
         loadingOverlay = findViewById(R.id.loadingOverlay)
+        loadingProgress = findViewById(R.id.loadingProgress)
         loadingText = findViewById(R.id.loadingText)
+        configureEndpointButton = findViewById(R.id.configureEndpointButton)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
+        configureEndpointButton.setOnClickListener { showEndpointDialog() }
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -321,6 +328,7 @@ class MainActivity : AppCompatActivity() {
         contentRootBasePaddingRight = contentRoot.paddingRight
         contentRootBasePaddingBottom = contentRoot.paddingBottom
         installImeInsetsHandling()
+        LukerCdpCapture.setOnTraceStateChanged { notifyDebugCapture("onCaptureStateChanged") }
         webView.addJavascriptInterface(LukerAndroidBridge(), "LukerAndroid")
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
@@ -510,16 +518,28 @@ class MainActivity : AppCompatActivity() {
                     endpointFailureDialog?.dismiss()
                 }
                 endpointFailureDialogShown = false
-                // A navigation tears the CDP session down: the renderer that
-                // owned the tracing connection is replaced. Finalize the
-                // recording instead of leaving a dangling socket behind.
-                if (LukerCdpCapture.abortTrace()) {
-                    notifyDebugCapture("onCaptureFailed", "trace", "The page navigated while recording.")
+                // A navigation replaces the document being traced. Finalize off the
+                // UI thread so the trace is flushed and sealed on disk without
+                // blocking WebView callbacks.
+                if (LukerCdpCapture.isTraceRecording()) {
+                    startCaptureThread("luker-trace-finalize") {
+                        val saved = LukerCdpCapture.finalizeTrace()
+                        LukerDebugTrail.append(
+                            "native",
+                            "cdp-capture state=trace-nav-finalize file=${saved?.name ?: "<none>"}",
+                        )
+                        if (saved != null) {
+                            notifyDebugCapture("onCaptureReady", "trace")
+                        } else {
+                            notifyDebugCapture("onCaptureStateChanged")
+                        }
+                    }
                 }
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request == null || error == null) return
+                if (LukerEndpointConfig.load(applicationContext).needsEndpointSetup) return
                 if (LukerEndpointFailureClassifier.shouldShowForNetworkError(
                         error.errorCode,
                         error.description?.toString(),
@@ -536,6 +556,7 @@ class MainActivity : AppCompatActivity() {
                 errorResponse: WebResourceResponse?,
             ) {
                 if (request == null || errorResponse == null) return
+                if (LukerEndpointConfig.load(applicationContext).needsEndpointSetup) return
                 if (LukerEndpointFailureClassifier.shouldShowForHttpStatus(
                         errorResponse.statusCode,
                         request.isForMainFrame,
@@ -547,8 +568,13 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 recentHttpAuthAttempts.clear()
+                if (LukerEndpointConfig.load(applicationContext).needsEndpointSetup) {
+                    view?.clearHistory()
+                    return
+                }
                 installBlobDownloadBridge()
                 loadingOverlay.visibility = View.GONE
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -565,29 +591,32 @@ class MainActivity : AppCompatActivity() {
                     view?.destroy()
                 }
                 LukerDebugTrail.append("native", "renderProcessGone didCrash=$crashed url=$url")
-                if (LukerCdpCapture.abortTrace()) {
-                    notifyDebugCapture("onCaptureFailed", "trace", "The renderer process exited while recording.")
-                }
-                val crash = LukerCrashCapture.captureWebViewCrash(
-                    context = applicationContext,
-                    webViewUrl = url,
-                    didCrash = crashed,
-                    rendererPriorityAtExit = rendererPriority,
-                )
-                val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
-                // Go through the shared enrichment helper instead of
-                // duplicating debug-trail + logcat + cdp-snapshot append
-                // logic here — the two paths were drifting.
-                val enriched = LukerCrashCapture.enrichCrashReport(
-                    applicationContext,
-                    crash,
-                    cdpSnapshot?.absolutePath,
-                )
-                window.decorView.post {
-                    if (isFinishing || isDestroyed) {
-                        return@post
+                startCaptureThread("luker-webview-crash") {
+                    val savedTrace = LukerCdpCapture.finalizeTrace()
+                    if (savedTrace != null) {
+                        LukerDebugTrail.append("native", "cdp-capture state=trace-crash-finalize file=${savedTrace.name}")
                     }
-                    showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                    val crash = LukerCrashCapture.captureWebViewCrash(
+                        context = applicationContext,
+                        webViewUrl = url,
+                        didCrash = crashed,
+                        rendererPriorityAtExit = rendererPriority,
+                    )
+                    val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
+                    // Go through the shared enrichment helper instead of
+                    // duplicating debug-trail + logcat + cdp-snapshot append
+                    // logic here — the two paths were drifting.
+                    val enriched = LukerCrashCapture.enrichCrashReport(
+                        applicationContext,
+                        crash,
+                        cdpSnapshot?.absolutePath,
+                    )
+                    window.decorView.post {
+                        if (isFinishing || isDestroyed) {
+                            return@post
+                        }
+                        showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                    }
                 }
                 return true
             }
@@ -969,6 +998,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getSupportedAbis(): String {
+            return JSONArray(Build.SUPPORTED_ABIS.toList()).toString()
+        }
+
+        @JavascriptInterface
         fun installApkFromUrl(downloadUrl: String?, suggestedName: String?) {
             val url = downloadUrl?.trim().orEmpty()
             if (url.isEmpty()) {
@@ -1093,6 +1127,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun writeStartupDiagnostics(json: String?) {
+            LukerStartupDiagnostics.write(json.orEmpty())
+        }
+
+        @JavascriptInterface
         fun exportDiagnosticsBundle() {
             runOnUiThread {
                 exportAndShareDiagnosticsBundle(R.string.debug_export_share_subject)
@@ -1109,9 +1148,10 @@ class MainActivity : AppCompatActivity() {
         fun captureHeapSnapshot(): Boolean {
             if (!LukerCdpCapture.tryBeginHeapCapture()) return false
             val target = File(captureDir(), "luker-heap-${captureStamp()}.heapsnapshot")
+            val origin = resolveAppOrigin()
             startCaptureThread("luker-heap-capture") {
                 try {
-                    LukerCdpCapture.captureHeapSnapshot(Process.myPid(), target)
+                    LukerCdpCapture.captureHeapSnapshot(Process.myPid(), origin, target)
                     LukerCdpCapture.endHeapCapture()
                     enqueueLocalFileRequest(target, target.name, "application/octet-stream")
                     notifyDebugCapture("onCaptureReady", "heap")
@@ -1127,16 +1167,22 @@ class MainActivity : AppCompatActivity() {
         /** Starts a performance recording. Returns false when one is running. */
         @JavascriptInterface
         fun startPerformanceTrace(): Boolean {
-            if (LukerCdpCapture.isTraceRecording()) return false
-            val target = File(captureDir(), "luker-trace-${captureStamp()}.json")
-            startCaptureThread("luker-trace-start") {
-                try {
-                    LukerCdpCapture.startTrace(Process.myPid(), target)
-                    notifyDebugCapture("onCaptureReady", "trace")
-                } catch (t: Throwable) {
-                    LukerDebugTrail.append("native", "cdp-capture state=trace-start-fail err=${t.message ?: t.javaClass.simpleName}")
-                    notifyDebugCapture("onCaptureFailed", "trace", t.message ?: t.javaClass.simpleName)
+            val attempt = LukerCdpCapture.claimTraceStart() ?: return false
+            try {
+                val target = File(captureDir(), "luker-trace-${captureStamp()}.json")
+                val origin = resolveAppOrigin()
+                startCaptureThread("luker-trace-start") {
+                    try {
+                        LukerCdpCapture.runTraceStart(attempt, Process.myPid(), origin, target)
+                        notifyDebugCapture("onCaptureStateChanged")
+                    } catch (t: Throwable) {
+                        LukerDebugTrail.append("native", "cdp-capture state=trace-start-fail err=${t.message ?: t.javaClass.simpleName}")
+                        notifyDebugCapture("onCaptureFailed", "trace", t.message ?: t.javaClass.simpleName)
+                    }
                 }
+            } catch (t: Throwable) {
+                LukerCdpCapture.cancelPendingTraceStart(attempt)
+                throw t
             }
             return true
         }
@@ -1151,8 +1197,12 @@ class MainActivity : AppCompatActivity() {
             startCaptureThread("luker-trace-stop") {
                 try {
                     val file = LukerCdpCapture.stopTrace()
-                    enqueueLocalFileRequest(file, file.name, "application/json")
-                    notifyDebugCapture("onCaptureReady", "trace")
+                    if (file == null) {
+                        notifyDebugCapture("onCaptureStateChanged")
+                    } else {
+                        enqueueLocalFileRequest(file, file.name, "application/json", deleteOnSuccess = false)
+                        notifyDebugCapture("onCaptureReady", "trace")
+                    }
                 } catch (t: Throwable) {
                     LukerDebugTrail.append("native", "cdp-capture state=trace-stop-fail err=${t.message ?: t.javaClass.simpleName}")
                     notifyDebugCapture("onCaptureFailed", "trace", t.message ?: t.javaClass.simpleName)
@@ -1170,6 +1220,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getEndpoint(): String {
+            val selection = LukerEndpointConfig.load(applicationContext)
+            return JSONObject()
+                .put("baseUrl", selection.resolveBaseUrlOrNull() ?: JSONObject.NULL)
+                .put("usesLocalRuntime", selection.usesDefaultLocalRuntime)
+                .put("isLiteBuild", selection.isLite)
+                .toString()
+        }
+
+        @JavascriptInterface
         fun openEndpointSettings() {
             runOnUiThread { showEndpointDialog() }
         }
@@ -1177,6 +1237,10 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun reloadWebView() {
             runOnUiThread {
+                if (LukerEndpointConfig.load(applicationContext).needsEndpointSetup) {
+                    bootstrapConfiguredEndpoint()
+                    return@runOnUiThread
+                }
                 if (this@MainActivity::webView.isInitialized) {
                     webView.reload()
                 }
@@ -1184,10 +1248,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val captureSequence = AtomicLong(0L)
+
     private fun captureDir(): File = File(filesDir, LukerCdpCollector.CDP_DIR_NAME)
 
-    private fun captureStamp(): String =
-        SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    private fun captureStamp(): String {
+        val ts = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+        val seq = captureSequence.incrementAndGet()
+        return "$ts-$seq"
+    }
 
     private fun startCaptureThread(name: String, body: () -> Unit) {
         Thread(body, name).apply { isDaemon = true }.start()
@@ -1198,26 +1267,46 @@ class MainActivity : AppCompatActivity() {
      * UI thread, so the call is posted there; the page may have navigated away
      * in the meantime, hence the `window.LukerDebugCapture &&` guard.
      */
-    private fun notifyDebugCapture(fn: String, kind: String, message: String? = null) {
-        if (!this::webView.isInitialized) return
-        val args = if (message == null) {
-            JSONObject.quote(kind)
-        } else {
-            "${JSONObject.quote(kind)}, ${JSONObject.quote(message)}"
+    private fun notifyDebugCapture(fn: String, kind: String? = null, message: String? = null) {
+        if (!this::webView.isInitialized || isDestroyed) return
+        val args = when {
+            kind == null -> ""
+            message == null -> JSONObject.quote(kind)
+            else -> "${JSONObject.quote(kind)}, ${JSONObject.quote(message)}"
         }
         val script = "window.LukerDebugCapture && window.LukerDebugCapture.$fn($args);"
-        webView.post { if (this::webView.isInitialized) webView.evaluateJavascript(script, null) }
+        webView.post {
+            if (!isDestroyed && this::webView.isInitialized) {
+                webView.evaluateJavascript(script, null)
+            }
+        }
     }
 
     private var lastAppliedStatusBarColor: Int? = null
     private var lastAppliedNavigationBarColor: Int? = null
 
     private fun applyBackgroundKeepAlive(enabled: Boolean) {
-        if (backgroundKeepAliveEnabled == enabled) return
+        if (backgroundKeepAliveEnabled == enabled) {
+            syncRemoteKeepAliveService()
+            return
+        }
         backgroundKeepAliveEnabled = enabled
+        syncRemoteKeepAliveService()
         if (!this::webView.isInitialized) return
         if (!enabled) {
             webView.removeCallbacks(forceWebViewVisibleRunnable)
+        }
+    }
+
+    private fun syncRemoteKeepAliveService() {
+        val selection = LukerEndpointConfig.load(applicationContext)
+        if (selection.usesDefaultLocalRuntime) {
+            return
+        }
+        if (selection.hasConfiguredEndpoint && backgroundKeepAliveEnabled) {
+            LukerRuntimeForegroundService.start(applicationContext, remoteMode = true)
+        } else {
+            LukerRuntimeForegroundService.stop(applicationContext)
         }
     }
 
@@ -1783,10 +1872,16 @@ class MainActivity : AppCompatActivity() {
             return null
         }
 
+        val webUrl = if (this::webView.isInitialized) {
+            webView.url?.takeIf {
+                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            }
+        } else {
+            null
+        }
         val baseUrl = sequenceOf(
-            if (this::webView.isInitialized) webView.url else null,
-            LukerEndpointConfig.load(applicationContext).resolveBaseUrl(),
-            LukerRuntimeManager.SERVER_URL,
+            webUrl,
+            LukerEndpointConfig.load(applicationContext).resolveBaseUrlOrNull(),
         ).firstOrNull { !it.isNullOrBlank() } ?: return null
 
         val resolved = runCatching { java.net.URI(baseUrl).resolve(trimmedUrl).toString() }.getOrNull() ?: return null
@@ -1986,7 +2081,12 @@ class MainActivity : AppCompatActivity() {
      * for same-origin: the bytes are already local. Callable from any thread —
      * the picker must be launched on the UI thread.
      */
-    private fun enqueueLocalFileRequest(file: File, fileName: String, mimeType: String) {
+    private fun enqueueLocalFileRequest(
+        file: File,
+        fileName: String,
+        mimeType: String,
+        deleteOnSuccess: Boolean = true,
+    ) {
         val req = StreamRequest(
             id = UUID.randomUUID().toString(),
             url = null,
@@ -1996,6 +2096,7 @@ class MainActivity : AppCompatActivity() {
             fileName = sanitizeFileName(fileName),
             mimeType = mimeType.ifBlank { "application/octet-stream" },
             localFile = file,
+            deleteLocalFileOnSuccess = deleteOnSuccess,
         )
         runOnUiThread {
             synchronized(streamQueueLock) { streamRequestQueue.add(req) }
@@ -2004,9 +2105,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Copies an on-device artifact to the user's chosen location. The source
-     * file is deleted only after the success notification, so a failed save
-     * leaves it on disk rather than half-delivered.
+     * Copies an on-device artifact to the user's chosen location. When
+     * [StreamRequest.deleteLocalFileOnSuccess] is true, the source file is
+     * deleted only after the success notification, so a failed save leaves it
+     * on disk rather than half-delivered.
      */
     private fun performLocalFileDownload(req: StreamRequest, file: File, targetUri: Uri) {
         if (!file.isFile) {
@@ -2033,7 +2135,9 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 Toast.makeText(this, getString(R.string.download_saved, req.fileName), Toast.LENGTH_SHORT).show()
             }
-            file.delete()
+            if (req.deleteLocalFileOnSuccess) {
+                file.delete()
+            }
         } catch (t: Throwable) {
             Log.e(tag, "Local file download failed for ${req.fileName}", t)
             val reason = "${t.javaClass.simpleName}: ${t.message ?: "no message"}"
@@ -2187,7 +2291,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        return LukerRuntimeManager.isSameOriginUrl(targetUri)
+        val fallbackOrigin = LukerEndpointConfig.load(applicationContext).resolveBaseUrlOrNull()
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val fallbackScheme = fallbackOrigin?.scheme?.lowercase()
+        val fallbackHost = fallbackOrigin?.host
+        if (fallbackOrigin != null && fallbackScheme != null && fallbackHost != null &&
+            (fallbackScheme == "http" || fallbackScheme == "https")
+        ) {
+            val fallbackPort = effectivePort(fallbackScheme, fallbackOrigin.port)
+            return fallbackScheme == targetScheme &&
+                fallbackHost.equals(targetHost, ignoreCase = true) &&
+                fallbackPort == targetPort
+        }
+
+        return false
     }
 
     private fun effectivePort(scheme: String, port: Int): Int {
@@ -2452,7 +2569,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveAppOrigin(): String =
-        LukerExternalLinkPolicy.originOf(LukerEndpointConfig.load(applicationContext).resolveBaseUrl())
+        LukerExternalLinkPolicy.originOf(LukerEndpointConfig.load(applicationContext).resolveBaseUrlOrNull())
 
     private fun openInSystemBrowser(url: String?) {
         if (url.isNullOrBlank()) {
@@ -2684,15 +2801,40 @@ class MainActivity : AppCompatActivity() {
         val selection = LukerEndpointConfig.load(applicationContext)
         val bootstrapToken = bootstrapSequence.incrementAndGet()
         runtimeFailureDialogShown = false
-        loadingOverlay.visibility = View.VISIBLE
         LukerEndpointStatusNotification.sync(applicationContext, selection)
 
-        if (!selection.usesDefaultLocalRuntime) {
-            val baseUrl = selection.resolveBaseUrl()
+        if (selection.needsEndpointSetup) {
+            backgroundKeepAliveEnabled = false
+            webView.removeCallbacks(forceWebViewVisibleRunnable)
             LukerRuntimeForegroundService.stop(applicationContext)
+            LukerCdpCollector.updateAllowedOrigin("")
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.clearHistory()
+            loadingOverlay.visibility = View.VISIBLE
+            loadingProgress.visibility = View.GONE
+            loadingText.setText(R.string.endpoint_lite_setup_message)
+            configureEndpointButton.visibility = View.VISIBLE
+            return
+        }
+
+        LukerCdpCollector.updateAllowedOrigin(resolveAppOrigin())
+        loadingOverlay.visibility = View.VISIBLE
+        loadingProgress.visibility = View.VISIBLE
+        configureEndpointButton.visibility = View.GONE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        if (!selection.usesDefaultLocalRuntime) {
+            val baseUrl = selection.resolveBaseUrlOrNull() ?: return
+            syncRemoteKeepAliveService()
             loadingText.text = getString(R.string.loading_custom_endpoint, baseUrl)
             webView.stopLoading()
             webView.loadUrl(baseUrl)
+            return
+        }
+
+        if (BuildConfig.IS_LITE) {
             return
         }
 
@@ -2724,7 +2866,18 @@ class MainActivity : AppCompatActivity() {
                 if (!isBootstrapCurrent(bootstrapToken)) {
                     return@Thread
                 }
-                val result = LukerRuntimeManager.startIfNeeded(applicationContext)
+                var lastDisplayedPercent = -1
+                val result = LukerRuntimeManager.startIfNeeded(applicationContext) { processed, total ->
+                    if (total <= 0L) return@startIfNeeded
+                    val percent = ((processed * 100L) / total).toInt().coerceIn(0, 100)
+                    if (percent == lastDisplayedPercent) return@startIfNeeded
+                    lastDisplayedPercent = percent
+                    runOnUiThread {
+                        if (isBootstrapCurrent(bootstrapToken) && !isFinishing && !isDestroyed) {
+                            loadingText.text = getString(R.string.loading_runtime_progress, percent)
+                        }
+                    }
+                }
                 if (!result.ok) {
                     if (!isBootstrapCurrent(bootstrapToken)) {
                         return@Thread
@@ -2769,13 +2922,14 @@ class MainActivity : AppCompatActivity() {
                 LukerBootWatchdog.markBootSucceeded(applicationContext)
                 runOnUiThread {
                     if (isBootstrapCurrent(bootstrapToken)) {
+                        LukerCdpCollector.updateAllowedOrigin(resolveAppOrigin())
                         webView.loadUrl(LukerRuntimeManager.SERVER_URL)
                     }
                 }
                 return
             }
 
-            if (!LukerRuntimeManager.isNodeProcessRunning()) {
+            if (!LukerRuntimeManager.isNodeRunningSafe()) {
                 val diagnostics = LukerRuntimeManager.collectDiagnostics(applicationContext)
                 Log.e(tag, "Node runtime stopped before server became ready.\n$diagnostics")
                 reportRuntimeFailure(getString(R.string.runtime_failure_reason_node_exited), diagnostics)
@@ -2802,7 +2956,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val selection = LukerEndpointConfig.load(applicationContext)
-        if (!selection.usesDefaultLocalRuntime) {
+        if (selection.needsEndpointSetup) {
             window.decorView.post { showEndpointDialog() }
         }
     }
@@ -2815,6 +2969,10 @@ class MainActivity : AppCompatActivity() {
             }
             ACTION_RELOAD_WEBVIEW -> {
                 intent.action = null
+                if (LukerEndpointConfig.load(applicationContext).needsEndpointSetup) {
+                    bootstrapConfiguredEndpoint()
+                    return
+                }
                 if (this::webView.isInitialized) {
                     webView.reload()
                 }
@@ -2837,14 +2995,25 @@ class MainActivity : AppCompatActivity() {
         val descriptionView = TextView(this).apply {
             text = buildString {
                 append(
-                    if (selection.usesDefaultLocalRuntime) {
-                        getString(R.string.endpoint_dialog_current_default)
-                    } else {
-                        getString(R.string.endpoint_dialog_current_custom, selection.resolveBaseUrl())
+                    when {
+                        selection.hasConfiguredEndpoint ->
+                            getString(R.string.endpoint_dialog_current_custom, selection.resolveBaseUrl())
+                        selection.isLite ->
+                            getString(R.string.endpoint_lite_dialog_current_unconfigured)
+                        else ->
+                            getString(R.string.endpoint_dialog_current_default)
                     },
                 )
                 append("\n\n")
-                append(getString(R.string.endpoint_dialog_message))
+                append(
+                    getString(
+                        if (selection.isLite) {
+                            R.string.endpoint_lite_dialog_message
+                        } else {
+                            R.string.endpoint_dialog_message
+                        },
+                    ),
+                )
             }
         }
         val inputView = EditText(this).apply {
@@ -2863,13 +3032,30 @@ class MainActivity : AppCompatActivity() {
             ),
         )
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.endpoint_dialog_title)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(
+                if (selection.isLite) {
+                    R.string.endpoint_lite_dialog_title
+                } else {
+                    R.string.endpoint_dialog_title
+                },
+            )
             .setView(container)
             .setPositiveButton(R.string.endpoint_dialog_save, null)
-            .setNeutralButton(R.string.endpoint_dialog_reset_default, null)
             .setNegativeButton(R.string.endpoint_dialog_continue, null)
-            .create()
+
+        if (!selection.isLite || selection.hasConfiguredEndpoint) {
+            builder.setNeutralButton(
+                if (selection.isLite) {
+                    R.string.endpoint_lite_dialog_clear
+                } else {
+                    R.string.endpoint_dialog_reset_default
+                },
+                null,
+            )
+        }
+
+        val dialog = builder.create()
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -2879,6 +3065,7 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 LukerEndpointConfig.saveCustom(applicationContext, normalizedEndpoint)
+                backgroundKeepAliveEnabled = false
                 Toast.makeText(
                     this,
                     getString(R.string.endpoint_saved, normalizedEndpoint),
@@ -2888,13 +3075,24 @@ class MainActivity : AppCompatActivity() {
                 dialog.dismiss()
                 bootstrapConfiguredEndpoint()
             }
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                LukerEndpointConfig.resetToDefault(applicationContext)
-                Toast.makeText(
-                    this,
-                    getString(R.string.endpoint_reset_default_done),
-                    Toast.LENGTH_SHORT,
-                ).show()
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                if (selection.isLite) {
+                    LukerEndpointConfig.clear(applicationContext)
+                    backgroundKeepAliveEnabled = false
+                    Toast.makeText(
+                        this,
+                        getString(R.string.endpoint_lite_cleared),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    applyBackgroundKeepAlive(false)
+                    LukerEndpointConfig.resetToDefault(applicationContext)
+                    Toast.makeText(
+                        this,
+                        getString(R.string.endpoint_reset_default_done),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
                 pendingEndpointFailureUrl = null
                 dialog.dismiss()
                 bootstrapConfiguredEndpoint()
@@ -2923,7 +3121,8 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) {
             return
         }
-        if (LukerEndpointConfig.load(applicationContext).usesDefaultLocalRuntime) {
+        val selection = LukerEndpointConfig.load(applicationContext)
+        if (!selection.hasConfiguredEndpoint) {
             return
         }
         if (endpointDialog?.isShowing == true) {
@@ -2979,6 +3178,7 @@ class MainActivity : AppCompatActivity() {
         val reportFile = runCatching { persistRuntimeReport(report) }.getOrNull()
 
         runOnUiThread {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             loadingText.text = getString(R.string.loading_failed_with_reason, safeReason)
             if (runtimeFailureDialogShown) {
                 return@runOnUiThread
@@ -3002,8 +3202,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         return buildString {
+            val selection = LukerEndpointConfig.load(applicationContext)
+            append("flavor=").append(if (BuildConfig.IS_LITE) "lite" else "full").append('\n')
             append("reason=").append(reason).append('\n')
-            append("server=").append(LukerEndpointConfig.load(applicationContext).resolveBaseUrl()).append('\n')
+            append("server=").append(selection.resolveBaseUrlOrNull() ?: "<unconfigured>").append('\n')
             append("device=").append(android.os.Build.MANUFACTURER)
                 .append(' ')
                 .append(android.os.Build.MODEL)
@@ -3117,10 +3319,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        LukerCdpCapture.setOnTraceStateChanged(null)
         if (this::webView.isInitialized) {
             webView.removeCallbacks(forceWebViewVisibleRunnable)
         }
         backgroundKeepAliveEnabled = false
+        if (isFinishing && !LukerEndpointConfig.load(applicationContext).usesDefaultLocalRuntime) {
+            LukerRuntimeForegroundService.stop(applicationContext)
+        }
         endpointDialog?.dismiss()
         endpointDialog = null
         popupDialog?.dismiss()
@@ -3167,6 +3373,12 @@ class MainActivity : AppCompatActivity() {
          * through a local HTTP endpoint would only add a hop.
          */
         val localFile: File? = null,
+        /**
+         * Whether to remove [localFile] once SAF copy succeeds. Performance
+         * traces stay in the capture directory (pruned by [LukerCdpCapture])
+         * so a follow-up diagnostics bundle still includes the latest trace.
+         */
+        val deleteLocalFileOnSuccess: Boolean = true,
     )
 }
 

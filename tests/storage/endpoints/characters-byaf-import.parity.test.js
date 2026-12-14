@@ -22,7 +22,8 @@ import request from 'supertest';
 import AdmZip from 'adm-zip';
 
 import { ENDPOINT_HARNESSES, makeEndpointHarness } from '../harness/endpoint-harness.js';
-import { router as charactersRouter, diskCache } from '../../../src/endpoints/characters.js';
+import { diskCache } from '../../../src/characters/cache.js';
+import { router as charactersRouter } from '../../../src/endpoints/characters.js';
 import { getChatRepo } from '../../../src/storage/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -83,6 +84,10 @@ function mountMulterShim(app, uploadProvider) {
     });
 }
 
+// Writing the imported card opens the character disk cache, which starts a
+// sync interval that keeps the worker alive.
+afterAll(() => diskCache.dispose());
+
 describe.each(ENDPOINT_HARNESSES)('BYAF character import on $name', ({ mode }) => {
     let harness;
     let uploadPayload;
@@ -98,9 +103,6 @@ describe.each(ENDPOINT_HARNESSES)('BYAF character import on $name', ({ mode }) =
         });
     });
 
-    afterEach(async () => {
-        if (harness) await harness.cleanup();
-    });
 
     test('REGRESSION: BYAF import writes the scenario chat through ChatRepo', async () => {
         uploadPayload = {

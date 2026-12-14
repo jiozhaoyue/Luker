@@ -9,11 +9,12 @@
 // These specs run in default (single-user) mode. Multi-user pairings
 // are exercised by separate specs in the same directory.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { startServer } from '../../harness/server.js';
+import { getLanAddressCandidates } from '../../../src/util.js';
 import { awaitMainUI } from '../_lib/page.js';
 import {
     openLanSyncPanel,
@@ -22,14 +23,20 @@ import {
     listPeers,
 } from '../_lib/sync.js';
 
+function expectedPairingBase(server) {
+    const topAuto = getLanAddressCandidates().find(c => c.tier === 'lan' || c.tier === 'private');
+    return topAuto ? `http://${topAuto.address}:${server.port}` : server.baseURL.replace(/\/$/, '');
+}
+
 let A, B;
 
-test.beforeAll(async () => {
-    A = await startServer({
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    A = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'pair-A',
     });
-    B = await startServer({
+    B = await startServer({ scope,
         batchKey: 'sync',
         scenarioId: 'pair-B',
     });
@@ -46,10 +53,7 @@ test.beforeAll(async () => {
     );
 });
 
-test.afterAll(async () => {
-    await tearDownServer(A);
-    await tearDownServer(B);
-});
+
 
 test.describe('LAN Sync — pair and first sync', () => {
     test('A generates link → B accepts → B receives A\'s seeded world', async ({ browser }) => {
@@ -71,9 +75,10 @@ test.describe('LAN Sync — pair and first sync', () => {
             label: 'B device',
             categories: ['worlds'],
         });
-        // The link must embed A's actual base URL so B's server-side
-        // /pair/accept knows where to call /session/offer.
-        expect(link).toContain(encodeURIComponent(A.baseURL.replace(/\/$/, '')));
+        // The link embeds A's managed LAN listener address when the host has an
+        // auto-selectable Tier 0/1 LAN IPv4 (or A's loopback baseURL otherwise)
+        // so B's server-side /pair/accept knows where to call /session/offer.
+        expect(link).toContain(encodeURIComponent(expectedPairingBase(A)));
 
         // B accepts the link. `localLabel: 'A device'` overrides the
         // auto-populated value (the URL would have left "B device" in

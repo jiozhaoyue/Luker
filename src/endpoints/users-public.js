@@ -10,6 +10,8 @@ import { getAdminSettings } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import { KEY_PREFIX, getUserAvatar, toKey, toAvatarKey, getPasswordHash, getPasswordSalt, getAccountVersion, getAllUserHandles, getUserDirectories, ensurePublicDirectoriesExist, createBackupArchive } from '../users.js';
 import { consumeLanMigrationOffer } from '../lan-migration.js';
+import { managedLanListener } from '../lan-listener.js';
+import { getInitialSeenVersionFields } from '../whats-new.js';
 
 const DISCREET_LOGIN = getConfigValue('enableDiscreetLogin', false, 'boolean');
 const PREFER_REAL_IP_HEADER = getConfigValue('rateLimiting.preferRealIpHeader', false, 'boolean');
@@ -148,7 +150,7 @@ async function fetchAvatarAsDataUrl(url) {
     }
 }
 
-async function createUserFromOAuth(provider, profile, adminSettings) {
+export async function createUserFromOAuth(provider, profile, adminSettings) {
     const handles = await getAllUserHandles();
     const seed = provider === 'github'
         ? (profile?.login || profile?.name || profile?.email || 'github-user')
@@ -175,6 +177,8 @@ async function createUserFromOAuth(provider, profile, adminSettings) {
             email: String(profile.email || ''),
         };
 
+    const initialSeen = await getInitialSeenVersionFields();
+
     /** @type {import('../users.js').User} */
     const newUser = {
         handle,
@@ -188,6 +192,7 @@ async function createUserFromOAuth(provider, profile, adminSettings) {
             [provider]: identity,
         },
         storageQuotaBytes: Number.isFinite(defaultQuotaBytes) && defaultQuotaBytes >= 0 ? Math.floor(defaultQuotaBytes) : undefined,
+        ...initialSeen,
     };
 
     await storage.setItem(toKey(handle), newUser);
@@ -304,26 +309,63 @@ function redirectToLoginWithError(response, reason) {
     return response.redirect(target);
 }
 
-router.get('/transfer/backup/:token', async (request, response) => {
-    try {
-        const offer = consumeLanMigrationOffer(request.params.token);
-        if (!offer) {
-            return response.status(410).send('Migration link expired or already used.');
-        }
+/**
+ * Creates the single-use LAN migration backup transfer router.
+ *
+ * @param {{ onTransferStart?: (token: string) => void, onTransferEnd?: (token: string) => void }} [options]
+ * @returns {import('express').Router} Express router serving `/transfer/backup/:token`
+ */
+export function createLanMigrationTransferRouter({ onTransferStart, onTransferEnd } = {}) {
+    const transferRouter = express.Router();
 
-        response.setHeader('Cache-Control', 'no-store');
-        response.setHeader('X-Robots-Tag', 'noindex');
-        await createBackupArchive(offer.handle, response, offer.selection, {
-            includeGlobalExtensions: Boolean(offer.includeGlobalExtensions),
-        });
-    } catch (error) {
-        console.error('LAN migration backup transfer failed:', error);
-        if (!response.headersSent) {
-            return response.sendStatus(500);
+    transferRouter.get('/transfer/backup/:token', async (request, response) => {
+        const normalizedToken = String(request.params.token || '').trim().toLowerCase();
+        let ended = false;
+        let started = false;
+        const finish = () => {
+            if (ended) {
+                return;
+            }
+            ended = true;
+            onTransferEnd?.(normalizedToken);
+        };
+
+        try {
+            const offer = consumeLanMigrationOffer(normalizedToken);
+            if (!offer) {
+                return response.status(410).send('Migration link expired or already used.');
+            }
+
+            response.once('finish', finish);
+            response.once('close', finish);
+            onTransferStart?.(normalizedToken);
+            started = true;
+
+            response.setHeader('Cache-Control', 'no-store');
+            response.setHeader('X-Robots-Tag', 'noindex');
+            await createBackupArchive(offer.handle, response, offer.selection, {
+                includeGlobalExtensions: Boolean(offer.includeGlobalExtensions),
+            });
+        } catch (error) {
+            console.error('LAN migration backup transfer failed:', error);
+            if (!response.headersSent) {
+                response.sendStatus(500);
+            } else {
+                response.end();
+            }
+            if (started) {
+                finish();
+            }
         }
-        response.end();
-    }
-});
+    });
+
+    return transferRouter;
+}
+
+router.use(createLanMigrationTransferRouter({
+    onTransferStart: token => managedLanListener.markMigrationInFlight(token),
+    onTransferEnd: token => { void managedLanListener.releaseMigrationHold(token); },
+}));
 
 router.post('/oauth/providers', parseAccountBody, async (_request, response) => {
     try {
@@ -385,6 +427,7 @@ router.post('/register', parseAccountBody, async (request, response) => {
 
         const salt = getPasswordSalt();
         const defaultQuotaBytes = Number(settings?.storage?.defaultUserQuotaBytes);
+        const initialSeen = await getInitialSeenVersionFields();
 
         /** @type {import('../users.js').User} */
         const newUser = {
@@ -396,6 +439,7 @@ router.post('/register', parseAccountBody, async (request, response) => {
             admin: false,
             enabled: true,
             storageQuotaBytes: Number.isFinite(defaultQuotaBytes) && defaultQuotaBytes >= 0 ? Math.floor(defaultQuotaBytes) : undefined,
+            ...initialSeen,
         };
 
         await storage.setItem(toKey(handle), newUser);

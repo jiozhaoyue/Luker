@@ -14,30 +14,32 @@
 //
 // Run: cd tests && npx playwright test tts-voice-map-disabled --project=e2e
 
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { bootstrapCustomBackend, appendConnectionProfile, markOnboarded } from '../_lib/fixtures.js';
 import {
     awaitMainUI,
     selectCharacterByName,
-    openExtensionsDrawer,
-    openInlineDrawer,
 } from '../_lib/page.js';
+import {
+    openExtensionSettingsCard,
+    setExtensionSettingField,
+    setExtensionSettingMaster,
+} from '../_lib/ui-workbench.js';
 
 let server;
 
 const NPC_NAME = 'Bryn the Harbourmaster';
 
-test.beforeAll(async () => {
-    server = await startServer({ batchKey: 'extensions', scenarioId: 'tts-voice-map-disabled' });
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope, batchKey: 'extensions', scenarioId: 'tts-voice-map-disabled' });
     markOnboarded({ dataRoot: server.dataRoot });
     bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: 'http://127.0.0.1:9' });
     appendConnectionProfile({ dataRoot: server.dataRoot, baseURL: 'http://127.0.0.1:9' });
 });
 
-test.afterAll(async () => {
-    await tearDownServer(server);
-});
+
 
 test.describe('TTS voice map popup with TTS disabled', () => {
     test.describe.configure({ timeout: 240_000 });
@@ -65,24 +67,19 @@ test.describe('TTS voice map popup with TTS disabled', () => {
             mod.registerTtsProvider('Stub', StubTts);
         });
 
-        await openExtensionsDrawer(page);
-        await openInlineDrawer(page, 'tts_settings');
+        const ttsCard = await openExtensionSettingsCard(page, 'tts');
 
-        const providerSel = page.locator('#tts_provider');
-        await providerSel.waitFor({ state: 'attached', timeout: 10_000 });
-        await providerSel.selectOption('Stub');
+        await setExtensionSettingField(ttsCard, 'currentProvider', 'Stub');
         await page.waitForTimeout(800);
 
         // Precondition: TTS stays OFF for the whole test.
-        const enableCb = page.locator('#tts_enabled');
-        await enableCb.scrollIntoViewIfNeeded().catch(() => {});
-        if (await enableCb.isChecked()) {
-            await enableCb.uncheck();
-        }
-        await expect(enableCb).not.toBeChecked();
+        const enableSw = await setExtensionSettingMaster(ttsCard, false);
+        await expect(enableSw).toHaveAttribute('aria-checked', 'false');
 
         // Open Manage voices through the REAL button.
-        const manageBtn = page.locator('#tts_voicemap_manage');
+        const manageBtn = ttsCard.locator('.tts_provider_panel .tts_buttons button').filter({
+            hasText: /Manage voices|管理语音|管理語音/i,
+        }).first();
         await manageBtn.scrollIntoViewIfNeeded().catch(() => {});
         await manageBtn.click();
         const popupInput = page.locator('#tts_voicemap_popup #tts_voicemap_add_name');
@@ -123,9 +120,7 @@ test.describe('TTS voice map popup with TTS disabled', () => {
         // Multi-voice: speaker rows carry segment suffixes, and the map
         // holds one key per slot. Removal from a suffixed row must drop
         // every slot, not silently no-op or resurrect at close.
-        const multiVoiceCb = page.locator('#tts_multi_voice_enabled');
-        await multiVoiceCb.scrollIntoViewIfNeeded().catch(() => {});
-        await multiVoiceCb.check();
+        await setExtensionSettingField(ttsCard, 'multi_voice_enabled', true, { groupId: 'narration' });
 
         await manageBtn.click();
         await popupInput.waitFor({ state: 'visible', timeout: 10_000 });

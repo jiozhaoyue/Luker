@@ -35,14 +35,15 @@
 
 import { FINALIZE_TOOL_SCHEMA, getEnabledToolSchemas, resolveToolSource } from './loop-tools.js';
 import { resolveAgentToolFlags } from './persistence.js';
-import { resolveCardFirstPresetName } from './agent-preset-resolver.js';
+import { resolveCardFirstPresetName, resolveModeAwarePromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
 import {
     appendText,
     applyPatch,
     EditorOpsError,
 } from './editor-ops.js';
 import { gatherGrepMatches } from './grep-tool.js';
-import { isAbortError, raceAbortSignal, throwIfAborted } from './abort-utils.js';
+import { createAbortError, isAbortError, isAbortSignalLike, raceAbortSignal, throwIfAborted } from './abort-utils.js';
+import { normalizeToolCallRetryMax, validateToolCall } from '../../lib/iter-tool-calling.js';
 import { canonicalStringifyArgs } from './canonical-stringify.js';
 import {
     appendRound, appendToSection, ensureSection, setRoundStatus, setSectionStatus, addTokenUsage,
@@ -63,26 +64,22 @@ async function loadSkillResolution() {
 }
 
 /**
- * Resolve the connection-profile name for a director sub-agent: per-spec
- * setting wins; falls back to the orchestrator's global LLM-node setting
- * (`settings.llmNodeApiPresetName`). Card-first — an embedded card
- * preset with the same name overrides a same-named local global preset,
- * matching the orchestrator's card-first binding rule shared with the
- * loop / agenda / spec modes.
- * Delegates to `resolveCardFirstPresetName` so all orchestrator modes
- * share one resolution path; kept as a local string-returning wrapper
- * because callers feed the result into `runDispatchInternal` which
- * threads it straight into `generateTask({apiPresetName, llmPresetName})`.
- * `resolveByName` + character are pulled from the ctx layer lazily so
- * this module stays Jest-clean.
+ * 解析导演子代理的连接配置名：
+ * 子代理属于侦察/审校/整理类后台任务，按 `role: 'auxiliary'` 接入 `resolveTaskAi`，
+ * 依次采用子代理显式配置 → 编排全局默认 → 全局后台打杂模型，并按角色卡优先解析。
  */
 function resolveAgentApiPresetName(settings, agentConfig) {
     const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
     const character = ctx?.characters?.[ctx?.characterId] ?? null;
     const resolveByName = ctx?.character?.presets?.resolveByName;
+    const routed = resolveOrchestratorTaskAi(ctx, {
+        role: 'auxiliary',
+        ownConnection: agentConfig?.apiPresetName,
+        pluginConnection: settings?.llmNodeApiPresetName,
+    });
     const resolved = resolveCardFirstPresetName({
-        explicitName: agentConfig?.apiPresetName,
-        fallbackName: settings?.llmNodeApiPresetName,
+        explicitName: routed?.apiPresetName,
+        fallbackName: '',
         character,
         resolveByName,
     });
@@ -90,18 +87,21 @@ function resolveAgentApiPresetName(settings, agentConfig) {
 }
 
 /**
- * Mirror of `resolveAgentApiPresetName` for chat-completion prompt
- * presets. Per-spec setting wins; falls back to
- * `settings.llmNodePresetName`. Card-first via
- * `resolveCardFirstPresetName`.
+ * 解析导演子代理的对话补全预设名：
+ * 依次采用子代理显式配置 → 编排全局 `llmNodePresetName` → 全局后台预设 `auxiliaryPreset`，
+ * 均留空时默认回退至 `luker:builtin:agent-director`（支持 `luker:current-preset` 哨兵）。
  */
 function resolveAgentPromptPresetName(settings, agentConfig) {
     const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
     const character = ctx?.characters?.[ctx?.characterId] ?? null;
     const resolveByName = ctx?.character?.presets?.resolveByName;
-    const resolved = resolveCardFirstPresetName({
+    const cm = ctx?.getExtensionApi?.('connection-manager')?.getState?.();
+    const auxPreset = String(cm?.auxiliaryPreset || '').trim();
+    const fallbackName = String(settings?.llmNodePresetName || '').trim() || auxPreset;
+    const resolved = resolveModeAwarePromptPreset({
         explicitName: agentConfig?.promptPresetName,
-        fallbackName: settings?.llmNodePresetName,
+        fallbackName,
+        mode: 'director',
         character,
         resolveByName,
     });
@@ -116,7 +116,7 @@ function loopToolSchemasFor(tools, customToolRegistry = null) {
 
 // ── Tool schemas ──
 
-export const DISPATCH_SUBAGENT_TOOL = {
+const DISPATCH_SUBAGENT_TOOL = {
     type: 'function',
     function: {
         name: 'dispatch_subagent',
@@ -132,7 +132,7 @@ export const DISPATCH_SUBAGENT_TOOL = {
     },
 };
 
-export const DISPATCH_INLINE_SUBAGENT_TOOL = {
+const DISPATCH_INLINE_SUBAGENT_TOOL = {
     type: 'function',
     function: {
         name: 'dispatch_inline_subagent',
@@ -150,7 +150,7 @@ export const DISPATCH_INLINE_SUBAGENT_TOOL = {
     },
 };
 
-export const AWAIT_SUBAGENTS_TOOL = {
+const AWAIT_SUBAGENTS_TOOL = {
     type: 'function',
     function: {
         name: 'await_subagents',
@@ -165,7 +165,7 @@ export const AWAIT_SUBAGENTS_TOOL = {
     },
 };
 
-export const WRITE_MESSAGE_TOOL = {
+const WRITE_MESSAGE_TOOL = {
     type: 'function',
     function: {
         name: 'write_message',
@@ -181,7 +181,7 @@ export const WRITE_MESSAGE_TOOL = {
     },
 };
 
-export const APPLY_MESSAGE_PATCHES_TOOL = {
+const APPLY_MESSAGE_PATCHES_TOOL = {
     type: 'function',
     function: {
         name: 'apply_message_patches',
@@ -207,7 +207,7 @@ export const APPLY_MESSAGE_PATCHES_TOOL = {
     },
 };
 
-export const FINALIZE_TOOL = {
+const FINALIZE_TOOL = {
     type: 'function',
     function: {
         name: 'finalize',
@@ -216,7 +216,7 @@ export const FINALIZE_TOOL = {
     },
 };
 
-export const GET_DRAFT_TOOL = {
+const GET_DRAFT_TOOL = {
     type: 'function',
     function: {
         name: 'get_draft',
@@ -248,7 +248,7 @@ export const DRAFT_SEARCH_TOOL = {
     },
 };
 
-export const CANCEL_SUBAGENT_TOOL = {
+const CANCEL_SUBAGENT_TOOL = {
     type: 'function',
     function: {
         name: 'cancel_subagent',
@@ -446,6 +446,78 @@ const SUB_AGENT_MAX_ROUNDS = 40;
 export { SUB_AGENT_MAX_ROUNDS };
 
 /**
+ * Lightweight FIFO async semaphore that wakes and rejects queued waiters
+ * immediately when any associated abort signal fires.
+ *
+ * @param {number} maxConcurrent
+ * @returns {{ acquire: (...signals: Array<AbortSignal|null|undefined>) => Promise<void>, release: () => void }}
+ */
+function createAbortAwareSemaphore(maxConcurrent) {
+    const limit = Math.max(1, Math.floor(Number(maxConcurrent) || 1));
+    let active = 0;
+    const waiters = [];
+
+    async function acquire(...signals) {
+        const validSignals = signals.filter(isAbortSignalLike);
+        for (const sig of validSignals) {
+            if (sig.aborted) {
+                throw createAbortError('Sub-agent aborted while waiting for concurrency slot.');
+            }
+        }
+        if (active < limit) {
+            active += 1;
+            return;
+        }
+        await new Promise((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+                for (const sig of validSignals) {
+                    if (typeof sig.removeEventListener === 'function') {
+                        sig.removeEventListener('abort', onAbort);
+                    }
+                }
+            };
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                const idx = waiters.indexOf(entry);
+                if (idx >= 0) waiters.splice(idx, 1);
+                reject(createAbortError('Sub-agent aborted while waiting for concurrency slot.'));
+            };
+            const entry = {
+                grant() {
+                    if (settled) return false;
+                    settled = true;
+                    cleanup();
+                    active += 1;
+                    resolve();
+                    return true;
+                },
+            };
+            for (const sig of validSignals) {
+                if (typeof sig.addEventListener === 'function') {
+                    sig.addEventListener('abort', onAbort, { once: true });
+                }
+            }
+            waiters.push(entry);
+        });
+    }
+
+    function release() {
+        active = Math.max(0, active - 1);
+        while (active < limit && waiters.length > 0) {
+            const next = waiters.shift();
+            if (next.grant()) {
+                break;
+            }
+        }
+    }
+
+    return { acquire, release };
+}
+
+/**
  * Creates the per-turn sub-agent dispatcher used by director-runtime.
  *
  * Each sub-agent runs its own tool-call mini-loop (NOT a single-shot
@@ -471,7 +543,7 @@ export { SUB_AGENT_MAX_ROUNDS };
  *
  * Deps:
  *   - subAgents: profile.subAgents — id → spec lookup.
- *   - limits: { maxTotalSubagentRuns } — budget for the entire turn.
+ *   - limits: { maxConcurrentSubagents, maxTotalSubagentRuns } — concurrency cap and budget for the turn.
  *   - generateTask: non-streaming fallback (takes opts, returns terminal
  *     result). Always required (used when no stream provider is given,
  *     or as a last resort).
@@ -555,6 +627,9 @@ export function createSubagentDispatcher({
     // See dispatch-barrier.js for the full contract (fail-open on
     // release, follower.release is no-op, etc.).
     const firstChunkBarrier = createFirstChunkBarrier();
+
+    const maxConcurrentSubagents = Math.max(1, Math.floor(Number(limits?.maxConcurrentSubagents) || 4));
+    const subagentSemaphore = createAbortAwareSemaphore(maxConcurrentSubagents);
 
     const maxTotalSubagentRuns = Number.isFinite(limits?.maxTotalSubagentRuns)
         ? Number(limits.maxTotalSubagentRuns)
@@ -651,7 +726,7 @@ export function createSubagentDispatcher({
         // Transport-error retry honors `settings.toolCallRetryMax` —
         // same convention as `requestToolCallsWithRetry` (loop / agenda /
         // spec). User-initiated aborts re-throw without retry.
-        const transportRetries = Math.max(0, Math.floor(Number(settings?.toolCallRetryMax) || 0));
+        const transportRetries = normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0);
         let transportAttempt = 0;
         while (true) {
             let roundText = '';
@@ -726,13 +801,35 @@ export function createSubagentDispatcher({
                 : [];
             const roundAssistantText = String(roundResult?.assistantText ?? roundText);
             const roundReasoningText = roundReasoning || String(roundResult?.reasoning ?? '');
+            const roundSignature = typeof roundResult?.signature === 'string' && roundResult.signature.length > 0
+                ? roundResult.signature
+                : null;
             const roundReasoningBlocks = Array.isArray(roundResult?.reasoningBlocks) && roundResult.reasoningBlocks.length > 0
                 ? roundResult.reasoningBlocks
                 : null;
             const roundReasoningDetails = Array.isArray(roundResult?.reasoningDetails) && roundResult.reasoningDetails.length > 0
                 ? roundResult.reasoningDetails
                 : null;
-            return { roundAssistantText, roundToolCalls, roundReasoningText, roundReasoningBlocks, roundReasoningDetails };
+            const roundNativeParts = Array.isArray(roundResult?.nativeParts) && roundResult.nativeParts.length > 0
+                ? roundResult.nativeParts
+                : null;
+            const roundNativeContentBlocks = Array.isArray(roundResult?.nativeContentBlocks) && roundResult.nativeContentBlocks.length > 0
+                ? roundResult.nativeContentBlocks
+                : null;
+            const roundResponsesOutputItems = Array.isArray(roundResult?.responsesOutputItems) && roundResult.responsesOutputItems.length > 0
+                ? roundResult.responsesOutputItems
+                : null;
+            return {
+                roundAssistantText,
+                roundToolCalls,
+                roundReasoningText,
+                roundSignature,
+                roundReasoningBlocks,
+                roundReasoningDetails,
+                roundNativeParts,
+                roundNativeContentBlocks,
+                roundResponsesOutputItems,
+            };
         }
     }
 
@@ -1031,23 +1128,27 @@ export function createSubagentDispatcher({
             // stream into the right slot even though the dispatch may be
             // pumping rounds in a loop.
             const panelCtx = { roundId, textSectionId, reasoningSectionId };
-            // Cache-warmup barrier acquisition — skipped when the
-            // preset isn't streaming (there's no first-chunk signal to
-            // wait on, so followers would just block until the whole
-            // response completes — worse than the pre-barrier baseline)
-            // OR when there's no resolved apiPresetName (nothing to
-            // group by; falsy keys are opt-out in the barrier by design).
-            //
-            // Only round 0 gates on the barrier: subsequent rounds are
-            // this sub-agent's own iteration and can't cache-race
-            // siblings — the sibling's cache slot was warmed on round 0
-            // already, or the sibling has moved past it.
-            const streamEnabledForBarrier = typeof isStreamingPresetEnabled === 'function'
-                && typeof generateTaskStream === 'function'
-                && isStreamingPresetEnabled(baseOpts.llmPresetName || '');
-            const barrierKey = streamEnabledForBarrier ? String(apiPresetName || '').trim() : '';
-            const barrierSlot = firstChunkBarrier.acquire(barrierKey);
+            let slotAcquired = false;
+            let barrierSlot = null;
             try {
+                await subagentSemaphore.acquire(abortSignal, childSignal);
+                slotAcquired = true;
+                // Cache-warmup barrier acquisition — skipped when the
+                // preset isn't streaming (there's no first-chunk signal to
+                // wait on, so followers would just block until the whole
+                // response completes — worse than the pre-barrier baseline)
+                // OR when there's no resolved apiPresetName (nothing to
+                // group by; falsy keys are opt-out in the barrier by design).
+                //
+                // Only round 0 gates on the barrier: subsequent rounds are
+                // this sub-agent's own iteration and can't cache-race
+                // siblings — the sibling's cache slot was warmed on round 0
+                // already, or the sibling has moved past it.
+                const streamEnabledForBarrier = typeof isStreamingPresetEnabled === 'function'
+                    && typeof generateTaskStream === 'function'
+                    && isStreamingPresetEnabled(baseOpts.llmPresetName || '');
+                const barrierKey = streamEnabledForBarrier ? String(apiPresetName || '').trim() : '';
+                barrierSlot = firstChunkBarrier.acquire(barrierKey);
                 let finalText = '';
                 let converged = false;
                 for (let r = 0; r < effectiveMaxRounds; r++) {
@@ -1066,7 +1167,17 @@ export function createSubagentDispatcher({
                     const onFirstChunk = r === 0 && barrierSlot.role === 'lead'
                         ? barrierSlot.signalFirstChunk
                         : null;
-                    const { roundAssistantText, roundToolCalls, roundReasoningText, roundReasoningBlocks, roundReasoningDetails } = await runOneRound(subMessages, panelCtx, baseOpts, subToolSchemas, onFirstChunk);
+                    const {
+                        roundAssistantText,
+                        roundToolCalls,
+                        roundReasoningText,
+                        roundSignature,
+                        roundReasoningBlocks,
+                        roundReasoningDetails,
+                        roundNativeParts,
+                        roundNativeContentBlocks,
+                        roundResponsesOutputItems,
+                    } = await runOneRound(subMessages, panelCtx, baseOpts, subToolSchemas, onFirstChunk);
                     if (roundToolCalls.length === 0) {
                         // The sub-agent's terminal text is already cooked:
                         // `generateTask`/`generateTaskStream` apply the
@@ -1093,8 +1204,12 @@ export function createSubagentDispatcher({
                             role: 'assistant',
                             content: roundAssistantText || '',
                             reasoning: roundReasoningText || '',
+                            ...(roundSignature ? { signature: roundSignature } : {}),
                             ...(roundReasoningBlocks ? { reasoning_blocks: roundReasoningBlocks } : {}),
                             ...(roundReasoningDetails ? { reasoning_details: roundReasoningDetails } : {}),
+                            ...(roundNativeParts ? { native_parts: roundNativeParts } : {}),
+                            ...(roundNativeContentBlocks ? { native_content_blocks: roundNativeContentBlocks } : {}),
+                            ...(roundResponsesOutputItems ? { responses_output_items: roundResponsesOutputItems } : {}),
                             _round: r,
                         });
                         break;
@@ -1111,21 +1226,37 @@ export function createSubagentDispatcher({
                     // `source` tags each call with the dispatch layer so
                     // the simulation-review popup can render a layer chip
                     // (builtin / extension / profile / st-bridge).
-                    const assistantToolCallEntries = roundToolCalls.map(tc => ({
-                        id: String(tc?.raw?.id || tc?.id || makeSubagentToolCallId()),
-                        type: 'function',
-                        function: {
-                            name: String(tc?.name || ''),
-                            arguments: safeStringifyArgs(tc?.args),
-                        },
-                        source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
-                    }));
+                    const assistantToolCallEntries = roundToolCalls.map(tc => {
+                        const callSig = typeof tc?.signature === 'string' && tc.signature.length > 0
+                            ? tc.signature
+                            : (typeof tc?.raw?.signature === 'string' && tc.raw.signature.length > 0
+                                ? tc.raw.signature
+                                : (typeof tc?.raw?.thoughtSignature === 'string' && tc.raw.thoughtSignature.length > 0 ? tc.raw.thoughtSignature : null));
+                        const callExtra = tc?.extra_content && typeof tc.extra_content === 'object'
+                            ? structuredClone(tc.extra_content)
+                            : (tc?.raw?.extra_content && typeof tc.raw.extra_content === 'object' ? structuredClone(tc.raw.extra_content) : null);
+                        return {
+                            id: String(tc?.raw?.id || tc?.id || makeSubagentToolCallId()),
+                            type: 'function',
+                            function: {
+                                name: String(tc?.name || ''),
+                                arguments: safeStringifyArgs(tc?.args),
+                            },
+                            ...(callSig ? { signature: callSig } : {}),
+                            ...(callExtra ? { extra_content: callExtra } : {}),
+                            source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
+                        };
+                    });
                     subMessages.push({
                         role: 'assistant',
                         content: roundAssistantText || null,
                         reasoning: roundReasoningText || '',
+                        ...(roundSignature ? { signature: roundSignature } : {}),
                         ...(roundReasoningBlocks ? { reasoning_blocks: roundReasoningBlocks } : {}),
                         ...(roundReasoningDetails ? { reasoning_details: roundReasoningDetails } : {}),
+                        ...(roundNativeParts ? { native_parts: roundNativeParts } : {}),
+                        ...(roundNativeContentBlocks ? { native_content_blocks: roundNativeContentBlocks } : {}),
+                        ...(roundResponsesOutputItems ? { responses_output_items: roundResponsesOutputItems } : {}),
                         tool_calls: assistantToolCallEntries,
                         _round: r,
                     });
@@ -1159,7 +1290,10 @@ export function createSubagentDispatcher({
                         );
                         panelAppendToSection(roundId, toolCallSectionId, stringifyForSection(args));
                         let toolResult;
-                        if (name === 'get_draft') {
+                        const validationError = validateToolCall({ name, args }, subToolSchemas);
+                        if (validationError) {
+                            toolResult = { ok: false, code: 'INVALID_ARGS', error: validationError };
+                        } else if (name === 'get_draft') {
                             toolResult = await executeGetDraftTool(handle);
                         } else if (name === 'draft_search') {
                             toolResult = await executeDraftSearchTool(handle, args);
@@ -1302,7 +1436,12 @@ export function createSubagentDispatcher({
                 // followers (fail-open) — safe to call after every
                 // exit path (success, converge failure, abort, throw).
                 // Follower release is a no-op by contract.
-                try { barrierSlot.release(); } catch { /* barrier release must never throw */ }
+                if (barrierSlot) {
+                    try { barrierSlot.release(); } catch { /* barrier release must never throw */ }
+                }
+                if (slotAcquired) {
+                    subagentSemaphore.release();
+                }
             }
         })();
         inflight.set(handleId, promise);
@@ -1403,21 +1542,6 @@ export async function loadSubAgentOpenNotesBlock(contextForNotes) {
     // four orchestration modes render an identical Open Notes block.
     // Kept as a named export because tests import this symbol directly.
     return loadOpenNotesBlock(contextForNotes);
-}
-
-/**
- * Back-compat wrapper around `loadSubAgentOpenNotesBlock` kept for tests
- * that still target the prior "concat into systemPrompt" shape. New call
- * sites should use `loadSubAgentOpenNotesBlock` and place the block in a
- * trailing `<runtime_state>` user message instead.
- *
- * @internal exported for tests; consumers should call through the
- *           dispatcher's runtime-state assembly path.
- */
-export async function renderSubSystemPromptWithNotes(systemPrompt, contextForNotes) {
-    const block = await loadSubAgentOpenNotesBlock(contextForNotes);
-    if (!block) return systemPrompt;
-    return `${systemPrompt}\n\n${block}`;
 }
 
 /**

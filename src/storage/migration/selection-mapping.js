@@ -16,7 +16,9 @@
  *   - `chats`     gates the chats repo PLUS group docs (group chats are
  *                 chats) PLUS stats (derived from chats).
  *   - `lorebooks` gates only the world-info repo.
- *   - `settings`  gates only the settings repo.
+ *   - `settings`  gates the settings repo PLUS the `globalStates` bucket
+ *                 in named-docs (matching `directories.states` under
+ *                 `selection.settings` in `getUserBackupTargets`).
  *
  * The other 6 categories (secrets, characters, assets, extensions,
  * globalExtensions, vectors) are pure fs-tree categories — they live
@@ -35,6 +37,30 @@ export const FS_TREE_CATEGORIES = Object.freeze([
     'globalExtensions',
     'vectors',
 ]);
+
+/**
+ * Classify a relative path inside a user's `backups/` directory into the
+ * backup selection category that owns it.
+ *
+ *   - top-level `chat_*.jsonl`             → `'chats'`
+ *   - top-level `secrets_migration_*.json` → `'secrets'`
+ *   - everything else (`settings_*.json`, `_sysprompt/*`, etc.) → `'settings'`
+ *
+ * @param {string} relPath Relative path inside `backups/` (POSIX or native separators).
+ * @returns {'chats'|'secrets'|'settings'}
+ */
+export function classifyBackupDirEntry(relPath) {
+    const normalized = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized.includes('/')) {
+        if (normalized.startsWith('chat_') && normalized.endsWith('.jsonl')) {
+            return 'chats';
+        }
+        if (normalized.startsWith('secrets_migration_') && normalized.endsWith('.json')) {
+            return 'secrets';
+        }
+    }
+    return 'settings';
+}
 
 /**
  * Map a 10-key backup selection to the 7-key MigrationRunner categories

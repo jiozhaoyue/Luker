@@ -9,13 +9,6 @@
  *
  * Three responsibilities:
  *
- *   - `ensureSkillsFieldShape(obj, opts)` — normalize the on-disk shape of the
- *     `skills` field at sanitizer time. Mode-level: defaults to
- *     `{ visible: ['*'], deny: [] }` so all installed skills are visible.
- *     Agent-level (`isAgent: true`): leaves the field undefined when absent
- *     so the resolver knows to "inherit mode default"; normalizes a partial
- *     shape if present.
- *
  *   - `resolveAgentVisibleSkills({ modeProfile, agentConfig, runtimeContext })`
  *     — load the inventory (with brief in-memory cache), merge the four
  *     scope layers (global → oai-preset → orch-preset → character,
@@ -38,42 +31,44 @@
  * refresh.
  */
 
+import { isAnyBuiltinPresetRefSyntax, isCurrentPresetSentinel } from '../../lib/builtin-presets.js';
+
 const skillsApi = Luker.getContext().skills;
 
 let cachedInventory = null;
 let cacheStamp = 0;
 const CACHE_TTL_MS = 5000;
 
+// 随出厂附带的导演模式子代理专用 Skills（非 `director-` 前缀的 14 个配套方法论技能）
+const DIRECTOR_DEDICATED_SKILL_NAMES = new Set([
+    'canon-scout-method-zh',
+    'chat-scout-method-zh',
+    'continuity-critic-method-zh',
+    'draft-writer-style-zh',
+    'epistemic-scout-method-zh',
+    'event-summary-rules-zh',
+    'intent-scout-method-zh',
+    'lorebook-scout-method-zh',
+    'memory-curator-method-zh',
+    'memory-scout-method-zh',
+    'notes-curator-method-zh',
+    'notes-pickup-scout-method-zh',
+    'plot-brainstormer-method-zh',
+    'voice-critic-method-zh',
+]);
+
 /**
- * Normalize the `skills` field on a mode profile or per-agent config in place.
+ * 判断某个 Skill 名是否属于导演模式（Director）专属内置技能。
+ * 非导演模式在使用通配符 `*` 时默认屏蔽这些技能，避免污染 Spec / Loop / Agenda 的系统提示词；
+ * 若用户在 `visible` 中显式写出技能名，则依然按白名单放行。
  *
- * Mode-level (default): inserts `{ visible: ['*'], deny: [] }` when absent.
- * Agent-level (`opts.isAgent === true`): leaves `obj.skills` undefined when
- * absent so the resolver knows to fall back to the mode default; only
- * canonicalizes the shape if the caller already provided a partial object.
- *
- * The mode/agent distinction matters because the `+` inheritance semantics
- * are anchored on the mode profile — overwriting an undefined agent field
- * with the mode default would erase the "inherit" signal.
- *
- * @param {object} obj
- * @param {{ isAgent?: boolean }} [opts]
+ * @param {string} name
+ * @returns {boolean}
  */
-export function ensureSkillsFieldShape(obj, { isAgent = false } = {}) {
-    if (!obj || typeof obj !== 'object') return;
-    if (isAgent) {
-        if (obj.skills && typeof obj.skills === 'object') {
-            if (!Array.isArray(obj.skills.visible)) obj.skills.visible = [];
-            if (!Array.isArray(obj.skills.deny)) obj.skills.deny = [];
-        }
-        return;
-    }
-    if (!obj.skills || typeof obj.skills !== 'object') {
-        obj.skills = { visible: ['*'], deny: [] };
-        return;
-    }
-    if (!Array.isArray(obj.skills.visible)) obj.skills.visible = ['*'];
-    if (!Array.isArray(obj.skills.deny)) obj.skills.deny = [];
+export function isDirectorDedicatedSkillName(name) {
+    const value = String(name || '').trim();
+    if (!value) return false;
+    return value.startsWith('director-') || DIRECTOR_DEDICATED_SKILL_NAMES.has(value);
 }
 
 /**
@@ -129,10 +124,11 @@ export async function resolveAgentVisibleSkills({ modeProfile, agentConfig, runt
     for (const e of inventoryRaw) {
         if (e?.scope?.kind === 'global') merged.set(e.name, e);
     }
-    if (runtimeContext?.presetName) {
+    const presetName = String(runtimeContext?.presetName || '').trim();
+    if (presetName && !isAnyBuiltinPresetRefSyntax(presetName) && !isCurrentPresetSentinel(presetName)) {
         for (const e of inventoryRaw) {
             if (e?.scope?.kind === 'preset'
-                && e.scope.name === runtimeContext.presetName) {
+                && e.scope.name === presetName) {
                 merged.set(e.name, e);
             }
         }
@@ -156,10 +152,8 @@ export async function resolveAgentVisibleSkills({ modeProfile, agentConfig, runt
     }
     const inventory = Array.from(merged.values());
 
-    // Normalize the mode profile so the lookups below always see arrays.
-    // We mutate the input here rather than working on a clone — sanitizer
-    // shape is idempotent and callers benefit from the canonical fields.
-    ensureSkillsFieldShape(modeProfile);
+    // Read-only on the inputs: the iteration studio passes its live working
+    // profile here, and any field added to it would leak into proposals.
     const modeVisible = Array.isArray(modeProfile?.skills?.visible)
         ? modeProfile.skills.visible : ['*'];
     const modeDeny = Array.isArray(modeProfile?.skills?.deny)
@@ -183,11 +177,26 @@ export async function resolveAgentVisibleSkills({ modeProfile, agentConfig, runt
     const denySet = new Set(effectiveDeny);
     const wildcard = visibleSet.has('*');
 
-    return inventory.filter(s =>
-        s && typeof s.name === 'string'
-        && (wildcard || visibleSet.has(s.name))
-        && !denySet.has(s.name),
-    );
+    // 推断当前运行模式：当明确处于非导演模式（spec / loop / agenda / single）时，
+    // 通配符 `*` 默认过滤导演模式专用 Skills；显式写入 visible 白名单的技能不受影响。
+    const resolvedMode = String(
+        runtimeContext?.orchPreset?.mode
+        || modeProfile?.mode
+        || (Array.isArray(modeProfile?.stages) ? 'spec' : '')
+        || (modeProfile?.planner && modeProfile?.agents ? 'agenda' : ''),
+    ).trim().toLowerCase();
+    const excludeDirectorDedicated = Boolean(resolvedMode && resolvedMode !== 'director');
+
+    return inventory.filter((s) => {
+        if (!s || typeof s.name !== 'string') return false;
+        if (denySet.has(s.name)) return false;
+        const explicitlyVisible = visibleSet.has(s.name);
+        if (!wildcard && !explicitlyVisible) return false;
+        if (excludeDirectorDedicated && !explicitlyVisible && isDirectorDedicatedSkillName(s.name)) {
+            return false;
+        }
+        return true;
+    });
 }
 
 /**
@@ -275,7 +284,9 @@ export function buildSkillRuntimeContext(sillyTavernContext, agentProfile = null
     // connection profile happens to be routing the request.
     if (agentProfile && typeof agentProfile === 'object') {
         const promptPresetName = String(agentProfile.promptPresetName || '').trim();
-        if (promptPresetName) ctx.presetName = promptPresetName;
+        if (promptPresetName && !isAnyBuiltinPresetRefSyntax(promptPresetName) && !isCurrentPresetSentinel(promptPresetName)) {
+            ctx.presetName = promptPresetName;
+        }
     }
 
     // Orch-preset: only lift when the caller supplies a well-formed

@@ -1,4 +1,5 @@
 import { applyJsonPatch } from '../../../src/storage/repositories/json-patch.js';
+import { fingerprintJsonValue } from '../../../public/scripts/lib/json-fingerprint.js';
 import {
     PatchTestFailedError,
     PatchMissingParentError,
@@ -83,6 +84,13 @@ describe('applyJsonPatch', () => {
         expect(input).toEqual({ a: { b: 1 } });
     });
 
+    test('mutates input in place when { mutate: true } is explicitly requested', () => {
+        const input = { entries: { 0: { content: 'old' } } };
+        const result = applyJsonPatch(input, [{ op: 'replace', path: '/entries/0/content', value: 'new' }], { mutate: true });
+        expect(result).toBe(input);
+        expect(result.entries[0].content).toBe('new');
+    });
+
     test('failure throws PatchTestFailedError', () => {
         expect(() => applyJsonPatch({ a: 1 }, [{ op: 'test', path: '/a', value: 99 }]))
             .toThrow(PatchTestFailedError);
@@ -118,5 +126,84 @@ describe('applyJsonPatch', () => {
             expect(err).toBeInstanceOf(UnsupportedPatchOpError);
             expect(err.op).toBe('move');
         }
+    });
+
+    test('root pointer replace and add replace the whole document with a deep clone', () => {
+        const nextReplace = { whole: { nested: 1 } };
+        const replaced = applyJsonPatch({ a: 1 }, [{ op: 'replace', path: '', value: nextReplace }]);
+        expect(replaced).toEqual({ whole: { nested: 1 } });
+        nextReplace.whole.nested = 99;
+        expect(replaced).toEqual({ whole: { nested: 1 } });
+
+        const added = applyJsonPatch({ a: 1 }, [
+            { op: 'add', path: '', value: { fresh: true } },
+            { op: 'add', path: '/extra', value: 2 },
+        ]);
+        expect(added).toEqual({ fresh: true, extra: 2 });
+    });
+
+    test('root pointer test verifies the whole document', () => {
+        expect(applyJsonPatch({ a: 1, b: 2 }, [
+            { op: 'test', path: '', value: { a: 1, b: 2 } },
+            { op: 'replace', path: '/a', value: 3 },
+        ])).toEqual({ a: 3, b: 2 });
+
+        expect(() => applyJsonPatch({ a: 1 }, [
+            { op: 'test', path: '', value: { a: 2 } },
+        ])).toThrow(PatchTestFailedError);
+    });
+
+    test('root pointer remove throws UnsupportedPatchOpError', () => {
+        let caught;
+        try {
+            applyJsonPatch({ a: 1 }, [{ op: 'remove', path: '' }]);
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(UnsupportedPatchOpError);
+        expect(caught.op).toBe('remove');
+    });
+
+    test('root pointer replace or add with non-plain-object value throws UnsupportedPatchOpError immediately', () => {
+        for (const badValue of [null, [1, 2, 3], 'scalar', 42, undefined]) {
+            expect(() => applyJsonPatch({ a: 1 }, [{ op: 'replace', path: '', value: badValue }]))
+                .toThrow(UnsupportedPatchOpError);
+            expect(() => applyJsonPatch({ a: 1 }, [
+                { op: 'add', path: '', value: badValue },
+                { op: 'add', path: '/x', value: 1 },
+            ])).toThrow(UnsupportedPatchOpError);
+        }
+    });
+
+    test('non-empty path without leading slash throws UnsupportedPatchOpError', () => {
+        expect(() => applyJsonPatch({ a: 1 }, [{ op: 'replace', path: 'a', value: 2 }]))
+            .toThrow(UnsupportedPatchOpError);
+    });
+
+    test('hashed test op verifies large strings and order-independent objects and rejects mismatches or missing keys', () => {
+        const longOld = 'function run() { return "' + 'x'.repeat(2000) + '"; }';
+        const longNew = longOld + '//edited';
+        expect(applyJsonPatch({ script: longOld }, [
+            { op: 'test', path: '/script', hash: fingerprintJsonValue(longOld) },
+            { op: 'replace', path: '/script', value: longNew },
+        ])).toEqual({ script: longNew });
+
+        expect(() => applyJsonPatch({ script: longOld + '!' }, [
+            { op: 'test', path: '/script', hash: fingerprintJsonValue(longOld) },
+        ])).toThrow(PatchTestFailedError);
+
+        // Key-order independent object digest
+        expect(applyJsonPatch({ cfg: { b: 2, a: 1 } }, [
+            { op: 'test', path: '/cfg', hash: fingerprintJsonValue({ a: 1, b: 2 }) },
+            { op: 'remove', path: '/cfg' },
+        ])).toEqual({});
+
+        // Malformed hash or missing key must fail instead of falling through to value: undefined
+        expect(() => applyJsonPatch({}, [
+            { op: 'test', path: '/missing', hash: 'jfp1:undefined' },
+        ])).toThrow(PatchTestFailedError);
+        expect(() => applyJsonPatch({}, [
+            { op: 'test', path: '/missing', hash: '' },
+        ])).toThrow(PatchTestFailedError);
     });
 });

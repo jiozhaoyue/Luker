@@ -1,6 +1,6 @@
 import { Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneAsJsonWire, ensureFullSettingsLoaded } from '../script.js';
+import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneAsJsonWire } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { renderTemplate, renderTemplateAsync } from './templates.js';
 import { delay, deleteValueByPath, equalsIgnoreCaseAndAccents, escapeHtml, isSubsetOf, sanitizeSelector, setValueByPath, versionCompare } from './utils.js';
@@ -10,16 +10,32 @@ import { addLocaleData, getCurrentLocale, t } from './i18n.js';
 import { debounce_timeout } from './constants.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { SimpleMutex } from './util/SimpleMutex.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './lib/state-errors.js';
 import { invalidateStateResources, readStateEnvelope } from './state-resource.js';
+import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
+import { transientSessionHeaders } from './lib/transient-session.js';
 import {
     formatHttpErrorHint,
     formatTransportErrorHint,
     formatConflictHint,
     formatValidationArgsHint,
-} from './state-errors/format.js';
+} from './lib/state-errors-format.js';
+import {
+    UNSET_VALUE,
+    createExtensionFieldWriter,
+} from './lib/extension-field-writer.js';
+import {
+    compareManifestsByName,
+    compareManifestsByOrder,
+    findLoadedExtensionScript,
+    groupExtensionsByLoadingOrder,
+    loadExtensionStylesheet,
+    normalizeExtensionLoadingOrder,
+} from './lib/extension-loading.js';
+import { startupDiagnostics } from './lib/startup-diagnostics.js';
 
 export {
+    UNSET_VALUE,
     getContext,
     SimpleMutex as ModuleWorkerWrapper,
 };
@@ -75,8 +91,8 @@ const activeExtensions = new Set();
  */
 const extensionLoadErrors = new Set();
 
-const sortManifestsByOrder = (a, b) => parseInt(a.loading_order) - parseInt(b.loading_order) || String(a.display_name).localeCompare(String(b.display_name));
-const sortManifestsByName = (a, b) => String(a.display_name).localeCompare(String(b.display_name)) || parseInt(a.loading_order) - parseInt(b.loading_order);
+const sortManifestsByOrder = compareManifestsByOrder;
+const sortManifestsByName = compareManifestsByName;
 let pendingExtensionBootstrap = null;
 let extensionBootstrapPromise = null;
 
@@ -472,7 +488,7 @@ export async function enableExtension(name, reload = true) {
     await callExtensionHook(name, 'enable');
     extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -489,7 +505,7 @@ export async function disableExtension(name, reload = true) {
     await callExtensionHook(name, 'disable');
     extension_settings.disabledExtensions.push(name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -534,28 +550,16 @@ export function getExtensionManifest(name) {
  */
 async function getManifests(names) {
     const obj = {};
-    const promises = [];
-
-    for (const name of names) {
-        const promise = new Promise((resolve, reject) => {
-            fetch(`/scripts/extensions/${name}/manifest.json`).then(async response => {
-                if (response.ok) {
-                    const json = await response.json();
-                    obj[name] = json;
-                    resolve();
-                } else {
-                    reject();
-                }
-            }).catch(err => {
-                reject();
-                console.log('Could not load manifest.json for ' + name, err);
-            });
-        });
-
-        promises.push(promise);
-    }
-
-    await Promise.allSettled(promises);
+    await mapWithConcurrency(names, BULK_RESOURCE_READ_CONCURRENCY, async (name) => {
+        try {
+            const response = await fetch(`/scripts/extensions/${name}/manifest.json`);
+            if (response.ok) {
+                obj[name] = await response.json();
+            }
+        } catch (err) {
+            console.log('Could not load manifest.json for ' + name, err);
+        }
+    }, { abortOnError: false });
     return obj;
 }
 
@@ -571,13 +575,12 @@ async function getManifests(names) {
  * higher-`loading_order` extension starts, while still parallelizing
  * extensions that share an order.
  *
- * Cross-order ordering matters in practice: e.g. ST-Prompt-Template
- * (`loading_order: 1`) registers a `USER_MESSAGE_RENDERED` listener that
- * rewrites `.mes_text` via `updateMessageBlock`, and JS-Slash-Runner
- * registers a listener that wraps `<pre>` into a `TH-render` iframe.
- * If the iframe-wrapping listener runs first and the DOM-rewriting one
- * runs second, the iframe is destroyed; the only thing keeping that
- * order stable is `loading_order`-driven serial init.
+ * Cross-order ordering matters in practice: one extension may register a
+ * `USER_MESSAGE_RENDERED` listener that rewrites `.mes_text` via
+ * `updateMessageBlock`, while another registers a listener that wraps
+ * `<pre>` into an iframe. If the iframe-wrapping listener runs first and
+ * the DOM-rewriting one runs second, the iframe is destroyed; the only
+ * thing keeping that order stable is `loading_order`-driven serial init.
  * @returns {Promise<void>}
  */
 async function activateExtensions() {
@@ -623,26 +626,54 @@ async function activateExtensions() {
         }
 
         const isDisabled = extension_settings.disabledExtensions.includes(name);
+        const normalizedOrder = normalizeExtensionLoadingOrder(manifest);
 
         if (meetsExtensionDeps && meetsClientMinimumVersion && !isDisabled) {
+            startupDiagnostics.extensionStart(name, normalizedOrder);
             try {
                 console.debug('Activating extension', name);
-                return addExtensionLocale(name, manifest)
-                    .finally(() =>
-                        Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),
-                    )
-                    .then(() => {
-                        activeExtensions.add(name);
-                        return callExtensionHook(name, 'activate');
-                    })
-                    .catch(err => {
-                        console.log('Could not activate extension', name, err);
-                        extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${formatExtensionLoadError(err)}`);
+                await addExtensionLocale(name, manifest);
+
+                const hasJs = Boolean(manifest.js);
+                const hasCss = Boolean(manifest.css);
+                if (hasJs && hasCss) {
+                    let scriptSettled = false;
+                    let styleSettled = false;
+                    startupDiagnostics.extensionStep(name, 'script+style');
+                    const scriptPromise = addExtensionScript(name, manifest).finally(() => {
+                        scriptSettled = true;
+                        if (!styleSettled) {
+                            startupDiagnostics.extensionStep(name, 'style');
+                        }
                     });
-            } catch (error) {
-                console.error('Could not activate extension', name, error);
+                    const stylePromise = addExtensionStyle(name, manifest).finally(() => {
+                        styleSettled = true;
+                        if (!scriptSettled) {
+                            startupDiagnostics.extensionStep(name, 'script');
+                        }
+                    });
+                    await Promise.all([scriptPromise, stylePromise]);
+                } else if (hasJs) {
+                    startupDiagnostics.extensionStep(name, 'script');
+                    await addExtensionScript(name, manifest);
+                } else if (hasCss) {
+                    startupDiagnostics.extensionStep(name, 'style');
+                    await addExtensionStyle(name, manifest);
+                }
+
+                activeExtensions.add(name);
+                startupDiagnostics.extensionStep(name, 'activate-hook');
+                await callExtensionHook(name, 'activate');
+                startupDiagnostics.extensionDone(name);
+            } catch (err) {
+                console.error('Could not activate extension', name, err);
+                startupDiagnostics.extensionFailed(name, err);
+                extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${formatExtensionLoadError(err)}`);
             }
+        } else if (isDisabled) {
+            startupDiagnostics.extensionSkipped(name, normalizedOrder, 'disabled');
         } else if (!meetsExtensionDeps && !isDisabled) {
+            startupDiagnostics.extensionSkipped(name, normalizedOrder, disabledDependencies.length > 0 ? 'disabled_dependencies' : 'missing_dependencies');
             if (disabledDependencies.length > 0) {
                 console.warn(t`Extension "${name}" did not load. Required extensions exist but are disabled: "${disabledDependencies.join(', ')}". Enable them first, then reload.`);
                 extensionLoadErrors.add(t`Extension "${displayName}" did not load. Required extensions exist but are disabled: "${disabledDependencies.join(', ')}". Enable them first, then reload.`);
@@ -651,29 +682,21 @@ async function activateExtensions() {
                 extensionLoadErrors.add(t`Extension "${displayName}" did not load. Missing required extensions: "${missingDependencies.join(', ')}"`);
             }
         } else if (!meetsClientMinimumVersion && !isDisabled) {
+            startupDiagnostics.extensionSkipped(name, normalizedOrder, 'minimum_client_version');
             console.warn(t`Extension "${name}" did not load. Requires ST client version ${minClientVersion}, but current version is ${clientVersion}.`);
             extensionLoadErrors.add(t`Extension "${displayName}" did not load. Requires ST client version ${minClientVersion}, but current version is ${clientVersion}.`);
         }
     }
 
-    // Walk the (already loading_order-sorted) list and flush each
-    // same-order run as a parallel batch before starting the next.
-    let groupStart = 0;
-    while (groupStart < extensions.length) {
-        const groupOrder = parseInt(extensions[groupStart][1].loading_order);
-        let groupEnd = groupStart + 1;
-        while (
-            groupEnd < extensions.length &&
-            parseInt(extensions[groupEnd][1].loading_order) === groupOrder
-        ) {
-            groupEnd++;
-        }
-        const groupPromises = extensions
-            .slice(groupStart, groupEnd)
+    // Walk the loading_order-sorted list and flush each same-order run as a
+    // parallel batch before starting the next. Manifests without an explicit
+    // numeric loading_order normalize to +Infinity and batch together at the end.
+    const groups = groupExtensionsByLoadingOrder(extensions);
+    for (const group of groups) {
+        const groupPromises = group
             .map(([name, manifest]) => activateOne(name, manifest))
             .filter(Boolean);
         await Promise.allSettled(groupPromises);
-        groupStart = groupEnd;
     }
 
     $('#extensions_details').toggleClass('warning', extensionLoadErrors.size > 0);
@@ -777,24 +800,13 @@ function addExtensionStyle(name, manifest) {
         return Promise.resolve();
     }
 
-    return new Promise((resolve, reject) => {
-        const url = `/scripts/extensions/${name}/${manifest.css}`;
-        const id = sanitizeSelector(`${name}-css`);
-
-        if ($(`link[id="${id}"]`).length === 0) {
-            const link = document.createElement('link');
-            link.id = id;
-            link.rel = 'stylesheet';
-            link.type = 'text/css';
-            link.href = url;
-            link.onload = function () {
-                resolve();
-            };
-            link.onerror = function (e) {
-                reject(new Error(formatExtensionLoadError(e, url)));
-            };
-            document.head.appendChild(link);
-        }
+    const url = `/scripts/extensions/${name}/${manifest.css}`;
+    const id = sanitizeSelector(`${name}-css`);
+    return loadExtensionStylesheet({
+        doc: document,
+        url,
+        id,
+        formatError: formatExtensionLoadError,
     });
 }
 
@@ -812,7 +824,7 @@ function addExtensionScript(name, manifest) {
     const url = `/scripts/extensions/${name}/${manifest.js}`;
     const id = sanitizeSelector(`${name}-js`);
 
-    if ($(`script[id="${id}"]`).length !== 0) {
+    if (findLoadedExtensionScript({ doc: document, url })) {
         return Promise.resolve();
     }
 
@@ -829,7 +841,13 @@ function addExtensionScript(name, manifest) {
     marker.dataset.extensionSrc = url;
     document.body.appendChild(marker);
 
-    return import(new URL(url, window.location.href).href).then(() => undefined);
+    return import(new URL(url, window.location.href).href).then(
+        () => undefined,
+        (err) => {
+            marker.remove();
+            throw err;
+        },
+    );
 }
 
 /**
@@ -1270,9 +1288,10 @@ async function showExtensionsDetails() {
                 if (stateChanged) {
                     waitingForSave = true;
                     const toast = toastr.info(t`The page will be reloaded shortly...`, t`Extensions state changed`);
-                    await saveSettings();
+                    const outcome = await saveSettings();
                     toastr.clear(toast);
                     waitingForSave = false;
+                    if (!outcome.ok) return false;
                     requiresReload = true;
                 }
 
@@ -1342,19 +1361,22 @@ async function updateExtension(extensionName, quiet, timeout = null, force = fal
 
         if (!response.ok) {
             const text = await response.text();
+            if (response.status === 422 && quiet) {
+                nonGitExtensions.add(extensionName);
+                return 'skipped_non_git';
+            }
             if (response.status === 409 && !force && !quiet) {
                 const confirmForce = await callGenericPopup(
                     t`Extension update conflict detected. Force update will discard local extension changes and reinstall from remote. Continue?`,
                     POPUP_TYPE.CONFIRM,
                 );
                 if (confirmForce === POPUP_RESULT.AFFIRMATIVE) {
-                    await updateExtension(extensionName, quiet, timeout, true);
-                    return;
+                    return await updateExtension(extensionName, quiet, timeout, true);
                 }
             }
             toastr.error(text || response.statusText, t`Extension update failed`, { timeOut: 5000 });
             console.error('Extension update failed', response.status, response.statusText, text);
-            return;
+            return 'error';
         }
 
         const data = await response.json();
@@ -1441,7 +1463,7 @@ async function cleanExtension(extensionName) {
     await callExtensionHook(fullExtensionName, 'clean');
 
     // Clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
 
     toastr.success(t`Extension ${extensionName} data cleaned`);
     delay(1000).then(() => location.reload());
@@ -1584,7 +1606,7 @@ export async function deleteExtension(extensionName, shouldClean = false) {
     }
 
     // Delete or clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return false;
 
     requiresReload = true;
     toastr.success(t`Extension ${extensionName} deleted`, t`Reload the page to apply changes`);
@@ -1840,15 +1862,27 @@ export async function bootstrapExtensions(options = null) {
             namesWithoutManifest.forEach(name => delete extensionTypes[name]);
         }
 
+        startupDiagnostics.recordExtensionDiscovery({
+            discoveredCount: extensions.length,
+            manifestCount: Object.keys(manifests).length,
+            missingManifests: namesWithoutManifest,
+        });
+
         if (versionChanged && enableAutoUpdate) {
-            await autoUpdateExtensions(false);
+            startupDiagnostics.setExtensionAutoUpdateStatus('running');
+            try {
+                await autoUpdateExtensions(false);
+                startupDiagnostics.setExtensionAutoUpdateStatus('done');
+            } catch (error) {
+                console.error('[extensions] autoUpdateExtensions failed:', error);
+                startupDiagnostics.setExtensionAutoUpdateStatus('failed', error);
+            }
         }
 
-        if (!await ensureFullSettingsLoaded()) {
-            throw new Error('Full settings resources could not be loaded.');
-        }
         await activateExtensions();
+        startupDiagnostics.markExtensionsActivated();
         await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
+        startupDiagnostics.markExtensionSettingsLoaded();
     })();
 
     try {
@@ -1875,6 +1909,7 @@ export function doDailyExtensionUpdatesCheck() {
 const concurrencyLimit = 5;
 let activeRequestsCount = 0;
 const versionCheckQueue = [];
+const nonGitExtensions = new Set();
 
 function enqueueVersionCheck(fn) {
     return new Promise((resolve, reject) => {
@@ -1902,6 +1937,7 @@ function processVersionCheckQueue() {
  * @returns {Promise<any[]>}
  */
 async function checkForUpdatesManual(sortFn, abortSignal) {
+    nonGitExtensions.clear();
     const promises = [];
     for (const id of Object.keys(manifests).filter(x => x.startsWith('third-party')).sort((a, b) => sortFn(manifests[a], manifests[b]))) {
         const externalId = id.replace('third-party', '');
@@ -1914,6 +1950,23 @@ async function checkForUpdatesManual(sortFn, abortSignal) {
                 const selector = getNameSelector(externalId, { prefix: '' });
                 const extensionBlock = document.querySelector(`.extension_block[data-name="${selector}"]`);
                 if (extensionBlock && data) {
+                    if (data.isGitRepo === false) {
+                        nonGitExtensions.add(externalId);
+                        const branchButton = extensionBlock.querySelector('.btn_branch');
+                        if (branchButton) {
+                            branchButton.classList.add('displayNone');
+                        }
+                        const versionElement = extensionBlock.querySelector('.extension_version');
+                        if (versionElement) {
+                            const notice = t`Not a Git repository (reinstall to enable updates)`;
+                            versionElement.textContent = versionElement.textContent
+                                ? `${versionElement.textContent} · ${notice}`
+                                : notice;
+                        }
+                        return;
+                    }
+                    nonGitExtensions.delete(externalId);
+
                     if (data.isUpToDate === false) {
                         const buttonElement = extensionBlock.querySelector('.btn_update');
                         if (buttonElement) {
@@ -1929,7 +1982,7 @@ async function checkForUpdatesManual(sortFn, abortSignal) {
                     let origin = data.remoteUrl;
 
                     const originLink = extensionBlock.querySelector('a');
-                    if (originLink) {
+                    if (originLink && origin) {
                         try {
                             const url = new URL(origin);
                             if (!['https:', 'http:'].includes(url.protocol)) {
@@ -1957,7 +2010,13 @@ async function checkForUpdatesManual(sortFn, abortSignal) {
 
                     const versionElement = extensionBlock.querySelector('.extension_version');
                     if (versionElement) {
-                        versionElement.textContent += ` (${branch}-${commitHash.substring(0, 7)})`;
+                        const shortHash = commitHash ? commitHash.substring(0, 7) : '';
+                        const gitRefLabel = branch && shortHash
+                            ? `${branch}-${shortHash}`
+                            : (branch || shortHash);
+                        if (gitRefLabel) {
+                            versionElement.textContent += ` (${gitRefLabel})`;
+                        }
                     }
                 }
             } catch (error) {
@@ -2041,6 +2100,7 @@ async function autoUpdateExtensions(forceAll) {
     const banner = toastr.info(t`Auto-updating extensions. This may take several minutes.`, t`Please wait...`, { timeOut: 10000, extendedTimeOut: 10000 });
     const isCurrentUserAdmin = isAdmin();
     const promises = [];
+    let skippedNonGitCount = 0;
     const autoUpdateTimeout = 60 * 1000;
     for (const [id, manifest] of Object.entries(manifests)) {
         const isDisabled = extension_settings.disabledExtensions.includes(id);
@@ -2054,12 +2114,26 @@ async function autoUpdateExtensions(forceAll) {
             continue;
         }
         if ((forceAll || manifest.auto_update) && id.startsWith('third-party')) {
+            const externalId = id.replace('third-party', '');
+            if (nonGitExtensions.has(externalId)) {
+                skippedNonGitCount += 1;
+                continue;
+            }
             console.debug(`Auto-updating 3rd-party extension: ${manifest.display_name} (${id})`);
-            promises.push(updateExtension(id.replace('third-party', ''), true, autoUpdateTimeout));
+            promises.push(
+                updateExtension(externalId, true, autoUpdateTimeout).then((outcome) => {
+                    if (outcome === 'skipped_non_git') {
+                        skippedNonGitCount += 1;
+                    }
+                }),
+            );
         }
     }
     await Promise.allSettled(promises);
     toastr.clear(banner);
+    if (skippedNonGitCount > 0) {
+        toastr.info(t`Skipped ${skippedNonGitCount} non-Git extension(s). Reinstall them from their repository URL to enable updates.`);
+    }
 }
 
 /**
@@ -2106,118 +2180,27 @@ export async function runGenerationInterceptors(chat, contextSize, type) {
  * Using this sentinel will delete the key from the character card.
  * @type {string}
  */
-export const UNSET_VALUE = '__@@UNSET@@__';
+const extensionFieldWriter = createExtensionFieldWriter({
+    getContext,
+    getRequestHeaders,
+    cloneAsJsonWire,
+    setValueByPath,
+    deleteValueByPath,
+    syncActiveCharacterJsonData: (jsonData) => {
+        $('#character_json_data').val(jsonData);
+    },
+});
 
 /**
  * Writes `data.extensions[key]` on a character card and persists.
- *
- * Replace semantics: the full `value` argument becomes the new
- * `data.extensions[key]` on disk. Sibling subkeys present in the previous
- * on-disk value are NOT preserved — callers wanting a partial update must
- * read the previous value, spread it, and overlay changes before calling.
- *
- * Other extension keys under `data.extensions.*` (other plugins' data) are
- * never touched: the server scopes the replace to exactly the requested
- * key.
- *
- * Pass {@link UNSET_VALUE} as `value` to delete the key entirely.
- * Plain `null` writes a literal `null` (the key remains).
- *
  * @param {number|string} characterId Index in the character array
  * @param {string} key Field name
- * @param {any} value Field value, or {@link UNSET_VALUE} to delete
- * @returns {Promise<void>} When the field is written
+ * @param {any|function(any): any} value Field value, deletion sentinel, or serialized read/modify/write callback
+ * @param {object} [options]
+ * @returns {Promise<boolean>}
  */
-export async function writeExtensionField(characterId, key, value) {
-    const context = getContext();
-    const character = context.characters[characterId];
-    if (!character) {
-        console.warn('Character not found', characterId);
-        return;
-    }
-
-    const summary = Array.isArray(value)
-        ? {
-            kind: 'array',
-            length: value.length,
-            sampleIds: value.slice(0, 5).map(item => String(item?.id || '')),
-            serializedLength: JSON.stringify(value).length,
-        }
-        : {
-            kind: typeof value,
-            serializedLength: JSON.stringify(value ?? null).length,
-        };
-
-    const extensionPath = `data.extensions.${key}`;
-    const isUnset = value === UNSET_VALUE;
-    console.info('[Extensions] writeExtensionField requested', {
-        characterId,
-        contextCharacterId: context.characterId,
-        avatar: character.avatar || null,
-        key,
-        path: extensionPath,
-        hasJsonData: Boolean(character.json_data),
-        valueSummary: summary,
-        isUnset,
-    });
-    if (isUnset) {
-        deleteValueByPath(character, extensionPath);
-    } else {
-        setValueByPath(character, extensionPath, value);
-    }
-
-    // Process JSON data
-    if (character.json_data) {
-        const jsonData = JSON.parse(character.json_data);
-        if (isUnset) {
-            deleteValueByPath(jsonData, extensionPath);
-        } else {
-            setValueByPath(jsonData, extensionPath, value);
-        }
-        character.json_data = JSON.stringify(jsonData);
-
-        // Make sure the data doesn't get lost when saving the current character
-        if (Number(characterId) === Number(context.characterId)) {
-            $('#character_json_data').val(character.json_data);
-        }
-
-        console.debug('[Extensions] writeExtensionField updated in-memory character JSON', {
-            characterId,
-            avatar: character.avatar || null,
-            key,
-            mirroredToOpenEditor: Number(characterId) === Number(context.characterId),
-            jsonLength: character.json_data.length,
-        });
-    }
-
-    // Save data to the server
-    const saveDataRequest = {
-        avatar: character.avatar,
-        data: {
-            extensions: {
-                [key]: value,
-            },
-        },
-        replacePaths: [`data.extensions.${key}`],
-    };
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(saveDataRequest),
-    });
-
-    console.info('[Extensions] writeExtensionField merge response', {
-        characterId,
-        avatar: character.avatar || null,
-        key,
-        status: mergeResponse.status,
-        ok: mergeResponse.ok,
-        statusText: mergeResponse.statusText,
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Failed to save extension field', mergeResponse.statusText);
-    }
+export async function writeExtensionField(characterId, key, value, options) {
+    return extensionFieldWriter.writeExtensionField(characterId, key, value, options);
 }
 
 /**
@@ -2391,11 +2374,15 @@ export async function getCharacterStateBatch(avatar, namespaces) {
     }
 
     try {
-        const payloads = await Promise.all(cleaned.map((namespace) =>
-            readStateEnvelope('/api/characters/state/get', {
+        const payloads = await mapWithConcurrency(
+            cleaned,
+            BULK_RESOURCE_READ_CONCURRENCY,
+            (namespace, _index, signal) => readStateEnvelope('/api/characters/state/get', {
                 avatar: safeAvatar,
                 namespace,
-            })));
+            }, { signal }),
+            { abortOnError: true },
+        );
         const results = new Map();
         for (let index = 0; index < cleaned.length; index += 1) {
             const payload = payloads[index];
@@ -2546,6 +2533,341 @@ export async function deleteCharacterState(avatar, namespace) {
 }
 
 /**
+ * Validate and normalize a global state namespace on the client.
+ * Mirrors server-side `normalizeGlobalStateNamespace` rules for unsafe paths
+ * and control characters so invalid callers fail fast with VALIDATION_ARGS.
+ * @param {*} namespace
+ * @returns {string} Trimmed namespace, or empty string if invalid.
+ */
+function normalizeGlobalStateNamespaceClient(namespace) {
+    if (typeof namespace !== 'string') {
+        return '';
+    }
+    const trimmed = namespace.trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (
+        trimmed.includes('/')
+        || trimmed.includes('\\')
+        || trimmed.includes('..')
+        || trimmed.includes('\0')
+        || trimmed.startsWith('.')
+        || /[\x00-\x1f\x7f]/.test(trimmed)
+    ) {
+        return '';
+    }
+    return trimmed;
+}
+
+/**
+ * Read per-user global state for a given namespace.
+ * Data is stored in the user's globalStates repository bucket,
+ * separate from settings.json.
+ * @param {string} namespace - Storage namespace (e.g. 'my_extension')
+ * @returns {Promise<{ok: boolean, state: object|null, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on hit or empty miss; `{ok: false, state: null, reason, hint}` on failure.
+ */
+export async function getGlobalState(namespace) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+            hint: formatValidationArgsHint('namespace', 'is required and must be a valid identifier') };
+    }
+    try {
+        const payload = await readStateEnvelope('/api/state/get', {
+            namespace: safeNamespace,
+        });
+        const state = payload && typeof payload === 'object' ? (payload.data ?? null) : null;
+        return { ok: true, state };
+    } catch (error) {
+        if (error?.status) {
+            return { ok: false, state: null,
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
+        return { ok: false, state: null,
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
+}
+
+/**
+ * Write per-user global state for a given namespace.
+ * @param {string} namespace - Storage namespace (e.g. 'my_extension')
+ * @param {object} data - Plain object data to store
+ * @param {{transientSessionId?: string}} [options] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, state?: object, reason?: string, hint?: string}>}
+ *          Envelope: `{ok: true, state}` on success; `{ok: false, reason, hint}` on failure.
+ */
+export async function setGlobalState(namespace, data, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/set', {
+            method: 'POST',
+            headers: { ...getRequestHeaders(), ...transientSessionHeaders(options.transientSessionId) },
+            body: JSON.stringify({ namespace: safeNamespace, data }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk({ state: data });
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Apply RFC 6902 JSON Patch operations to a per-user global state entry.
+ * The server reads the current state, applies the operations, and writes
+ * the result back atomically. Returns an envelope; on success `applied` is
+ * the count of ops applied and `created` is true when the state did not
+ * previously exist (seeded from `{}`).
+ *
+ * Returns `{ok: false, reason: CONFLICT}` when the server returns 409
+ * (patch test/missing-parent failures — treat as "another writer changed
+ * the state; retry"). Returns `{ok: false, reason: HTTP_ERROR}` for other
+ * non-2xx responses (e.g. 400 on malformed operations).
+ *
+ * @param {string} namespace - Storage namespace
+ * @param {Array<object>} operations - RFC 6902 patch operations
+ * @param {{transientSessionId?: string}} [options] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, applied?: number, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function patchGlobalState(namespace, operations, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    if (!Array.isArray(operations) || operations.length === 0) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('operations', 'must be a non-empty array'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/patch', {
+            method: 'POST',
+            headers: { ...getRequestHeaders(), ...transientSessionHeaders(options.transientSessionId) },
+            body: JSON.stringify({ namespace: safeNamespace, operations }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) {
+        const result = await response.json().catch(() => null);
+        return makeStateOk({
+            applied: Number(result?.applied) || 0,
+            created: Boolean(result?.created),
+        });
+    }
+    if (response.status === 409) {
+        return makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(0));
+    }
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
+ * Read multiple global state namespaces in one batch. Returns an envelope
+ * with a per-namespace results map. Missing namespaces map to
+ * `{ok: true, state: null}` (treated as empty miss). Top-level `ok` reflects
+ * whole-batch transport/validation success.
+ *
+ * @param {string[]} namespaces - Storage namespaces to read
+ * @returns {Promise<{ok: boolean, results: Map<string, {ok: boolean, state: object|null, reason?: string, hint?: string}>, reason?: string, hint?: string}>}
+ */
+export async function getGlobalStateBatch(namespaces) {
+    const rawList = Array.isArray(namespaces) ? namespaces : [];
+    if (rawList.length === 0) {
+        return { ok: true, results: new Map() };
+    }
+    const seen = new Set();
+    const cleaned = [];
+    for (const entry of rawList) {
+        const safeNamespace = normalizeGlobalStateNamespaceClient(entry);
+        if (!safeNamespace) {
+            return { ok: false, results: new Map(),
+                reason: STATE_ERROR_REASONS.VALIDATION_ARGS,
+                hint: formatValidationArgsHint('namespaces', 'contains an invalid namespace') };
+        }
+        if (!seen.has(safeNamespace)) {
+            seen.add(safeNamespace);
+            cleaned.push(safeNamespace);
+        }
+    }
+
+    try {
+        const payloads = await mapWithConcurrency(
+            cleaned,
+            BULK_RESOURCE_READ_CONCURRENCY,
+            (namespace, _index, signal) => readStateEnvelope('/api/state/get', {
+                namespace,
+            }, { signal }),
+            { abortOnError: true },
+        );
+        const results = new Map();
+        for (let index = 0; index < cleaned.length; index += 1) {
+            const payload = payloads[index];
+            const state = payload && typeof payload === 'object' ? (payload.data ?? null) : null;
+            results.set(cleaned[index], { ok: true, state });
+        }
+        return { ok: true, results };
+    } catch (error) {
+        if (error?.status) {
+            return { ok: false, results: new Map(),
+                reason: STATE_ERROR_REASONS.HTTP_ERROR,
+                hint: formatHttpErrorHint(error.status, '', error.message) };
+        }
+        return { ok: false, results: new Map(),
+            reason: STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            hint: formatTransportErrorHint(error?.message || error) };
+    }
+}
+
+/**
+ * Read-modify-write helper for per-user global state. The `updater` receives
+ * a deep clone of the current state (`{}` when none exists) and must return
+ * the next state. The diff is computed with `buildObjectPatchOperationsAsync`
+ * and shipped through `patchGlobalState` — only the changed slice crosses
+ * the wire, not the whole document.
+ *
+ * Use this in preference to `setGlobalState` for any non-trivial payload.
+ * Returning `null` / `undefined` from the updater is treated as "no change"
+ * and resolves with `updated: false`.
+ *
+ * On a 409 (concurrent edit) the helper re-reads the state and re-runs the
+ * updater. The retry budget is controlled by `options.maxRetries` (default 1,
+ * i.e. one re-attempt after the initial try). All failures — transport, HTTP,
+ * conflict-after-retries, validation, reducer-throw — surface as `{ok: false,
+ * reason, hint}` envelopes; this helper does not throw.
+ *
+ * @param {string} namespace - Storage namespace
+ * @param {(currentState: object, meta: { attempt: number, namespace: string }) => (object|null|undefined|Promise<object|null|undefined>)} updater
+ * @param {object} [options]
+ * @param {number} [options.maxOperations] - Cap on patch op count before falling back to a single replace op. Default 2000.
+ * @param {number} [options.maxRetries] - Re-attempts on 409. Default 1.
+ * @param {boolean} [options.asyncDiff] - When `false`, use the sync diff path (skips the worker).
+ * @param {string} [options.transientSessionId] - Optional media-session commit authority.
+ * @returns {Promise<{ok: boolean, state?: object|null, updated?: boolean, created?: boolean, reason?: string, hint?: string}>}
+ */
+export async function updateGlobalState(namespace, updater, options = {}) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace || typeof updater !== 'function') {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint(!safeNamespace ? 'namespace' : 'updater',
+                'is required / must be a function'));
+    }
+
+    const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
+        ? Number(options.maxOperations) : 2000;
+    const maxRetries = Number.isInteger(options?.maxRetries) && options.maxRetries >= 0
+        ? Number(options.maxRetries) : 1;
+
+    let lastFailure = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        } catch (error) {
+            return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+                formatTransportErrorHint(error?.message || error));
+        }
+        const readResult = await getGlobalState(safeNamespace);
+        if (!readResult.ok) {
+            return { ok: false, reason: readResult.reason, hint: readResult.hint };
+        }
+        const currentRaw = readResult.state;
+        const currentState = (currentRaw != null && typeof currentRaw === 'object' && !Array.isArray(currentRaw))
+            ? cloneAsJsonWire(currentRaw) : {};
+        let nextRaw;
+        try {
+            nextRaw = await updater(cloneAsJsonWire(currentState), {
+                attempt, namespace: safeNamespace,
+            });
+        } catch (reducerError) {
+            return makeStateError(
+                STATE_ERROR_REASONS.VALIDATION_ARGS,
+                `reducer threw: ${String(reducerError?.message || reducerError).slice(0, 80)}`,
+            );
+        }
+        if (nextRaw === undefined || nextRaw === null) {
+            return makeStateOk({ state: currentState, updated: false });
+        }
+        if (!(nextRaw && typeof nextRaw === 'object' && !Array.isArray(nextRaw))) {
+            return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+                'updater must return a plain object (or null/undefined to skip)');
+        }
+        const nextState = cloneAsJsonWire(nextRaw);
+        const operations = options?.asyncDiff === false
+            ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
+            : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
+        if (operations.length === 0) {
+            return makeStateOk({ state: nextState, updated: false });
+        }
+
+        const patchResult = await patchGlobalState(safeNamespace, operations, options);
+        if (patchResult.ok) {
+            return makeStateOk({
+                state: nextState, updated: true, created: Boolean(patchResult.created),
+            });
+        }
+        lastFailure = patchResult;
+        if (patchResult.reason !== STATE_ERROR_REASONS.CONFLICT) return patchResult;
+    }
+    return lastFailure ?? makeStateError(STATE_ERROR_REASONS.CONFLICT, formatConflictHint(maxRetries));
+}
+
+/**
+ * Remove a per-user global state entry entirely.
+ *
+ * @param {string} namespace
+ * @returns {Promise<{ok: boolean, reason?: string, hint?: string}>}
+ */
+export async function deleteGlobalState(namespace) {
+    const safeNamespace = normalizeGlobalStateNamespaceClient(namespace);
+    if (!safeNamespace) {
+        return makeStateError(STATE_ERROR_REASONS.VALIDATION_ARGS,
+            formatValidationArgsHint('namespace', 'is required and must be a valid identifier'));
+    }
+    let response;
+    try {
+        response = await fetch('/api/state/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ namespace: safeNamespace }),
+            cache: 'no-cache',
+        });
+        if (response.ok) {
+            await invalidateStateResources('/api/state/get', {}, [safeNamespace]);
+        }
+    } catch (error) {
+        return makeStateError(STATE_ERROR_REASONS.TRANSPORT_ERROR,
+            formatTransportErrorHint(error?.message || error));
+    }
+    if (response.ok) return makeStateOk();
+    const bodyText = await response.text().catch(() => '');
+    return makeStateError(STATE_ERROR_REASONS.HTTP_ERROR,
+        formatHttpErrorHint(response.status, response.statusText, bodyText));
+}
+
+/**
  * @typedef {object} BulkExtensionFieldResult
  * @property {string[]} updated  Avatar filenames that were successfully updated
  * @property {string[]} skipped  Avatar filenames skipped (filter didn't match or unreadable)
@@ -2576,77 +2898,10 @@ export async function deleteCharacterState(avatar, namespace) {
  *   Defaults to `data.extensions.<key>` when unsetting, so deletion requests
  *   automatically skip characters where the field is missing/`undefined`.
  * @returns {Promise<BulkExtensionFieldResult>} Summary of the bulk operation
+ * @throws {Error} HTTP failures reject. Network failures also propagate.
  */
-export async function writeExtensionFieldBulk(avatars, key, value, { filterPath } = {}) {
-    const context = getContext();
-    const extensionPath = `data.extensions.${key}`;
-    const isUnset = value === UNSET_VALUE;
-
-    // Build the server request
-    const requestBody = {
-        avatars: Array.isArray(avatars) && avatars.length > 0 ? avatars : [],
-        data: {
-            data: {
-                extensions: {
-                    [key]: value,
-                },
-            },
-        },
-        replacePaths: [`data.extensions.${key}`],
-    };
-
-    // Default filter: when unsetting, only touch characters that have the field
-    const resolvedFilterPath = filterPath ?? (isUnset ? extensionPath : undefined);
-    if (resolvedFilterPath) {
-        requestBody.filter = { path: resolvedFilterPath };
-    }
-
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Bulk extension field update failed', mergeResponse.statusText);
-        return { updated: [], skipped: [], failed: [] };
-    }
-
-    /** @type {BulkExtensionFieldResult} */
-    const result = await mergeResponse.json();
-
-    // Sync in-memory character objects for successfully updated characters
-    const updatedSet = new Set(result.updated);
-    for (const character of context.characters) {
-        if (!character || !updatedSet.has(character.avatar)) continue;
-
-        if (isUnset) {
-            deleteValueByPath(character, extensionPath);
-        } else {
-            setValueByPath(character, extensionPath, value);
-        }
-
-        // Keep json_data in sync
-        if (character.json_data) {
-            const jsonData = JSON.parse(character.json_data);
-            if (isUnset) {
-                deleteValueByPath(jsonData, extensionPath);
-            } else {
-                setValueByPath(jsonData, extensionPath, value);
-            }
-            character.json_data = JSON.stringify(jsonData);
-        }
-    }
-
-    // If the currently active character was updated, sync the hidden input
-    if (context.characterId !== undefined) {
-        const activeChar = context.characters[context.characterId];
-        if (activeChar && updatedSet.has(activeChar.avatar) && activeChar.json_data) {
-            $('#character_json_data').val(activeChar.json_data);
-        }
-    }
-
-    return result;
+export async function writeExtensionFieldBulk(avatars, key, value, options) {
+    return extensionFieldWriter.writeExtensionFieldBulk(avatars, key, value, options);
 }
 
 /**

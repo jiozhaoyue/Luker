@@ -68,3 +68,21 @@ export class InvalidArgumentError extends Error {
         this.code = 'invalid_argument';
     }
 }
+
+export class RestoreDumpInvalidError extends Error {
+    constructor(detail) {
+        super(`Backup engine dump is invalid: ${detail}`);
+        this.name = 'RestoreDumpInvalidError';
+        this.code = 'restore_dump_invalid';
+    }
+}
+
+export class UnreadableResourceError extends Error {
+    constructor(kind, message, details = undefined) {
+        super(message);
+        this.name = 'UnreadableResourceError';
+        this.code = 'unreadable_resource';
+        this.kind = kind;
+        this.details = details;
+    }
+}

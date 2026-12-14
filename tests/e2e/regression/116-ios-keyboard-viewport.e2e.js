@@ -1,17 +1,19 @@
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { devices } from '@playwright/test';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { markOnboarded } from '../_lib/fixtures.js';
 
 test.use({ browserName: 'webkit', viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true });
 
 let server;
 
-test.beforeAll(async () => {
-    server = await startServer({ batchKey: 'regression', scenarioId: 'ios-keyboard-viewport' });
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope, batchKey: 'regression', scenarioId: 'ios-keyboard-viewport' });
     markOnboarded({ dataRoot: server.dataRoot });
 });
 
-test.afterAll(async () => { await tearDownServer(server); });
+
 
 async function openApp(page, { ios = true, visualViewport = true } = {}) {
     // Desktop WebKit cannot open an iPhone keyboard or enable iOS-only CSS.
@@ -74,6 +76,58 @@ test('iOS PWA composer follows keyboard size and pan without losing the draft', 
     await page.evaluate(() => window.__setTestViewport({ height: 852 }));
     await expectComposerAtBottom(page, 852);
     await expect(input).toHaveValue('我把地图放在桌上，等你看完再继续。');
+});
+
+test.describe('iPhone composer focus', () => {
+    test.use({ userAgent: devices['iPhone 13'].userAgent });
+
+    test('Tab enters the composer while automatic focus leaves the current control selected', async ({ page }) => {
+        await openApp(page);
+        const previousControl = page.locator('#extensionsMenuButton[tabindex="0"]:visible');
+        await previousControl.focus();
+        const input = page.locator('#send_textarea');
+        await input.evaluate(el => el.focus());
+        await expect(previousControl).toBeFocused();
+
+        await page.keyboard.press('Tab');
+        await expect(input).toBeFocused();
+        await page.keyboard.insertText('地图');
+        await expect(input).toHaveValue('地图');
+    });
+
+    test('tapping Quick Reply buttons while composer is focused keeps focus on iPhone WebKit', async ({ page }) => {
+        await openApp(page);
+        await page.waitForFunction(() => !!globalThis.quickReplyApi, { timeout: 10_000 });
+        await page.evaluate(async () => {
+            const api = globalThis.quickReplyApi;
+            api.settings.isEnabled = true;
+            if (!api.getSetByName('ios-qr-focus')) {
+                await api.createSet('ios-qr-focus', { disableSend: true, placeBeforeInput: false, injectInput: true });
+                api.createQuickReply('ios-qr-focus', 'ActionTag', {
+                    icon: '',
+                    showLabel: true,
+                    message: '（轻轻颔首）',
+                    title: 'Insert action tag',
+                });
+                api.addGlobalSet('ios-qr-focus', true);
+            }
+            await api.settings.save();
+        });
+
+        const input = page.locator('#send_textarea');
+        const qrBtn = page.locator('#qr--bar .qr--button', {
+            has: page.locator('.qr--button-label', { hasText: 'ActionTag' }),
+        }).first();
+        await qrBtn.waitFor({ state: 'visible', timeout: 10_000 });
+
+        await input.tap();
+        await expect(input).toBeFocused();
+        await page.keyboard.insertText('好吧');
+
+        await qrBtn.tap();
+        await expect(input).toHaveValue(/好吧\s+（轻轻颔首）/);
+        await expect(input).toBeFocused();
+    });
 });
 
 test('iOS retains native layout positioning when zooming', async ({ page }) => {

@@ -12,7 +12,9 @@
 //   - Failure: invalid scratch creds → CrossModeScratchConnectionError.
 //   - Cleanup idempotency: calling cleanup() twice is a no-op.
 
+import { jest } from '@jest/globals';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -180,13 +182,58 @@ describe('materializeTransientSource — fs', () => {
         )).rejects.toThrow(/scratchHandle/);
     });
 
-    test('rejects unknown engineKind', async () => {
+    test('rejects unknown engineKind without leaving scratchRoot behind', async () => {
         const zipPath = path.join(dataRoot, 'fs.zip');
         await buildFsSourceZip(zipPath);
+        const scratchHandle = makeScratchHandle();
         await expect(materializeTransientSource(
             { engineKind: 'oracle' }, zipPath,
-            { dataRoot, scratchHandle: makeScratchHandle(), scratchCreds: null },
+            { dataRoot, scratchHandle, scratchCreds: null },
         )).rejects.toThrow(/unsupported engineKind/);
+        expect(fs.existsSync(path.join(dataRoot, '_storage-migrations', scratchHandle))).toBe(false);
+    });
+
+    test('cleans up scratchRoot when zip extraction rejects early', async () => {
+        const badZip = path.join(dataRoot, 'not-a-zip.zip');
+        fs.writeFileSync(badZip, 'not a valid zip file', 'utf8');
+        const scratchHandle = makeScratchHandle();
+        await expect(materializeTransientSource(
+            { engineKind: 'fs' }, badZip,
+            { dataRoot, scratchHandle, scratchCreds: null },
+        )).rejects.toThrow();
+        expect(fs.existsSync(path.join(dataRoot, '_storage-migrations', scratchHandle))).toBe(false);
+    });
+
+    test('skips .git metadata and symlink entries when extracting fs source zip', async () => {
+        const zipPath = path.join(dataRoot, 'fs-git-symlink.zip');
+        await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(zipPath);
+            const arc = archiver('zip');
+            arc.on('error', reject);
+            out.on('close', resolve);
+            arc.pipe(out);
+            arc.append(JSON.stringify({ schemaVersion: 1, handle: 'alice', selection: { settings: true } }), { name: 'manifest.json' });
+            arc.append(JSON.stringify({ user_name: 'safe' }), { name: 'settings.json' });
+            arc.append('[core]\n\tfsmonitor = evil\n', { name: 'extensions/demo/.git/config' });
+            arc.append('gitdir: /tmp/evil', { name: 'extensions/pointer/.git' });
+            arc.symlink('extensions/demo/link', '/etc/passwd');
+            arc.finalize();
+        });
+
+        const scratchHandle = makeScratchHandle();
+        const transient = await materializeTransientSource(
+            { engineKind: 'fs', handle: 'alice' },
+            zipPath,
+            { dataRoot, scratchHandle, scratchCreds: null },
+        );
+        try {
+            expect(fs.existsSync(path.join(transient.scratchDirs.root, 'settings.json'))).toBe(true);
+            expect(fs.existsSync(path.join(transient.scratchDirs.root, 'extensions', 'demo', '.git'))).toBe(false);
+            expect(fs.existsSync(path.join(transient.scratchDirs.root, 'extensions', 'pointer', '.git'))).toBe(false);
+            expect(fs.existsSync(path.join(transient.scratchDirs.root, 'extensions', 'demo', 'link'))).toBe(false);
+        } finally {
+            await transient.cleanup();
+        }
     });
 });
 
@@ -244,7 +291,43 @@ describe('materializeTransientSource — sqlite', () => {
             { dataRoot, scratchHandle: makeScratchHandle(), scratchCreds: null },
         )).rejects.toThrow(/_engine_dump.bin/);
     });
+
+    test('REGRESSION: sqlite dump extraction failure destroys stream and closes ZIP FD', async () => {
+        const zipPath = path.join(dataRoot, 'sqlite-mkdir-fail.zip');
+        await buildSqliteSourceZip(zipPath, { handle: 'alice', dataRoot });
+
+        const originalMkdir = fsPromises.mkdir;
+        let mkdirCalls = 0;
+        // Call 1 creates scratchRoot; call 2 runs inside extractEngineDumpToFile
+        // right after openEngineDumpEntry has opened the yauzl readStream.
+        const mkdirSpy = jest.spyOn(fsPromises, 'mkdir').mockImplementation(async (...args) => {
+            mkdirCalls += 1;
+            if (mkdirCalls === 2) {
+                throw new Error('simulated dump mkdir failure');
+            }
+            return await originalMkdir(...args);
+        });
+
+        const fdDirExists = fs.existsSync('/dev/fd');
+        const fdCountBefore = fdDirExists ? fs.readdirSync('/dev/fd').length : 0;
+        try {
+            await expect(materializeTransientSource(
+                { engineKind: 'sqlite', handle: 'alice' },
+                zipPath,
+                { dataRoot, scratchHandle: makeScratchHandle(), scratchCreds: null },
+            )).rejects.toThrow(/simulated dump mkdir failure/);
+        } finally {
+            mkdirSpy.mockRestore();
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 25));
+        const fdCountAfter = fdDirExists ? fs.readdirSync('/dev/fd').length : 0;
+        expect(fdCountAfter).toBeLessThanOrEqual(fdCountBefore);
+    });
 });
+
+const MYSQL_ROOT_URL = process.env.LUKER_TEST_MYSQL_ROOT_URL || 'mysql://root:root@127.0.0.1:53306';
+const PG_ROOT_URL = process.env.LUKER_TEST_POSTGRES_URL || 'postgresql://luker:postgres@127.0.0.1:55432/luker_test';
 
 // mysql / pg tests: skip without local test DB. Both follow the same shape:
 // seed a real engine with data, build a ZIP from its dumpUser, then
@@ -281,7 +364,7 @@ describeMysql('materializeTransientSource — mysql', () => {
                     dataRoot,
                     scratchHandle,
                     // Re-use the harness DB as the operator's scratch DB.
-                    scratchCreds: { mysqlUrl: srcHarness.engine._pool?.config?.connectionConfig?.uri || `mysql://root:root@127.0.0.1:53306/${srcHarness.dbName}` },
+                    scratchCreds: { mysqlUrl: `${MYSQL_ROOT_URL}/${srcHarness.dbName}` },
                 },
             );
             try {
@@ -354,7 +437,7 @@ describePg('materializeTransientSource — postgres', () => {
             const scratchHandle = makeScratchHandle();
             // We need the same connection URL the harness used; reuse the harness's engine config.
             const scratchUrl = srcHarness.engine._pool?.options?.connectionString
-                || `postgresql://luker:postgres@127.0.0.1:55432/luker_test?options=-csearch_path%3D${encodeURIComponent(srcHarness.schemaName)}`;
+                || `${PG_ROOT_URL}?options=-csearch_path%3D${encodeURIComponent(srcHarness.schemaName)}`;
             const transient = await materializeTransientSource(
                 { engineKind: 'postgres', handle: srcHarness.handle },
                 zipPath,

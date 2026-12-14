@@ -156,6 +156,10 @@ jest.unstable_mockModule('../../public/script.js', () => ({
     converter: { makeHtml: (s) => String(s ?? '') },
     sendTextareaMessage: () => Promise.resolve(),
     buildObjectPatchOperationsAsync: () => Promise.resolve([]),
+    settingsReady: false,
+    wasFirstRunAtBoot: () => false,
+    registerStartupOnboardingPrompt: () => () => {},
+    completeOnboardingPrompt: () => Promise.resolve({ ok: true, persisted: true }),
 }));
 
 // -------------------------------------------------------------------------
@@ -171,9 +175,12 @@ jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
         if (!c) throw new Error(`test-writeExtensionField: no character at id=${id}`);
         if (!c.data) c.data = {};
         if (!c.data.extensions) c.data.extensions = {};
+        if (typeof value === 'function') value = await value(structuredClone(c.data.extensions[ns]));
         c.data.extensions[ns] = value;
+        return true;
     }),
     writeExtensionFieldBulk: async () => {},
+    extensionNames: [],
     extension_settings: {},
     getExtensionManifest: () => null,
     ModuleWorkerWrapper: class {},
@@ -186,6 +193,12 @@ jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
     updateCharacterState: () => Promise.resolve(),
     getCharacterStateBatch: () => ({}),
     deleteCharacterState: () => Promise.resolve(),
+    getGlobalState: () => null,
+    setGlobalState: () => Promise.resolve(),
+    patchGlobalState: () => Promise.resolve(),
+    updateGlobalState: () => Promise.resolve(),
+    getGlobalStateBatch: () => ({}),
+    deleteGlobalState: () => Promise.resolve(),
     renderExtensionTemplate: () => '',
     renderExtensionTemplateAsync: () => Promise.resolve(''),
     saveMetadataDebounced: () => {},
@@ -212,10 +225,11 @@ jest.unstable_mockModule('../../public/scripts/preset-persistence.js', () => ({
 // openai.js — st-context.js imports many names; Layer 1 also imports
 // stripOpenAIConnectionFieldsFromPreset.  Provide both.
 // -------------------------------------------------------------------------
+const mockOpenAiSettings = [];
 jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
     getChatCompletionModel: () => 'test-model',
     oai_settings: {},
-    openai_settings: [],
+    openai_settings: mockOpenAiSettings,
     openai_setting_names: {},
     sendOpenAIRequest: () => Promise.resolve(''),
     proxies: [],
@@ -235,7 +249,6 @@ jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
     SILICONFLOW_ENDPOINT: '',
     model_list: [],
     custom_prompt_post_processing_types: {},
-    getStreamingReply: () => '',
     tryParseStreamingError: () => null,
     createGenerationParameters: () => ({}),
     isOpenAIConnectionPresetField: () => false,
@@ -254,18 +267,8 @@ jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
 // via `import * as X` in st-context.js we can hand back a permissive Proxy;
 // for named-import modules we must declare each name explicitly (ESM link
 // step validates named-export presence structurally, not via [[Get]]).
-const noop = () => undefined;
 function nsStub(extra = {}) {
-    return new Proxy({ ...extra }, {
-        get(t, prop) {
-            if (prop in t) return t[prop];
-            if (prop === '__esModule') return true;
-            if (prop === 'then') return undefined;
-            if (prop === Symbol.toStringTag) return 'Module';
-            if (typeof prop === 'symbol') return undefined;
-            return noop;
-        },
-    });
+    return Object.assign(Object.create(null), { __esModule: true, ...extra });
 }
 
 // Namespace-import mocks (import * as X from ...) — Proxy is fine.
@@ -279,7 +282,7 @@ jest.unstable_mockModule('../../public/scripts/group-chats.js', () => ({
     groups: [], openGroupChat: () => Promise.resolve(), selected_group: null, unshallowGroupMembers: () => Promise.resolve(),
 }));
 jest.unstable_mockModule('../../public/scripts/i18n.js', () => ({
-    addLocaleData: () => {}, getCurrentLocale: () => 'en-US', t: (k) => k, translate: (k) => k,
+    addLocaleData: () => {}, createScopedI18n: () => ({ t: (k) => k, translate: (k) => k, format: (k) => k, has: () => false }), getCurrentLocale: () => 'en-US', t: (k) => k, translate: (k) => k,
 }));
 jest.unstable_mockModule('../../public/scripts/loader.js', () => ({
     hideLoader: () => {}, showLoader: () => {},
@@ -301,7 +304,12 @@ jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
     PopupUtils: { BuildTextWithHeader: (header, text) => `${header}\n${text ?? ''}` },
 }));
 jest.unstable_mockModule('../../public/scripts/power-user.js', () => ({
-    power_user: {}, registerDebugFunction: () => {}, performFuzzySearch: () => [],
+    power_user: {},
+    registerDebugFunction: () => {},
+    performFuzzySearch: () => [],
+    listThemes: () => [],
+    getActiveTheme: () => null,
+    deleteUserTheme: async () => ({ deleted: true, name: '', wasActive: false, activeTheme: null, fallbackError: null }),
 }));
 jest.unstable_mockModule('../../public/scripts/RossAscends-mods.js', () => ({
     humanizedDateTime: () => '', isMobile: () => false, shouldSendOnEnter: () => true,
@@ -353,6 +361,7 @@ jest.unstable_mockModule('../../public/scripts/utils.js', () => ({
     },
     timestampToMoment: () => null,
     uuidv4: () => 'test-uuid',
+    getUniqueName: (name) => name,
     importFromExternalUrl: () => Promise.resolve(),
     getCharaFilename: () => '',
     escapeHtml: (s) => String(s ?? ''),
@@ -453,6 +462,10 @@ jest.unstable_mockModule('../../public/scripts/secrets.js', () => ({
 }));
 jest.unstable_mockModule('../../public/scripts/embedding-service.js', () => ({
     EmbeddingService: class {},
+}));
+jest.unstable_mockModule('../../public/scripts/user.js', () => ({
+    accountsEnabled: false,
+    currentUser: null,
 }));
 
 const { getContext } = await import('../../public/scripts/st-context.js');
@@ -644,4 +657,30 @@ test('lukerContext.js sets globalThis.lukerContext to the same object as getCont
     expect(typeof globalThis.lukerContext.character.presets.add).toBe('function');
     // Sanity check: the two access paths reach the same Layer 1 fn.
     expect(globalThis.lukerContext.character.presets.add).toBe(getContext().character.presets.add);
+});
+
+test('ctx.openai.settings remains directly readable but is non-enumerable so context serialization skips lazy slots', async () => {
+    const { installLazyPresetSlots } = await import('../../public/scripts/util/lazy-preset-slots.js');
+    const loadSync = jest.fn(() => {
+        throw new Error('lazy slot must not hydrate when enumerating ctx.openai');
+    });
+    mockOpenAiSettings.length = 0;
+    mockOpenAiSettings.push({ temperature: 0.5 }, null);
+    installLazyPresetSlots(mockOpenAiSettings, {
+        apiId: 'openai',
+        nameForIndex: (index) => (index === 0 ? 'Active' : 'Deferred'),
+        loadSync,
+    });
+
+    try {
+        const ctx = getContext();
+        expect(ctx.openai.settings).toBe(mockOpenAiSettings);
+        expect(Object.getOwnPropertyDescriptor(ctx.openai, 'settings')?.enumerable).toBe(false);
+        expect(Object.keys(ctx.openai)).not.toContain('settings');
+        expect('settings' in { ...ctx.openai }).toBe(false);
+        expect(() => JSON.stringify(ctx.openai)).not.toThrow();
+        expect(loadSync).not.toHaveBeenCalled();
+    } finally {
+        mockOpenAiSettings.length = 0;
+    }
 });

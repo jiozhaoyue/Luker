@@ -6,7 +6,7 @@ import {
 } from '../lib.js';
 
 import { getContext } from './extensions.js';
-import { animation_duration, characters, getRequestHeaders, processDroppedFiles, this_chid, user_avatar } from '../script.js';
+import { animation_duration, characters, getCharacterName, getRequestHeaders, processDroppedFiles, this_chid, user_avatar } from '../script.js';
 import { isMobile } from './RossAscends-mods.js';
 import { collapseNewlines, power_user } from './power-user.js';
 import { debounce_timeout } from './constants.js';
@@ -16,6 +16,25 @@ import { getTagsList } from './tags.js';
 import { groups, selected_group } from './group-chats.js';
 import { getCurrentLocale, t } from './i18n.js';
 import { importWorldInfo } from './world-info.js';
+import { transientSessionHeaders } from './lib/transient-session.js';
+import { escapeHtml } from './lib/html-escape.js';
+import { getStringHash } from './lib/string-hash.js';
+import { normalizeSearchText, paginateSelect2Options } from './lib/search-normalize.js';
+import {
+    areLookupNamesEqual,
+    findCanonicalIndexInList,
+    findCanonicalNameInList,
+    normalizeLookupText,
+} from './util/lookup-name.js';
+
+export {
+    areLookupNamesEqual,
+    escapeHtml,
+    findCanonicalIndexInList,
+    findCanonicalNameInList,
+    getStringHash,
+    normalizeLookupText,
+};
 
 export const shiftUpByOne = (e, i, a) => a[i] = e + 1;
 export const shiftDownByOne = (e, i, a) => a[i] = e - 1;
@@ -194,20 +213,6 @@ export function ensurePlainObject(obj) {
 }
 
 /**
- * Escapes text for safe HTML rendering.
- * @param {string?} str
- * @returns {string}
- */
-export function escapeHtml(str) {
-    return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-/**
  * Make string safe for use as a CSS selector.
  * @param {string} str String to sanitize
  * @param {string} replacement Replacement for invalid characters
@@ -215,70 +220,6 @@ export function escapeHtml(str) {
  */
 export function sanitizeSelector(str, replacement = '_') {
     return String(str).replace(/[^a-z0-9_-]/ig, replacement);
-}
-
-const LOOKUP_VARIATION_SELECTORS_RE = /[\uFE0E\uFE0F\u{E0100}-\u{E01EF}]/gu;
-
-/**
- * Normalizes a visible name for tolerant lookups.
- * Exact display strings are preserved elsewhere; this is only for comparisons.
- * @param {string} value
- * @returns {string}
- */
-export function normalizeLookupText(value) {
-    const text = String(value ?? '').trim();
-    if (!text) {
-        return '';
-    }
-
-    return text.normalize('NFC').replace(LOOKUP_VARIATION_SELECTORS_RE, '');
-}
-
-/**
- * Compares two names using tolerant lookup normalization.
- * Prefers exact string equality before falling back to normalized comparison.
- * @param {string} a
- * @param {string} b
- * @returns {boolean}
- */
-export function areLookupNamesEqual(a, b) {
-    const left = String(a ?? '').trim();
-    const right = String(b ?? '').trim();
-    if (!left || !right) {
-        return left === right;
-    }
-    if (left === right) {
-        return true;
-    }
-    return normalizeLookupText(left) === normalizeLookupText(right);
-}
-
-/**
- * Finds the canonical name from a list for a given lookup target.
- * @param {string[]} list
- * @param {string} name
- * @returns {string}
- */
-export function findCanonicalNameInList(list, name) {
-    const requested = String(name ?? '').trim();
-    if (!requested || !Array.isArray(list)) {
-        return '';
-    }
-
-    return list.find(item => String(item ?? '').trim() === requested)
-        || list.find(item => areLookupNamesEqual(item, requested))
-        || '';
-}
-
-/**
- * Finds the canonical index from a list for a given lookup target.
- * @param {string[]} list
- * @param {string} name
- * @returns {number}
- */
-export function findCanonicalIndexInList(list, name) {
-    const canonical = findCanonicalNameInList(list, name);
-    return canonical ? list.indexOf(canonical) : -1;
 }
 
 export function isValidUrl(value) {
@@ -618,35 +559,6 @@ export async function parseJsonFile(file) {
         fileReader.onload = event => resolve(JSON.parse(String(event.target.result)));
         fileReader.onerror = error => reject(error);
     });
-}
-
-/**
- * Calculates a hash code for a string.
- * cyrb53 (c) 2018 bryc ({@link https://github.com/bryc/code/blob/master/jshash/experimental/cyrb53.js|github.com/bryc})
- * License: Public domain (or MIT if needed). Attribution appreciated.
- * A fast and simple 53-bit string hash function with decent collision resistance.
- * Largely inspired by MurmurHash2/3, but with a focus on speed/simplicity.
- * @param {string} str The string to hash.
- * @param {number} [seed=0] The seed to use for the hash.
- * @returns {number} The hash code.
- */
-export function getStringHash(str, seed = 0) {
-    if (typeof str !== 'string') {
-        return 0;
-    }
-
-    let h1 = 0xdeadbeef ^ seed,
-        h2 = 0x41c6ce57 ^ seed;
-    for (let i = 0, ch; i < str.length; i++) {
-        ch = str.charCodeAt(i);
-        h1 = Math.imul(h1 ^ ch, 2654435761);
-        h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-
-    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
 }
 
 /**
@@ -1003,6 +915,28 @@ export function restoreCaretPosition(element, position) {
 export async function resetScrollHeight(element) {
     $(element).css('height', '0px');
     $(element).css('height', $(element).prop('scrollHeight') + 3 + 'px');
+}
+
+/**
+ * Batches auto-height resize across multiple textareas in a single layout pass
+ * (all height resets, then all scrollHeight reads, then all height writes).
+ * @param {Iterable<HTMLElement> | ArrayLike<HTMLElement>} elements
+ */
+export function resetScrollHeights(elements) {
+    const list = Array.from(elements || []).filter((el) => el instanceof HTMLElement);
+    if (list.length === 0) {
+        return;
+    }
+
+    for (const el of list) {
+        el.style.height = '0px';
+    }
+
+    const heights = list.map((el) => el.scrollHeight);
+
+    for (let i = 0; i < list.length; i++) {
+        list[i].style.height = `${heights[i] + 3}px`;
+    }
 }
 
 /**
@@ -1824,11 +1758,12 @@ export async function getSanitizedFilename(fileName) {
  * @param {string} fileName - The name of the file to save the image as (without extension).
  * @param {string} extension - The file extension for the image (e.g., 'jpg', 'png', 'webp').
  * @param {object|null} [attribution] Optional chat attribution for the upload.
+ * @param {{transientSessionId?: string}} [options] Optional temporary-media ownership.
  *
  * @returns {Promise<string>} - Resolves to the saved image's path on the server.
  *                              Rejects with an error if the upload fails.
  */
-export async function saveBase64AsFile(base64Data, subFolder, fileName, extension, attribution = null) {
+export async function saveBase64AsFile(base64Data, subFolder, fileName, extension, attribution = null, { transientSessionId } = {}) {
     // Prepare the request body
     const requestBody = {
         image: base64Data,
@@ -1841,7 +1776,7 @@ export async function saveBase64AsFile(base64Data, subFolder, fileName, extensio
     // Send the data URL to your backend using fetch
     const response = await fetch('/api/images/upload', {
         method: 'POST',
-        headers: getRequestHeaders(),
+        headers: { ...getRequestHeaders(), ...transientSessionHeaders(transientSessionId) },
         body: JSON.stringify(requestBody),
     });
 
@@ -2427,8 +2362,8 @@ export function compareIgnoreCaseAndAccents(a, b, comparisonFunction) {
     if (!a || !b) return comparisonFunction(a, b); // Return the comparison result if either string is empty
 
     // Normalize and remove diacritics, then convert to lower case
-    const normalizedA = normalizeLookupText(a).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-    const normalizedB = normalizeLookupText(b).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const normalizedA = normalizeSearchText(a);
+    const normalizedB = normalizeSearchText(b);
 
     // Check if the normalized strings are equal
     return comparisonFunction(normalizedA, normalizedB);
@@ -2528,16 +2463,12 @@ export function select2ModifyOptions(element, items, { select = false, changeEve
  */
 export function dynamicSelect2DataViaAjax(dataProvider) {
     function dynamicSelect2DataTransport(params, success, failure) {
-        var items = dataProvider();
-        // fitering if params.data.q available
-        if (params.data && params.data.q) {
-            items = items.filter(function (item) {
-                return includesIgnoreCaseAndAccents(item.text, params.data.q);
-            });
-        }
-        var promise = new Promise(function (resolve, reject) {
-            resolve({ results: items });
+        const items = dataProvider();
+        const pagePayload = paginateSelect2Options(items, {
+            query: params?.data?.q ?? '',
+            page: params?.data?.page ?? 1,
         });
+        const promise = Promise.resolve(pagePayload);
         promise.then(success);
         promise.catch(failure);
     }
@@ -2737,7 +2668,7 @@ export function toggleDrawer(drawer, expand = true) {
 
     // Set the height of "autoSetHeight" textareas within the inline-drawer to their scroll height
     if (!CSS.supports('field-sizing', 'content')) {
-        content.querySelectorAll('textarea.autoSetHeight').forEach(resetScrollHeight);
+        resetScrollHeights(content.querySelectorAll('textarea.autoSetHeight'));
     }
 }
 
@@ -2888,7 +2819,12 @@ export function findPersona({ name = null, allowAvatar = true, insensitive = tru
  * @returns {Character?} - The found character or null if not found
  */
 export function findChar({ name = null, allowAvatar = true, insensitive = true, filteredByTags = null, preferCurrentChar = true, quiet = false } = {}) {
-    const matches = (char) => !name || (allowAvatar && char.avatar === name) || (insensitive ? equalsIgnoreCaseAndAccents(char.name, name) : char.name === name);
+    const matches = (char) => {
+        if (!name) return true;
+        if (allowAvatar && char.avatar === name) return true;
+        const charName = getCharacterName(char);
+        return insensitive ? equalsIgnoreCaseAndAccents(charName, name) : charName === name;
+    };
 
     // Filter characters by tags if provided
     let filteredCharacters = characters;
@@ -3259,9 +3195,10 @@ export function setupScrollToTop({ scrollContainerId, buttonId, drawerId, visibi
  * @param {Object} [options={}] Options object.
  * @param {string|null} [options.preserveFileName=null] Optional file name to use for the imported content.
  * @param {string|null} [options.preserveChat=null] Optional chat pointer to keep on the stored card when replacing.
- * @returns {Promise<void>} A promise that resolves when the import is complete.
+ * @param {boolean} [options.replaceMode=false] Skip fresh-import UI side effects when called from Replace / Update.
+ * @returns {Promise<string|null|void>} Imported character avatar filename in replaceMode, or void.
  */
-export async function importFromExternalUrl(url, { preserveFileName = null, preserveChat = null } = {}) {
+export async function importFromExternalUrl(url, { preserveFileName = null, preserveChat = null, replaceMode = false } = {}) {
     let request;
 
     if (isValidUrl(url)) {
@@ -3283,7 +3220,7 @@ export async function importFromExternalUrl(url, { preserveFileName = null, pres
     if (!request.ok) {
         toastr.info(request.statusText, 'Custom content import failed');
         console.error('Custom content import failed', request.status, request.statusText);
-        return;
+        return null;
     }
 
     const data = await request.blob();
@@ -3298,16 +3235,17 @@ export async function importFromExternalUrl(url, { preserveFileName = null, pres
     }
 
     switch (customContentType) {
-        case 'character':
-            await processDroppedFiles([file], extraData, { preserveChat });
-            break;
+        case 'character': {
+            const imported = await processDroppedFiles([file], extraData, { preserveChat, replaceMode });
+            return Array.isArray(imported) ? (imported[0] || null) : null;
+        }
         case 'lorebook':
             await importWorldInfo(file);
-            break;
+            return null;
         default:
             toastr.warning('Unknown content type');
             console.error('Unknown content type', customContentType);
-            break;
+            return null;
     }
 }
 

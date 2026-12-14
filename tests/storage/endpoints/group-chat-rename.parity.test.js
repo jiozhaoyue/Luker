@@ -4,7 +4,8 @@ import path from 'node:path';
 import request from 'supertest';
 import { randomUUID } from 'node:crypto';
 import { ENDPOINT_HARNESSES, makeEndpointHarness } from '../harness/endpoint-harness.js';
-import { router as chatsRouter, invalidateRecentChatIndex, _resetChatBackupThrottlesForTests } from '../../../src/endpoints/chats.js';
+import { router as chatsRouter } from '../../../src/endpoints/chats.js';
+import { invalidateRecentChatIndex } from '../../../src/chats/recent-index.js';
 import { router as groupsRouter } from '../../../src/endpoints/groups.js';
 import { getChatRepo, getGroupRepo } from '../../../src/storage/index.js';
 import { groupOptions as opts, seed, seedNative, ADMITTED_HEADERS, NATIVE_NUMBERS, insertNativeParent, insertNativeState, nativeSelected, numericPredicates, recordPayload, capture, expectMoved, disk, rawResources, chatPath, statePath, corruptDocument, onAsyncEntry, MESSAGES, HEADER } from '../harness/group-rename-fixtures.js';
@@ -33,7 +34,7 @@ describe.each(ENDPOINT_HARNESSES)('group rename route on $name', ({ mode }) => {
             app.use('/api/chats', chatsRouter); app.use('/api/groups', groupsRouter);
         } });
     });
-    afterEach(async () => { _resetChatBackupThrottlesForTests(); if (h) await h.cleanup(); });
+    afterEach(async () => { if (h) await h.cleanup(); });
 
     test.each(NATIVE_NUMBERS)('route moves admitted %s native parent and state without JSON re-encoding after reopen', async (label, literal) => {
         const admitted = mode === 'mysql' && literal === '1e400' ? '7' : literal;
@@ -97,7 +98,7 @@ describe.each(ENDPOINT_HARNESSES)('group rename route on $name', ({ mode }) => {
         const loaded = await getGroupRepo().get(h.handle, group.id);
         expect(loaded).toMatchObject({ ...group, chats: ['new'], chat_id: 'new' });
         expectMoved(await capture(getChatRepo(), h, 'new'), original, mode);
-        await invalidateRecentChatIndex({ user: { profile: { handle: h.handle }, directories: h.dirs } });
+        await invalidateRecentChatIndex({ handle: h.handle, directories: h.dirs });
         const cold = await request(h.server).post('/api/chats/recent').send({});
         expect(cold.body.map(e => e.file_id)).toEqual(['new']);
     });
@@ -115,12 +116,14 @@ describe.each(ENDPOINT_HARNESSES)('group rename route on $name', ({ mode }) => {
     test.each(['old.jsonl', 'o?ld.jsonl', 'occupied.jsonl'])('refused %s preserves complete source/destination and namespaces', async destination => {
         await seed(getChatRepo(), h); await seed(getChatRepo(), h, 'occupied');
         const before = await capture(getChatRepo(), h, 'old'), other = await capture(getChatRepo(), h, 'occupied'), bytes = disk(h);
-        await rename('old.jsonl', destination).expect(400);
+        const refusal = await rename('old.jsonl', destination).expect(400);
+        expect(refusal.body.error).toBe('target_name_exists');
         expect(await capture(getChatRepo(), h, 'old')).toEqual(before); expect(await capture(getChatRepo(), h, 'occupied')).toEqual(other); expect(disk(h)).toEqual(bytes);
     });
 
     test('missing source remains the existing missing contract', async () => {
-        await rename().expect(400);
+        const refusal = await rename().expect(400);
+        expect(refusal.body.error).toBe('chat_not_found');
         expect(await getChatRepo().listAllGroupChats(h.handle)).toEqual([]);
     });
 
@@ -133,7 +136,8 @@ describe.each(ENDPOINT_HARNESSES)('group rename route on $name', ({ mode }) => {
 
     test('malformed source is explicit HTTP500 rather than missing or successful copy', async () => {
         await seed(getChatRepo(), h); await corruptDocument(h, 'old'); const bytes = await rawResources(h);
-        await rename().expect(500);
+        const refusal = await rename().expect(500);
+        expect(refusal.body.error).toBe('write_failed');
         expect((await getChatRepo().listAllGroupChats(h.handle)).map(e => e.key.name)).toEqual(['old']); expect(await rawResources(h)).toEqual(bytes);
     });
 
@@ -141,7 +145,10 @@ describe.each(ENDPOINT_HARNESSES)('group rename route on $name', ({ mode }) => {
         const original = await seed(getChatRepo(), h);
         // No core method is mocked: observe entry and issue a real concurrent engine write.
         const settle = onAsyncEntry('ChatRepo.rename', () => getChatRepo().save(h.handle, '', 'new', { ...HEADER, competing: true }, MESSAGES, null, opts('new')));
-        try { await rename().expect(409); } finally { await settle(); }
+        try {
+            const refusal = await rename().expect(409);
+            expect(refusal.body.error).toBe('target_name_exists');
+        } finally { await settle(); }
         expect(await capture(getChatRepo(), h, 'old')).toEqual(original);
         const target = await getChatRepo().get(h.handle, '', 'new', opts('new'));
         expect(target.header).toEqual({ ...HEADER, competing: true, chat_metadata: { ...HEADER.chat_metadata, integrity: target.integrity } });

@@ -1,4 +1,8 @@
 import fetch from 'node-fetch';
+import { redactError } from '../../util/redact.js';
+
+import { getVertexApiHost } from '../vertex-host.js';
+import { discardResponseBody, isAbortError, readJsonWithByteLimit } from './model-list-probe-utils.js';
 
 /**
  * Vertex AI exposes publisher models through Model Garden's
@@ -17,8 +21,6 @@ import fetch from 'node-fetch';
  * UI ships, while full (service account) and proxy modes can.
  */
 export const VERTEX_MODELS_PATH = '/v1beta1/publishers/google/models';
-
-const VERTEX_GLOBAL_HOST = 'https://aiplatform.googleapis.com';
 
 export class VertexModelsHttpError extends Error {
     /**
@@ -45,16 +47,12 @@ export class VertexModelsResponseError extends Error {
 }
 
 /**
- * Resolves the Model Garden host for a Vertex AI region. `global` is served
- * by the un-prefixed host, every other region by a region-prefixed one.
- * @param {string} region Vertex AI region
+ * Resolves the Model Garden host for a Vertex AI location.
+ * @param {string} region Vertex AI location
  * @returns {string} Host without a trailing slash
  */
 export function getVertexModelsHost(region) {
-    const trimmed = String(region || '').trim();
-    return !trimmed || trimmed === 'global'
-        ? VERTEX_GLOBAL_HOST
-        : `https://${trimmed}-aiplatform.googleapis.com`;
+    return getVertexApiHost(region);
 }
 
 /**
@@ -96,9 +94,18 @@ function extractModelId(model) {
  * @param {object} [options] Options
  * @param {Record<string, string>} [options.headers] Extra request headers
  * @param {typeof fetch} [options.fetchImpl] Fetch implementation
+ * @param {AbortSignal} [options.signal] Optional abort signal
+ * @param {'follow'|'error'|'manual'} [options.redirect] Optional redirect mode
+ * @param {{ remaining: number }} [options.byteBudget] Optional cumulative byte budget
  * @returns {Promise<object[]>} Models in `{ id }` shape
  */
-export async function fetchVertexModels(modelsUrl, { headers = {}, fetchImpl = fetch } = {}) {
+export async function fetchVertexModels(modelsUrl, {
+    headers = {},
+    fetchImpl = fetch,
+    signal,
+    redirect,
+    byteBudget,
+} = {}) {
     const requestUrl = new URL(modelsUrl);
     requestUrl.searchParams.delete('pageToken');
 
@@ -110,20 +117,32 @@ export async function fetchVertexModels(modelsUrl, { headers = {}, fetchImpl = f
         let response;
 
         try {
-            response = await fetchImpl(requestUrl.toString(), { method: 'GET', headers });
+            /** @type {Record<string, any>} */
+            const fetchOptions = { method: 'GET', headers };
+            if (signal) fetchOptions.signal = signal;
+            if (redirect) fetchOptions.redirect = redirect;
+            response = await fetchImpl(requestUrl.toString(), fetchOptions);
         } catch (cause) {
-            throw new VertexModelsResponseError(`Failed to fetch Vertex AI models page ${pageNumber}.`, { cause });
+            if (signal?.aborted || isAbortError(cause)) {
+                throw cause;
+            }
+            throw new VertexModelsResponseError(`Failed to fetch Vertex AI models page ${pageNumber}.`, { cause: redactError(cause) });
         }
 
         if (!response.ok) {
+            discardResponseBody(response);
             throw new VertexModelsHttpError(response.status, response.statusText);
         }
 
         let data;
-        try {
-            data = await response.json();
-        } catch (cause) {
-            throw new VertexModelsResponseError(`Failed to parse Vertex AI models page ${pageNumber}.`, { cause });
+        if (byteBudget) {
+            data = await readJsonWithByteLimit(response, byteBudget, signal);
+        } else {
+            try {
+                data = await response.json();
+            } catch (cause) {
+                throw new VertexModelsResponseError(`Failed to parse Vertex AI models page ${pageNumber}.`, { cause });
+            }
         }
 
         if (!data || !Array.isArray(data.publisherModels)) {

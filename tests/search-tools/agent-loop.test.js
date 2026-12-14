@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { jest } from '@jest/globals';
+import { jest, beforeAll, afterAll, beforeEach } from '@jest/globals';
+import {
+    installBrowserModuleContext,
+    installDomReadyJQuery,
+    loadStateErrorsApi,
+} from '../util/browser-module-context.js';
 import { loadManagedEntries, resetFloorStateInstanceForTesting } from '../../public/scripts/extensions/search-tools/persistence.js';
+
+const __defaultStateErrors = await loadStateErrorsApi();
 
 function makeLorebookContext() {
     const books = { __SEARCH_TOOLS__: { entries: {} } };
@@ -9,6 +16,7 @@ function makeLorebookContext() {
         eventSource: { on() {} },
         eventTypes: {},
         constants: { promptRoles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 }, wiPosition: {} },
+        stateErrors: __defaultStateErrors,
         getRequestHeaders: () => ({}),
         saveSettings: () => {},
         saveSettingsDebounced: () => {},
@@ -40,22 +48,26 @@ function makeLorebookContext() {
     };
 }
 
-globalThis.Luker = { getContext: () => makeLorebookContext().context };
+const jqueryEnv = installDomReadyJQuery();
+const browserEnv = installBrowserModuleContext(() => makeLorebookContext().context);
 
 // main.js transitively imports browser-only modules (`profile-resolver.js` ->
-// `openai.js` -> `textgen-models.js`, and `settings-ui.js` -> `preset-help.js`)
-// that touch `document` at load time. Stub those two edges so the module graph
-// loads under the node test environment.
+// `openai.js` -> `textgen-models.js`) that touch `document` at load time. Stub
+// that edge so the module graph loads under the node test environment.
 jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/profile-resolver.js', () => ({
     getChatCompletionConnectionProfiles: async () => [],
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/preset-help.js', () => ({
-    renderPresetHelpButton: () => '',
 }));
 
 let mod;
 beforeAll(async () => {
     mod = await import('../../public/scripts/extensions/search-tools/main.js');
+    settings.agentSystemPrompt = mod.DEFAULT_SETTINGS.agentSystemPrompt;
+    settings.promptDefaultsInitialized = true;
+});
+
+afterAll(() => {
+    browserEnv.restore();
+    jqueryEnv.restore();
 });
 
 beforeEach(() => {
@@ -125,5 +137,48 @@ describe('search agent program-driven loop', () => {
     test('buildAgentTools exposes no finalize tool', () => {
         const names = mod.buildAgentTools().map((t) => t.function.name);
         expect(names).not.toContain('luker_search_agent_finalize');
+    });
+
+    test('validates tool calls per-call: executes valid sibling and feeds schema error back via role:tool', async () => {
+        const captured = [];
+        const { context, getFloorState } = makeLorebookContext();
+        context.chat = structuredClone(payload.coreChat);
+        const responses = [
+            {
+                assistantText: '',
+                toolCalls: [
+                    { id: 'st_ok', name: 'luker_search_agent_upsert_lorebook_entry', args: { entry_id: 'x', title: 'X', content: 'body', always_inject: true } },
+                    { id: 'st_bad', name: 'luker_search_agent_get_lorebook_entries', args: { entry_ids: null } },
+                ],
+            },
+            { assistantText: 'done', toolCalls: [] },
+        ];
+        context.generateTask = jest.fn(async (opts) => {
+            captured.push(structuredClone(opts.taskMessages));
+            return responses.shift();
+        });
+
+        const result = await mod.runPreRequestSearchAgent(context, settings, payload);
+
+        expect(result.mutationCount).toBe(1);
+        expect(getFloorState().entries.x).toBeTruthy();
+        expect(captured).toHaveLength(2);
+        const badToolMsg = captured[1].find(m => m.role === 'tool' && m.tool_call_id === 'st_bad');
+        expect(badToolMsg).toBeDefined();
+        expect(JSON.parse(badToolMsg.content).error).toContain('expected type \'array\', got \'null\'');
+    });
+
+    test('runPreRequestSearchAgent resolves agentPresetName default and luker:current-preset sentinel', async () => {
+        const defaultRun = scriptedContext([{ toolCalls: [], assistantText: 'done' }]);
+        await mod.runPreRequestSearchAgent(defaultRun.context, { ...settings, agentPresetName: '' }, payload);
+        expect(defaultRun.context.generateTask.mock.calls[0][0].llmPresetName).toBe('luker:builtin:plugin-only');
+
+        const currentRun = scriptedContext([{ toolCalls: [], assistantText: 'done' }]);
+        await mod.runPreRequestSearchAgent(currentRun.context, { ...settings, agentPresetName: 'luker:current-preset' }, payload);
+        expect(currentRun.context.generateTask.mock.calls[0][0].llmPresetName).toBe('');
+
+        const namedRun = scriptedContext([{ toolCalls: [], assistantText: 'done' }]);
+        await mod.runPreRequestSearchAgent(namedRun.context, { ...settings, agentPresetName: 'MySearchPreset' }, payload);
+        expect(namedRun.context.generateTask.mock.calls[0][0].llmPresetName).toBe('MySearchPreset');
     });
 });

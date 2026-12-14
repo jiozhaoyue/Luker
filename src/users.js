@@ -2,7 +2,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import os from 'node:os';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 
@@ -16,7 +15,7 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import ipMatching from 'ip-matching';
 
 import { USER_DIRECTORY_TEMPLATE, DEFAULT_USER, PUBLIC_DIRECTORIES, SETTINGS_FILE, UPLOADS_DIRECTORY } from './constants.js';
-import { getConfigValue, color, delay, generateTimestamp, invalidateFirefoxCache, Cache, formatBytes, resolvePathWithinParent, isPathUnderParent, setPermissionsSync } from './util.js';
+import { getConfigValue, color, delay, generateTimestamp, invalidateFirefoxCache, Cache, formatBytes, hasGitMetadataSegment, resolvePathWithinParent, isPathUnderParent, setPermissionsSync } from './util.js';
 import { readSecret, writeSecret, SECRETS_FILE } from './endpoints/secrets.js';
 import { getContentOfType } from './endpoints/content-manager.js';
 import { serverDirectory } from './server-directory.js';
@@ -25,6 +24,10 @@ import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
 import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
 import { getStorageEngine } from './storage/index.js';
 import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from './storage/engine-backup-entries.js';
+import { classifyBackupDirEntry } from './storage/migration/selection-mapping.js';
+import { getInitialSeenVersionFields } from './whats-new.js';
+import { appendExtensionDirectoryToArchive } from './git/safe-git-archive.js';
+import { isStagingEntryName } from './sync/staging.js';
 
 export const KEY_PREFIX = 'user:';
 const AVATAR_PREFIX = 'avatar:';
@@ -48,6 +51,7 @@ const QUOTA_ENFORCED_PATH_PREFIXES = [
     '/api/worldinfo/patch',
     '/api/characters/create',
     '/api/characters/edit',
+    '/api/characters/patch',
     '/api/characters/import',
     '/api/characters/duplicate',
     '/api/characters/state/set',
@@ -55,6 +59,8 @@ const QUOTA_ENFORCED_PATH_PREFIXES = [
     '/api/presets/state/patch',
     '/api/settings/save',
     '/api/settings/patch',
+    '/api/state/set',
+    '/api/state/patch',
     '/api/images/upload',
     '/api/files/upload',
     '/api/backgrounds/upload',
@@ -71,6 +77,7 @@ const TRUSTED_PROXIES = filterValidIpPatterns(getConfigValue('sso.trustedProxies
 const DIRECTORIES_CACHE = new Map();
 const PUBLIC_USER_AVATAR = '/img/user-default.png';
 const COOKIE_SECRET_PATH = 'cookie-secret.txt';
+const COOKIE_SESSION_NAME_CONTEXT = 'luker-cookie-session-name';
 
 const STORAGE_KEYS = {
     csrfSecret: 'csrfSecret',
@@ -149,6 +156,8 @@ export const USER_BACKUP_SELECTION_DEFAULTS = Object.freeze({
  * @property {string} backups - The directory where the backups are stored
  * @property {string} sysprompt - The directory where the system prompt data is stored
  * @property {string} reasoning - The directory where the reasoning templates are stored
+ * @property {string} cardApps - The directory where the CardApps are stored
+ * @property {string} states - The directory where the global state documents are stored
  */
 
 /**
@@ -663,7 +672,8 @@ export async function initUserStorage(dataRoot) {
 
     // If there are no users, create the default user
     if (keys.length === 0) {
-        await storage.setItem(toKey(DEFAULT_USER.handle), DEFAULT_USER);
+        const initialSeen = await getInitialSeenVersionFields();
+        await storage.setItem(toKey(DEFAULT_USER.handle), { ...DEFAULT_USER, ...initialSeen });
     }
 }
 
@@ -704,13 +714,20 @@ export function getPasswordSalt() {
 }
 
 /**
- * Get the session name for the current server.
- * @returns {string} The session name
+ * Derive the session cookie name from the persisted cookie secret so the
+ * cookie name stays stable across container recreations and host renames
+ * while isolating distinct data roots on the same host.
+ * @param {string} cookieSecret The persisted cookie signing secret
+ * @returns {string} The session cookie name
  */
-export function getCookieSessionName() {
-    // Get server hostname and hash it to generate a session suffix
-    const hostname = os.hostname() || 'localhost';
-    const suffix = crypto.createHash('sha256').update(hostname).digest('hex').slice(0, 8);
+export function getCookieSessionName(cookieSecret) {
+    if (typeof cookieSecret !== 'string' || cookieSecret.length === 0) {
+        throw new Error('Cookie secret is required to derive the session cookie name.');
+    }
+    const suffix = crypto.createHmac('sha256', cookieSecret)
+        .update(COOKIE_SESSION_NAME_CONTEXT)
+        .digest('hex')
+        .slice(0, 8);
     return `session-${suffix}`;
 }
 
@@ -1239,6 +1256,9 @@ export async function loginPageMiddleware(request, response) {
  */
 function createRouteHandler(directoryFn) {
     return async (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            return res.sendStatus(405);
+        }
         try {
             const directory = directoryFn(req);
             const filePath = decodeURIComponent(req.params[0]);
@@ -1373,16 +1393,26 @@ export function normalizeUserBackupSelection(selectionInput) {
  * @param {UserDirectoryList} directories User directories
  * @param {Record<string, boolean>} selection Selection object
  * @param {{ includeGlobalExtensions?: boolean }} [options] Additional target options
- * @returns {{ files: string[], directories: string[] }} Backup targets
+ * @returns {{ files: string[], directories: string[], filteredDirectories: { directory: string, match: (relPosixPath: string) => boolean, allMatched: boolean }[] }} Backup targets
  */
 export function getUserBackupTargets(directories, selection, options = {}) {
     const includeGlobalExtensions = options?.includeGlobalExtensions === true;
     const selectedFiles = new Set();
     const selectedDirectories = new Set();
+    /** @type {{ directory: string, match: (relPosixPath: string) => boolean, allMatched: boolean }[]} */
+    const filteredDirectories = [];
 
     if (selection.settings) {
         selectedFiles.add(path.join(directories.root, SETTINGS_FILE));
-        selectedDirectories.add(directories.backups);
+        selectedDirectories.add(directories.states);
+    }
+
+    if (directories.backups && (selection.chats || selection.settings || selection.secrets)) {
+        filteredDirectories.push({
+            directory: directories.backups,
+            match: (relPosixPath) => Boolean(selection[classifyBackupDirEntry(relPosixPath)]),
+            allMatched: Boolean(selection.chats && selection.settings && selection.secrets),
+        });
     }
 
     if (selection.secrets) {
@@ -1441,7 +1471,37 @@ export function getUserBackupTargets(directories, selection, options = {}) {
     return {
         files: [...selectedFiles],
         directories: [...selectedDirectories],
+        filteredDirectories,
     };
+}
+
+/**
+ * Recursively collects regular files under `rootDirectory` whose relative
+ * POSIX path satisfies `match`. Symlinks are skipped.
+ * @param {string} rootDirectory Absolute directory path
+ * @param {(relPosixPath: string) => boolean} match Predicate on relative POSIX path
+ * @returns {string[]} Matched absolute file paths
+ */
+function collectMatchingDirectoryFiles(rootDirectory, match) {
+    /** @type {string[]} */
+    const matchedFiles = [];
+    const walk = (currentDir, relPrefix) => {
+        const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (entry.isSymbolicLink() || isStagingEntryName(entry.name)) {
+                continue;
+            }
+            const fullPath = path.join(currentDir, entry.name);
+            const relPosixPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            if (entry.isDirectory()) {
+                walk(fullPath, relPosixPath);
+            } else if (entry.isFile() && match(relPosixPath)) {
+                matchedFiles.push(fullPath);
+            }
+        }
+    };
+    walk(rootDirectory, '');
+    return matchedFiles;
 }
 
 /**
@@ -1482,22 +1542,37 @@ export async function createBackupArchive(handle, response, selectionInput = und
     const selection = normalizeUserBackupSelection(selectionInput);
     const targets = getUserBackupTargets(directories, selection, options);
 
-    if (targets.files.length === 0 && targets.directories.length === 0) {
+    if (targets.files.length === 0 && targets.directories.length === 0 && targets.filteredDirectories.length === 0) {
         throw new Error('At least one backup category must be selected.');
     }
 
     console.info('Backup requested for', handle, selection);
     const archive = archiver('zip');
 
+    const onResponseClose = () => {
+        if (!response.writableFinished) {
+            archive.unpipe(response);
+            archive.destroy();
+        }
+    };
+
     archive.on('error', function (err) {
-        response.status(500).send({ error: err.message });
+        response.off?.('close', onResponseClose);
+        if (!response.headersSent) {
+            response.status(500).send({ error: err.message });
+        } else if (!response.destroyed && !response.writableEnded) {
+            response.destroy(err);
+        }
     });
 
     // Log archive size when the source stream has been fully drained.
     // Do not force-close the HTTP response here; the pipe lifecycle handles it.
     archive.on('end', function () {
+        response.off?.('close', onResponseClose);
         console.info(`Archive wrote ${archive.pointer()} bytes`);
     });
+
+    response.once?.('close', onResponseClose);
 
     const timestamp = generateTimestamp();
 
@@ -1551,13 +1626,36 @@ export async function createBackupArchive(handle, response, selectionInput = und
         archive.file(filePath, { name: archivePath });
     }
 
+    const extensionDirectories = new Set([
+        path.resolve(directories.extensions),
+        path.resolve(PUBLIC_DIRECTORIES.globalExtensions),
+    ]);
+
     for (const directoryPath of targets.directories) {
         if (!fs.existsSync(directoryPath) || !fs.statSync(directoryPath).isDirectory()) {
             continue;
         }
 
         const archivePath = getBackupArchivePath(directories.root, directoryPath);
-        archive.directory(directoryPath, archivePath);
+        if (extensionDirectories.has(path.resolve(directoryPath))) {
+            appendExtensionDirectoryToArchive(archive, directoryPath, archivePath);
+        } else {
+            archive.directory(directoryPath, archivePath, (entry) => {
+                const segments = String(entry.name || '').split(/[\\/]+/);
+                return (hasGitMetadataSegment(entry.name) || segments.some(isStagingEntryName)) ? false : entry;
+            });
+        }
+    }
+
+    for (const { directory, match } of targets.filteredDirectories) {
+        if (!fs.existsSync(directory) || !fs.statSync(directory).isDirectory()) {
+            continue;
+        }
+
+        for (const filePath of collectMatchingDirectoryFiles(directory, match)) {
+            const archivePath = getBackupArchivePath(directories.root, filePath);
+            archive.file(filePath, { name: archivePath });
+        }
     }
 
     archive.finalize();
@@ -1585,6 +1683,40 @@ async function getAllUsers() {
 export async function getAllEnabledUsers() {
     const users = await getAllUsers();
     return users.filter(x => x.enabled);
+}
+
+/**
+ * Strips credential fields from a user record.
+ * @param {User} user Raw user record
+ * @returns {{ handle: string, name: string, created: number, enabled: boolean, admin: boolean }}
+ */
+function sanitizeUserProfile(user) {
+    return {
+        handle: user.handle,
+        name: user.name,
+        created: user.created,
+        enabled: Boolean(user.enabled),
+        admin: Boolean(user.admin),
+    };
+}
+
+/**
+ * Looks up a sanitized user profile by handle without returning password or salt fields.
+ * @param {string} handle User handle
+ * @returns {Promise<{ handle: string, name: string, created: number, enabled: boolean, admin: boolean } | null>}
+ */
+export async function getUserByHandle(handle) {
+    if (typeof handle !== 'string' || !handle.trim()) {
+        return null;
+    }
+
+    if (!ENABLE_ACCOUNTS) {
+        return handle === DEFAULT_USER.handle ? sanitizeUserProfile(DEFAULT_USER) : null;
+    }
+
+    /** @type {User | undefined} */
+    const user = await storage.getItem(toKey(handle));
+    return user ? sanitizeUserProfile(user) : null;
 }
 
 /**

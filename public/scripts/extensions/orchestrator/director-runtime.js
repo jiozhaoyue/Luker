@@ -29,7 +29,8 @@
  */
 
 import { ORCH_EXECUTION_MODE_DIRECTOR } from './director-defaults.js';
-import { isAbortError, raceAbortSignal, throwIfAborted } from './abort-utils.js';
+import { isAbortError, isAbortSignalLike, raceAbortSignal, throwIfAborted } from './abort-utils.js';
+import { normalizeToolCallRetryMax, validateToolCall } from '../../lib/iter-tool-calling.js';
 import { resolveAgentToolFlags } from './persistence.js';
 // Resolved lazily inside `handleDirectorDispatch` so test environments
 // can import this module without first installing a SillyTavern global —
@@ -49,7 +50,7 @@ import {
 import { buildPerRunCustomToolRegistry } from './per-run-custom-tools.js';
 import { canonicalStringifyArgs } from './canonical-stringify.js';
 import { resolveToolSource } from './loop-tools.js';
-import { resolveCardFirstPresetName } from './agent-preset-resolver.js';
+import { resolveCardFirstPresetName, resolveModeAwarePromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
 import {
     appendRound, appendToSection, ensureSection,
     finishRun, setRoundStatus, setSectionStatus, addTokenUsage,
@@ -71,28 +72,24 @@ async function loadSkillResolution() {
 }
 
 /**
- * Resolve the connection-profile name for a director agent: per-agent
- * setting wins; falls back to the orchestrator's global LLM-node setting
- * (`settings.llmNodeApiPresetName`). Card-first — an embedded card
- * preset with the same name overrides a same-named local global preset,
- * matching the orchestrator's card-first binding rule shared with the
- * loop / agenda / spec modes.
- * Delegates to `resolveCardFirstPresetName` so all orchestrator modes
- * share one resolution path; kept as a local string-returning wrapper
- * because the surrounding call sites feed the result straight into
- * `generateTaskStreamForMainAgent({apiPresetName, llmPresetName})`
- * which expects a bare name (or empty string to inherit runtime
- * defaults). `resolveByName` + character are pulled from the ctx layer
- * lazily so this module stays Jest-clean when the loop / tools tests
- * import it transitively.
+ * 解析导演主代理（主笔）的连接配置名：
+ * 主笔负责正文创作，按 `role: 'main'` 接入 `resolveTaskAi`（不回退至全局后台辅助模型）；
+ * 优先采用主代理节点显式配置，回退至 `settings.llmNodeApiPresetName`（与 `llmNodePresetName` 回退语义对称），
+ * 均留空时沿用当前主聊天连接。
  */
 function resolveAgentApiPresetName(settings, agentConfig) {
     const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
     const character = ctx?.characters?.[ctx?.characterId] ?? null;
     const resolveByName = ctx?.character?.presets?.resolveByName;
+    const routed = resolveOrchestratorTaskAi(ctx, {
+        role: 'main',
+        mode: 'director',
+        ownConnection: agentConfig?.apiPresetName,
+        pluginConnection: settings?.llmNodeApiPresetName,
+    });
     const resolved = resolveCardFirstPresetName({
-        explicitName: agentConfig?.apiPresetName,
-        fallbackName: settings?.llmNodeApiPresetName,
+        explicitName: routed?.apiPresetName,
+        fallbackName: '',
         character,
         resolveByName,
     });
@@ -100,18 +97,18 @@ function resolveAgentApiPresetName(settings, agentConfig) {
 }
 
 /**
- * Mirror of `resolveAgentApiPresetName` for chat-completion prompt
- * presets. Per-agent setting wins; falls back to
- * `settings.llmNodePresetName`. Card-first via
- * `resolveCardFirstPresetName`.
+ * 解析导演主代理（主笔）的对话补全预设名：
+ * 优先采用主代理节点显式配置，回退至 `settings.llmNodePresetName`，
+ * 均留空时默认使用官方内置 `luker:builtin:agent-director`（支持 `luker:current-preset` 哨兵）。
  */
 function resolveAgentPromptPresetName(settings, agentConfig) {
     const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
     const character = ctx?.characters?.[ctx?.characterId] ?? null;
     const resolveByName = ctx?.character?.presets?.resolveByName;
-    const resolved = resolveCardFirstPresetName({
+    const resolved = resolveModeAwarePromptPreset({
         explicitName: agentConfig?.promptPresetName,
         fallbackName: settings?.llmNodePresetName,
+        mode: 'director',
         character,
         resolveByName,
     });
@@ -178,16 +175,38 @@ export async function handleDirectorDispatch(eventData, deps) {
     // (script.js takeover branch) subscribes to setOnUpdate and is
     // responsible for mirroring text/reasoning back into chat[slot]
     // plus repainting the DOM. Tests install their own adapter.
+    const director = profile && typeof profile === 'object' ? profile : {};
+    const discardOnAbort = Boolean(director.discardOnAbort);
     const slot = chat && Number.isInteger(messageId) ? chat[messageId] : null;
     const createMessageEditorHandle = getCreateMessageEditorHandle();
     const handle = createMessageEditorHandle({
         generationType: eventData.type,
         originalText: String(slot?.mes ?? ''),
         originalReasoning: String(slot?.extra?.reasoning ?? ''),
-        abortSignal: eventData.abortSignal,
+        // When discardOnAbort is true, suppress the handle's built-in
+        // auto-abort listener (which settles to 'aborted' and locks out
+        // subsequent handle.discard()) and wire a signal-driven discard below.
+        abortSignal: discardOnAbort ? undefined : eventData.abortSignal,
         owner: 'orchestrator-director',
     });
     eventData.takeoverHandle = handle;
+
+    let cleanupAbortDiscard = null;
+    if (discardOnAbort && isAbortSignalLike(eventData?.abortSignal)) {
+        const onAbortDiscard = () => {
+            if (!handle.complete._settled) {
+                void handle.discard().catch(() => {});
+            }
+        };
+        if (eventData.abortSignal.aborted) {
+            onAbortDiscard();
+        } else if (typeof eventData.abortSignal.addEventListener === 'function') {
+            eventData.abortSignal.addEventListener('abort', onAbortDiscard, { once: true });
+            cleanupAbortDiscard = () => {
+                eventData.abortSignal.removeEventListener('abort', onAbortDiscard);
+            };
+        }
+    }
 
     const runMainLoop = typeof deps.runMainLoop === 'function' ? deps.runMainLoop : runMainAgentLoop;
 
@@ -240,15 +259,19 @@ export async function handleDirectorDispatch(eventData, deps) {
                 // so the original seeded reasoning is preserved.
                 try {
                     if (userAborted) {
-                        // User stop: preserve partial output but signal
-                        // the kernel to skip the finalize pipeline
-                        // (MESSAGE_RECEIVED emit, persistence,
-                        // autoContinue) — those are for natural
-                        // completion, not user-driven cancel. Same
-                        // contract as ST core streaming's
-                        // `isStreamFinished` gate: stopped → partial
-                        // visible, no save, no emit.
-                        await handle.abort();
+                        if (discardOnAbort) {
+                            await handle.discard();
+                        } else {
+                            // User stop: preserve partial output but signal
+                            // the kernel to skip the finalize pipeline
+                            // (MESSAGE_RECEIVED emit, persistence,
+                            // autoContinue) — those are for natural
+                            // completion, not user-driven cancel. Same
+                            // contract as ST core streaming's
+                            // `isStreamFinished` gate: stopped → partial
+                            // visible, no save, no emit.
+                            await handle.abort();
+                        }
                     } else {
                         // Real error (network drop, backend 500, etc.):
                         // commit so the kernel runs the full pipeline.
@@ -265,6 +288,7 @@ export async function handleDirectorDispatch(eventData, deps) {
                 }
             }
         } finally {
+            if (cleanupAbortDiscard) cleanupAbortDiscard();
             // Finalize the runtime trace AND the run-panel store with the
             // resolved handle status so both back-ends settle into a
             // terminal state instead of staying "running". Trace creation
@@ -325,24 +349,6 @@ export { readOpenNotes as readOpenNotesFromContextForNotes, renderOpenNotesBlock
 import { readOpenNotes as readOpenNotesFromContextForNotesImpl, renderOpenNotesBlock as renderOpenNotesBlockImpl } from './open-notes-injection.js';
 
 /**
- * Back-compat wrapper kept for tests that still target the prior
- * "concat into systemPrompt" shape. New call sites should use
- * `renderOpenNotesBlock` and place the block in a trailing
- * `<runtime_state>` user message instead — see `buildAgentTaskMessages`.
- *
- * @internal exported for tests.
- *
- * @param {string} systemPrompt - the bare instruction string
- * @param {Array<{id: string, text: string}>|null|undefined} openNotes
- * @returns {string}
- */
-export function renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotes) {
-    const block = renderOpenNotesBlockImpl(openNotes);
-    if (!block) return systemPrompt;
-    return systemPrompt ? `${systemPrompt}\n\n${block}` : block;
-}
-
-/**
  * Production main-agent loop. Tests inject a stub via `deps.runMainLoop`.
  *
  * Tools:
@@ -368,13 +374,8 @@ export function renderMainAgentSystemPromptWithOpenNotes(systemPrompt, openNotes
  * legitimate way to exit; `maxRounds` is just the upper bound.
  */
 export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
-    // Profile shape post-flatten: top-level mainAgent / subAgents / limits.
-    // Legacy callers may still pass `{ mode, director: {...} }`; auto-detect
-    // so both shapes round-trip cleanly during the migration window.
-    const safeProfile = profile && typeof profile === 'object' ? profile : {};
-    const director = safeProfile.director && typeof safeProfile.director === 'object'
-        ? safeProfile.director
-        : safeProfile;
+    const director = profile && typeof profile === 'object' ? profile : {};
+    const discardOnAbort = Boolean(director.discardOnAbort);
     const limits = {
         maxRounds: Number(director.maxRounds) > 0 ? Number(director.maxRounds) : 40,
         maxConcurrentSubagents: Number(director.maxConcurrentSubagents) > 0 ? Number(director.maxConcurrentSubagents) : 4,
@@ -383,7 +384,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
     // Same range/parsing as tool-calling.js so user-facing semantics of
     // "Tool-call retries (on invalid/missing)" are uniform across
     // orchestrator modes. 0 = no retry (one shot, then throw).
-    const maxNoToolRetries = Math.max(0, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0));
+    const maxNoToolRetries = normalizeToolCallRetryMax(deps?.settings?.toolCallRetryMax, 0);
     // Empty systemPrompt sends an empty instruction — defaults are
     // materialized into the profile at creation/reset time (see
     // `createDefaultDirectorProfile` in director-defaults.js and the
@@ -397,7 +398,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
     // schemas + per-call executeLoopTool ctx) and every sub-agent
     // dispatch (via createSubagentDispatcher's deps bag, which forwards
     // it into the sub-agent's tool schemas + ctx the same way).
-    const customToolRegistry = buildPerRunCustomToolRegistry(safeProfile, deps?.trace, deps?.recordTraceEvent);
+    const customToolRegistry = buildPerRunCustomToolRegistry(director, deps?.trace, deps?.recordTraceEvent);
 
     const toolSchemas = buildMainAgentToolSchemas({
         subAgents: director.subAgents || [],
@@ -536,15 +537,14 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
 
     for (let round = 0; round < limits.maxRounds; round++) {
         if (eventData?.abortSignal?.aborted) {
-            // User clicked stop between rounds. Use handle.abort() to
-            // preserve whatever sub-agent reasoning + partial main-agent
-            // output the user has been watching, but signal the kernel
-            // to skip its natural-completion finalize pipeline (no
-            // emit / persist / autoContinue). Discarding here would
-            // wipe the entire reasoning fold, which is the opposite of
-            // what the user wants when they stop mid-orchestration.
             if (!handle.complete._settled) {
-                try { await handle.abort(); } catch (_) { /* abort is idempotent / best-effort */ }
+                try {
+                    if (discardOnAbort) {
+                        await handle.discard();
+                    } else {
+                        await handle.abort();
+                    }
+                } catch (_) { /* abort/discard is idempotent / best-effort */ }
             }
             return;
         }
@@ -613,7 +613,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
             // that wrapper (it needs onChunk for live UI), so we replicate
             // the retry semantics inline. User-initiated aborts re-throw
             // without retry.
-            const transportRetries = Math.max(0, Math.floor(Number(deps?.settings?.toolCallRetryMax) || 0));
+            const transportRetries = normalizeToolCallRetryMax(deps?.settings?.toolCallRetryMax, 0);
             let transportAttempt = 0;
             while (true) {
                 try {
@@ -722,23 +722,39 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
         //   "unexpected tool_use_id found in tool_result blocks: <name>"
         // (the runtime had fallen back to using the tool name as the id,
         // which doesn't match the assistant turn's generated tool_use id).
-        const assistantToolCallEntries = toolCalls.map(tc => ({
-            id: String(tc?.raw?.id || tc?.id || makeDirectorToolCallId()),
-            type: 'function',
-            function: {
-                name: String(tc?.name || ''),
-                arguments: safeStringifyArgs(tc?.args),
-            },
-            source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
-        }));
+        const assistantToolCallEntries = toolCalls.map(tc => {
+            const callSig = typeof tc?.signature === 'string' && tc.signature.length > 0
+                ? tc.signature
+                : (typeof tc?.raw?.signature === 'string' && tc.raw.signature.length > 0
+                    ? tc.raw.signature
+                    : (typeof tc?.raw?.thoughtSignature === 'string' && tc.raw.thoughtSignature.length > 0 ? tc.raw.thoughtSignature : null));
+            const callExtra = tc?.extra_content && typeof tc.extra_content === 'object'
+                ? structuredClone(tc.extra_content)
+                : (tc?.raw?.extra_content && typeof tc.raw.extra_content === 'object' ? structuredClone(tc.raw.extra_content) : null);
+            return {
+                id: String(tc?.raw?.id || tc?.id || makeDirectorToolCallId()),
+                type: 'function',
+                function: {
+                    name: String(tc?.name || ''),
+                    arguments: safeStringifyArgs(tc?.args),
+                },
+                ...(callSig ? { signature: callSig } : {}),
+                ...(callExtra ? { extra_content: callExtra } : {}),
+                source: resolveToolSource(String(tc?.name || ''), { __customToolRegistry: customToolRegistry }),
+            };
+        });
         // Push assistant turn with reshaped tool-call records so the
         // next round's history is well-formed.
         messages.push({
             role: 'assistant',
             content: result.assistantText || null,
             reasoning: reasoningAccum || String(result?.reasoning || ''),
+            ...(typeof result?.signature === 'string' && result.signature.length > 0 ? { signature: result.signature } : {}),
             ...(Array.isArray(result?.reasoningBlocks) && result.reasoningBlocks.length > 0 ? { reasoning_blocks: result.reasoningBlocks } : {}),
             ...(Array.isArray(result?.reasoningDetails) && result.reasoningDetails.length > 0 ? { reasoning_details: result.reasoningDetails } : {}),
+            ...(Array.isArray(result?.nativeParts) && result.nativeParts.length > 0 ? { native_parts: result.nativeParts } : {}),
+            ...(Array.isArray(result?.nativeContentBlocks) && result.nativeContentBlocks.length > 0 ? { native_content_blocks: result.nativeContentBlocks } : {}),
+            ...(Array.isArray(result?.responsesOutputItems) && result.responsesOutputItems.length > 0 ? { responses_output_items: result.responsesOutputItems } : {}),
             tool_calls: assistantToolCallEntries,
             _round: round,
         });
@@ -776,7 +792,10 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 } catch (_) { /* store may have been cleared */ }
             }
             let toolResult;
-            if (name === 'dispatch_subagent') {
+            const validationError = validateToolCall({ name, args }, toolSchemas);
+            if (validationError) {
+                toolResult = { ok: false, code: 'INVALID_ARGS', error: validationError };
+            } else if (name === 'dispatch_subagent') {
                 const h = await raceAbortSignal(
                     dispatcher.dispatch({ ...(args || {}), __parentMessages: parentMessagesForRound }),
                     eventData?.abortSignal,

@@ -2,6 +2,8 @@
 // Provides the top-layer dialog, draggable title bar, side navigation, per-tab page stack,
 // sticky footer, toast, confirm, help popover, colour schemes and Escape handling.
 import { t } from './i18n.js';
+import { syncToastContainerForDialogs } from './luker-toast.js';
+import { shouldBlockEscapeClose } from './lib/code-editor-core.js';
 
 export const ICONS = {
     sync: '<path d="M20 11a8 8 0 0 0-14.9-3.5M4 4v4h4M4 13a8 8 0 0 0 14.9 3.5M20 20v-4h-4"/>',
@@ -486,6 +488,7 @@ export function mountLukerWindow({ label, create, onClosed }) {
         if (e.key !== 'Escape') return;
         // Luker popups opened from the window sit above it and handle their own Escape.
         if (!layer.contains(e.target) && e.target !== document.body) return;
+        if (shouldBlockEscapeClose(e.target)) return;
         e.stopPropagation();
         if (ui.modal) return ui.modal.querySelector('[data-r="0"]')?.click();
         if (ui.hasPopover) return ui.closePopovers();
@@ -503,6 +506,11 @@ export function mountLukerWindow({ label, create, onClosed }) {
         closedOnce = true;
         ui.destroy();
         document.removeEventListener('keydown', onKey, true);
+        layer.setAttribute('closing', '');
+        if (layer.hasAttribute('open')) {
+            layer.close();
+        }
+        syncToastContainerForDialogs();
         layer.remove();
         onClosed?.();
         resolveClosed();
@@ -519,6 +527,7 @@ export function mountLukerWindow({ label, create, onClosed }) {
     makeDraggable(win, root);
     document.body.append(layer);
     layer.showModal();
+    syncToastContainerForDialogs();
     ui.render();
     win.focus();
     return { ui, win, closed, close };

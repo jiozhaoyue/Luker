@@ -92,7 +92,16 @@ runtime.catalog -> agent.tools
 
 编排器可以限制每个 Agent 能看到哪些 Skill。运行时把可见 Skill 的名称和描述作为一份简短目录注入 Agent 的上下文，Agent 需要正文时再按名称读取。它只能读取可见范围内的 Skill，无法越过限制。
 
-Director 的默认配置已经为不同 Agent 绑定好各自的 Skill。其他模式默认让 Agent 看到全部已安装 Skill，可以在编排编辑器里收紧。
+Director 的默认配置已经为不同 Agent 绑定好各自的 Skill。其他模式默认让 Agent 看到全部已安装 Skill，可以在**工作台 → 编排**里收紧。
+
+## 写入入口
+
+面向用户的写入入口：
+
+- **工作台 → 编排 → 准备阶段中的 Skill 管理** —— 安装、编辑、改名、迁移作用域与删除。
+- **内嵌 Skill 编辑器** —— 浏览文件树并以 Markdown 编辑器修改 `SKILL.md` 与子文件。
+- **导入 / 导出** —— 导出预设或角色卡时附带对应 Skill，导入时安装附带的 Skill。详见 [Skill 管理](/zh-CN/features/skills/management)。
+- **工作台 AI 迭代** —— 让工作台 AI 将写作规则抽取为 Skill 时，自动创建 Skill 并同步更新该 agent 的系统提示词。
 
 ## 出厂 Skill
 

@@ -3,15 +3,19 @@
 
 package com.luker.app
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Debug
 import androidx.core.content.FileProvider
 import androidx.webkit.WebViewCompat
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,9 +59,11 @@ object LukerDiagnosticsExporter {
         ZipOutputStream(FileOutputStream(zipFile).buffered()).use { zip ->
             writeEntry(zip, "summary.txt", summary.toByteArray(Charsets.UTF_8))
 
-            val bootstrapLog = LukerRuntimeManager.bootstrapLogFile(context)
-            if (bootstrapLog.isFile) {
-                writeFileEntry(zip, "bootstrap.log", bootstrapLog, tail = MAX_BOOTSTRAP_LOG_BYTES)
+            if (!BuildConfig.IS_LITE) {
+                val bootstrapLog = LukerRuntimeManager.bootstrapLogFile(context)
+                if (bootstrapLog.isFile) {
+                    writeFileEntry(zip, "bootstrap.log", bootstrapLog, tail = MAX_BOOTSTRAP_LOG_BYTES)
+                }
             }
 
             for (file in collectCrashReportsFromFilesDir(context)) {
@@ -70,14 +76,25 @@ object LukerDiagnosticsExporter {
                 writeEntry(zip, "crashes/exit-history.txt", exitHistory.toByteArray(Charsets.UTF_8))
             }
 
-            for (file in LukerRuntimeManager.listNodeDiagnosticArtifacts(context)) {
-                writeFileEntry(zip, "node/${file.name}", file)
+            if (!BuildConfig.IS_LITE) {
+                for (file in LukerRuntimeManager.listNodeDiagnosticArtifacts(context)) {
+                    writeFileEntry(zip, "node/${file.name}", file)
+                }
+
+                fetchLocalNodeMemoryJson()?.let { memoryJson ->
+                    writeEntry(zip, "node/memory.json", memoryJson)
+                }
             }
 
             val trail = runCatching { LukerDebugTrail.readPersisted() }.getOrDefault("")
                 .ifEmpty { runCatching { LukerDebugTrail.dumpAll() }.getOrDefault("") }
             writeEntry(zip, "debug-trail.txt", trail.toByteArray(Charsets.UTF_8))
             LukerDebugTrail.rotatedTrailFile()?.let { writeFileEntry(zip, "debug-trail.old.log", it) }
+
+            val startupSnapshot = runCatching { LukerStartupDiagnostics.readSnapshot() }.getOrNull()
+            if (!startupSnapshot.isNullOrEmpty()) {
+                writeEntry(zip, LukerStartupDiagnostics.FILE_NAME, startupSnapshot.toByteArray(Charsets.UTF_8))
+            }
 
             val currentLogcat = LukerLogcatTail.currentLogFile(context)
             if (currentLogcat.isFile) {
@@ -88,26 +105,28 @@ object LukerDiagnosticsExporter {
                 writeFileEntry(zip, "logcat/last.log", lastLogcat)
             }
 
-            runCatching { addCdpEntries(zip) }
+            runCatching { addCdpEntries(context, zip) }
                 .onFailure {
                     writeEntry(zip, "cdp/error.txt", ("CDP snapshot error: ${it.message ?: it.javaClass.simpleName}").toByteArray(Charsets.UTF_8))
                 }
         }
 
+        val appLabel = if (BuildConfig.IS_LITE) "Luker Lite" else "Luker"
         val authority = context.packageName + FILE_PROVIDER_AUTHORITY_SUFFIX
         val shareUri = FileProvider.getUriForFile(context, authority, zipFile)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
             putExtra(Intent.EXTRA_STREAM, shareUri)
-            putExtra(Intent.EXTRA_SUBJECT, "Luker diagnostics ($timestamp)")
+            putExtra(Intent.EXTRA_SUBJECT, "$appLabel diagnostics ($timestamp)")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return ExportResult(zip = zipFile, shareUri = shareUri, intent = intent)
     }
 
-    private fun buildSummary(context: Context): String {
+    internal fun buildSummary(context: Context): String {
+        val appLabel = if (BuildConfig.IS_LITE) "Luker Lite" else "Luker"
         val sb = StringBuilder()
-        sb.append("Luker diagnostics bundle\n")
+        sb.append("$appLabel diagnostics bundle\n")
         sb.append("generatedAt=").append(
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
         ).append('\n')
@@ -115,6 +134,16 @@ object LukerDiagnosticsExporter {
         sb.append("android=").append(Build.VERSION.RELEASE)
             .append(" (sdk=").append(Build.VERSION.SDK_INT).append(")\n")
         sb.append("package=").append(context.packageName).append('\n')
+        val selection = LukerEndpointConfig.load(context)
+        val flavor = if (BuildConfig.IS_LITE) "lite" else "full"
+        val endpointMode = when {
+            BuildConfig.IS_LITE -> if (selection.hasConfiguredEndpoint) "custom" else "unconfigured"
+            selection.usesDefaultLocalRuntime -> "local"
+            else -> "custom"
+        }
+        sb.append("flavor=").append(flavor).append('\n')
+        sb.append("endpointMode=").append(endpointMode).append('\n')
+        sb.append("endpoint=").append(selection.resolveBaseUrlOrNull() ?: "<unconfigured>").append('\n')
         runCatching {
             val pkg = context.packageManager.getPackageInfo(context.packageName, 0)
             sb.append("versionName=").append(pkg.versionName ?: "<unknown>")
@@ -142,6 +171,31 @@ object LukerDiagnosticsExporter {
         val crashSnap = File(context.filesDir, LukerCdpCollector.CRASH_SNAPSHOT_FILE_NAME)
         sb.append("cdpCrashSnapshots=").append(if (crashSnap.isFile) 1 else 0).append('\n')
         sb.append('\n')
+        sb.append("--- process memory ---\n")
+        runCatching {
+            val memInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memInfo)
+            sb.append("pssKb=total:").append(memInfo.totalPss)
+                .append(", dalvik:").append(memInfo.dalvikPss)
+                .append(", native:").append(memInfo.nativePss)
+                .append(", other:").append(memInfo.otherPss).append('\n')
+            val rt = Runtime.getRuntime()
+            sb.append("jvmHeapBytes=used:").append(rt.totalMemory() - rt.freeMemory())
+                .append(", total:").append(rt.totalMemory())
+                .append(", max:").append(rt.maxMemory()).append('\n')
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val sysMem = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(sysMem)
+                sb.append("systemMemoryBytes=avail:").append(sysMem.availMem)
+                    .append(", total:").append(sysMem.totalMem)
+                    .append(", threshold:").append(sysMem.threshold)
+                    .append(", lowMemory:").append(sysMem.lowMemory).append('\n')
+            }
+        }.onFailure {
+            sb.append("processMemory=<error: ").append(it.message ?: it.javaClass.simpleName).append(">\n")
+        }
+        sb.append('\n')
         sb.append("--- runtime diagnostics ---\n")
         runCatching { sb.append(LukerRuntimeManager.collectDiagnostics(context)) }
             .onFailure { sb.append("<failed: ").append(it.message).append('>') }
@@ -164,13 +218,48 @@ object LukerDiagnosticsExporter {
         }
     }
 
+    private fun fetchLocalNodeMemoryJson(): ByteArray? {
+        if (BuildConfig.IS_LITE || !LukerRuntimeManager.isNodeRunningSafe()) {
+            return null
+        }
+        return runCatching {
+            val conn = (URL("${LukerRuntimeManager.SERVER_URL}/api/debug/capture/memory").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1500
+                readTimeout = 1500
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                if (conn.responseCode in 200..299) {
+                    conn.inputStream.use { it.readBytes() }
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
     private fun writeEntry(zip: ZipOutputStream, name: String, bytes: ByteArray) {
         zip.putNextEntry(ZipEntry(name))
         zip.write(bytes)
         zip.closeEntry()
     }
 
-    private fun addCdpEntries(zip: ZipOutputStream) {
+    internal fun collectLatestTraceFile(cdpDir: File): File? {
+        if (!cdpDir.isDirectory) return null
+        return cdpDir.listFiles { f ->
+            f.isFile &&
+                f.name.startsWith("luker-trace-") &&
+                f.name.endsWith(".json") &&
+                f.length() > 0L
+        }?.maxWithOrNull(
+            compareBy<File> { it.lastModified() }.thenBy { it.name },
+        )
+    }
+
+    private fun addCdpEntries(context: Context, zip: ZipOutputStream) {
         val (current, bytesLimit) = LukerCdpCollector.snapshotForExport()
         if (current != null && current.isFile && bytesLimit > 0L) {
             zip.putNextEntry(ZipEntry("cdp/current.jsonl"))
@@ -190,6 +279,10 @@ object LukerDiagnosticsExporter {
         val last = LukerCdpCollector.lastRingFile()
         if (last != null && last.isFile) {
             writeFileEntry(zip, "cdp/last.jsonl", last)
+        }
+        val latestTrace = collectLatestTraceFile(File(context.filesDir, LukerCdpCollector.CDP_DIR_NAME))
+        if (latestTrace != null && latestTrace.isFile) {
+            writeFileEntry(zip, "cdp/${latestTrace.name}", latestTrace)
         }
     }
 

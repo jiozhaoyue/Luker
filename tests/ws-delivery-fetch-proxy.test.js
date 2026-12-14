@@ -116,4 +116,260 @@ describe('installFetchProxy', () => {
         await window.fetch(PROXY_URL, { method: 'POST', headers: {}, body: '{}' });
         expect(capturedOptions.timeoutMs).toBe(0);
     });
+
+    test('defaults content-type to application/json for non-streaming requests when head omits content-type', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        expect(resp.headers.get('content-type')).toBe('application/json; charset=utf-8');
+    });
+
+    test('defaults content-type to text/event-stream for streaming requests when head omits content-type', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        installFetchProxy(mockDelivery, { originalFetch });
+        const streamResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: true }),
+        });
+        expect(streamResp.headers.get('content-type')).toBe('text/event-stream; charset=utf-8');
+
+        delete window.__lukerFetchProxyDisposer;
+        installFetchProxy(mockDelivery, { originalFetch });
+        const legacyStreamingResp = await window.fetch('/api/backends/kobold/generate', {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ streaming: true }),
+        });
+        expect(legacyStreamingResp.headers.get('content-type')).toBe('text/event-stream; charset=utf-8');
+    });
+
+    test('preserves explicit content-type supplied by head headers', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        mockDelivery.subscribe.mockImplementation(() => ({
+            stream: new ReadableStream({ start(c) { c.close(); } }),
+            headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'image/png' } }),
+            unsubscribe: jest.fn(),
+        }));
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch('/api/sd/generate', {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ prompt: 'scenic landscape' }),
+        });
+        expect(resp.headers.get('content-type')).toBe('image/png');
+    });
+
+    test('surfaces WS meta frames via getLukerResponseMeta and onLukerResponseMeta without mutating response.body', async () => {
+        const {
+            installFetchProxy,
+            getLukerResponseMeta,
+            onLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        let closeStream = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            const encoder = new TextEncoder();
+            return {
+                stream: new ReadableStream({
+                    start(c) {
+                        c.enqueue(encoder.encode('{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}'));
+                        closeStream = () => c.close();
+                    },
+                }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        const observed = [];
+        onLukerResponseMeta(resp, (m) => observed.push(m));
+        capturedOnMeta({ generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' });
+        closeStream();
+
+        const rawText = await resp.text();
+        expect(rawText).toBe('{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}');
+        expect(rawText).not.toContain('"luker"');
+        expect(getLukerResponseMeta(resp)).toEqual({
+            generation_id: 'test-uuid-fixed',
+            persisted: true,
+            status: 'completed',
+        });
+        expect(observed).toEqual([
+            { generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' },
+        ]);
+    });
+
+    test('resolves WS metadata via forwarded response headers when an outer fetch wrapper constructs a new Response', async () => {
+        const {
+            installFetchProxy,
+            getLukerResponseMeta,
+            onLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            return {
+                stream: new ReadableStream({ start(c) { c.close(); } }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        installFetchProxy(mockDelivery, { originalFetch });
+        const innerResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: {},
+            body: JSON.stringify({ stream: false }),
+        });
+        const wrappedResp = new Response('{"wrapped":true}', {
+            status: innerResp.status,
+            headers: innerResp.headers,
+        });
+        const observed = [];
+        onLukerResponseMeta(wrappedResp, (m) => observed.push(m));
+        capturedOnMeta({ generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' });
+
+        expect(getLukerResponseMeta(wrappedResp)).toEqual({
+            generation_id: 'test-uuid-fixed',
+            persisted: true,
+            status: 'completed',
+        });
+        expect(observed).toEqual([
+            { generation_id: 'test-uuid-fixed', persisted: true, status: 'completed' },
+        ]);
+    });
+
+    test('correlates WS metadata via bindLukerResponseMeta and explicit requestId when an outer fetch wrapper strips all custom headers', async () => {
+        const {
+            installFetchProxy,
+            bindLukerResponseMeta,
+            getLukerResponseMeta,
+            onLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            return {
+                stream: new ReadableStream({ start(c) { c.close(); } }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        installFetchProxy(mockDelivery, { originalFetch });
+
+        // Simulate an outer fetch wrapper that strips custom request & response headers
+        const proxied = window.fetch;
+        window.fetch = async (url, init) => {
+            const innerResp = await proxied(url, {
+                method: init?.method,
+                body: init?.body,
+                headers: { 'content-type': 'application/json' },
+            });
+            return new Response('{"wrapped":true}', {
+                status: innerResp.status,
+                headers: { 'content-type': 'application/json' },
+            });
+        };
+
+        const jobId = 'corr-job-42';
+        const wrappedResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: { 'x-luker-request-id': jobId },
+            body: JSON.stringify({ stream: false, luker_generation: { job_id: jobId } }),
+        });
+
+        expect(wrappedResp.headers.get('x-luker-request-id')).toBeNull();
+        expect(wrappedResp.headers.get('x-luker-generation-id')).toBeNull();
+        expect(bindLukerResponseMeta(wrappedResp, 'nonexistent-job')).toBe(false);
+        expect(bindLukerResponseMeta(wrappedResp, jobId)).toBe(true);
+        // Before WS meta arrives, lookup still returns null (never fabricates metadata)
+        expect(getLukerResponseMeta(wrappedResp)).toBeNull();
+
+        const observed = [];
+        onLukerResponseMeta(wrappedResp, (m) => observed.push(m));
+        capturedOnMeta({
+            generation_id: jobId,
+            plain_text_function_call: { enabled: true, status: 'parsed', displayText: 'ok', toolCalls: [] },
+        });
+
+        expect(getLukerResponseMeta(wrappedResp)).toEqual({
+            generation_id: jobId,
+            plain_text_function_call: { enabled: true, status: 'parsed', displayText: 'ok', toolCalls: [] },
+        });
+        expect(observed).toHaveLength(1);
+
+        // Also works directly via explicit requestId on an unbound Response without headers
+        const unboundResp = new Response('{"unbound":true}', { status: 200 });
+        expect(getLukerResponseMeta(unboundResp, jobId)?.plain_text_function_call?.status).toBe('parsed');
+    });
+
+    test('honors caller-supplied x-luker-request-id header when body omits luker_generation.job_id', async () => {
+        const { installFetchProxy } = await import('../public/scripts/ws-delivery.js');
+        installFetchProxy(mockDelivery, { originalFetch });
+        const resp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: { 'X-Luker-Request-Id': 'caller-header-id' },
+            body: JSON.stringify({ stream: false }),
+        });
+        expect(mockDelivery.subscribe).toHaveBeenCalledWith('caller-header-id', expect.any(Object), expect.any(Object));
+        expect(resp.headers.get('x-luker-request-id')).toBe('caller-header-id');
+        // Ensure no duplicate differently-cased x-luker-request-id key was forwarded
+        const forwardedHeaders = originalFetch.mock.calls[0][1].headers;
+        const matchingKeys = Object.keys(forwardedHeaders).filter(k => k.toLowerCase() === 'x-luker-request-id');
+        expect(matchingKeys).toEqual(['x-luker-request-id']);
+        expect(forwardedHeaders['x-luker-request-id']).toBe('caller-header-id');
+    });
+
+    test('retains client correlation alias when server echoes a different x-luker-generation-id', async () => {
+        const {
+            installFetchProxy,
+            bindLukerResponseMeta,
+            getLukerResponseMeta,
+        } = await import('../public/scripts/ws-delivery.js');
+        let capturedOnMeta = null;
+        mockDelivery.subscribe.mockImplementation((_id, _headers, opts) => {
+            capturedOnMeta = opts.onMeta;
+            return {
+                stream: new ReadableStream({ start(c) { c.close(); } }),
+                headPromise: Promise.resolve({ status: 200, headers: { 'content-type': 'application/json' } }),
+                unsubscribe: jest.fn(),
+            };
+        });
+        originalFetch.mockResolvedValueOnce(
+            new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'x-luker-generation-id': 'server-canonical-id' },
+            }),
+        );
+        installFetchProxy(mockDelivery, { originalFetch });
+        const proxied = window.fetch;
+        window.fetch = async (url, init) => {
+            const inner = await proxied(url, init);
+            return new Response('{}', { status: inner.status, headers: { 'content-type': 'application/json' } });
+        };
+
+        const wrappedResp = await window.fetch(PROXY_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ stream: false, luker_generation: { job_id: 'client-alias-id' } }),
+        });
+
+        expect(mockDelivery.subscribe).toHaveBeenCalledWith('server-canonical-id', expect.any(Object), expect.any(Object));
+        expect(bindLukerResponseMeta(wrappedResp, 'client-alias-id')).toBe(true);
+        capturedOnMeta({ generation_id: 'server-canonical-id', status: 'completed' });
+        expect(getLukerResponseMeta(wrappedResp)).toEqual({
+            generation_id: 'server-canonical-id',
+            status: 'completed',
+        });
+    });
 });

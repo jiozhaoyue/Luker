@@ -26,33 +26,33 @@
  *     so downstream code (e.g. the Save To Character Override summary
  *     popup that flags unembedded preset references) can distinguish
  *     card-embedded vs local-global vs unknown references without
- *     another round trip. Both entry points delegate to the pure
- *     `resolveCardFirstPresetName` helper in `agent-preset-resolver.js`
- *     — that same helper is what director-runtime / director-tools
+ *     another round trip. `resolveOrchestrationAgentApiPresetName`
+ *     delegates to `resolveCardFirstPresetName` and
+ *     `resolveOrchestrationAgentPromptPresetName` delegates to
+ *     `resolveModeAwarePromptPreset` in `agent-preset-resolver.js` —
+ *     those same helpers are what director-runtime / director-tools
  *     call so all three orchestrator modes share one resolution path.
- *   - AI-build routing prompt builders (`buildAgentApiRoutingPromptData`,
- *     `buildAgentPromptPresetRoutingPromptData`) that surface the available
- *     profiles + global defaults to the AI builder so it can pick a route
- *   - `<select>` option renderers (`renderConnectionProfileOptions`,
- *     `renderOpenAIPresetOptions`) and the `refreshOpenAIPresetSelectors`
- *     DOM helper used by the editor popup to repopulate selects when
- *     settings change
+ *   - Routing data for the iteration studio (`buildAgentApiRoutingPromptData`,
+ *     `buildAgentPromptPresetRoutingPromptData`, combined by
+ *     `readAgentPresetRouting`): the available profiles, preset names and
+ *     global defaults the `luker_orch_list_preset_routing` tool returns
+ *   - `<select>` option renderer (`renderConnectionProfileOptions`)
  *
  * The async `resolveOrchestrationRuntimeWorldInfo` lives here too — it
  * pre-resolves the runtime world-info snapshot once per dispatch so
  * callers can pass the same object to every retry of `generateTask`
  * without re-simulating world info each attempt.
- *
- * `escapeHtml` is duplicated as a private helper to keep this module
- * portable. main.js owns the canonical copy; both will collapse into a
- * shared `html-utils.js` helper if/when more modules want it.
  */
 
 const extension_settings = Luker.getContext().extensionSettings;
-import { getChatCompletionConnectionProfiles } from '../connection-manager/profile-resolver.js';
+import {
+    getOpenAIPresetNames,
+    renderConnectionProfileOptions as renderSharedConnectionProfileOptions,
+} from '../../lens-shared/preset-selectors.js';
 import { throwIfAborted } from './abort-utils.js';
 import { i18n } from './i18n.js';
-import { resolveCardFirstPresetName } from './agent-preset-resolver.js';
+import { resolveCardFirstPresetName, resolveModeAwarePromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
+import { BUILTIN_PRESET_REFS, CURRENT_PRESET_SENTINEL } from '../../lib/builtin-presets.js';
 import {
     hasEffectiveRuntimeWorldInfo,
     normalizeRuntimeWorldInfo,
@@ -87,77 +87,10 @@ function listCardBoundPresets(character) {
 
 const MODULE_NAME = 'orchestrator';
 
-function escapeHtml(value) {
-    return String(value ?? '')
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll('\'', '&#39;');
-}
-
-export function getOpenAIPresetNames(context) {
-    const manager = context?.getPresetManager?.('openai');
-    if (!manager || typeof manager.getAllPresets !== 'function') {
-        return [];
-    }
-    const names = manager.getAllPresets();
-    if (!Array.isArray(names)) {
-        return [];
-    }
-    return [...new Set(names.map(name => String(name || '').trim()).filter(Boolean))];
-}
-
-export function renderOpenAIPresetOptions(context, selectedName = '', emptyLabel = i18n('(Current preset)')) {
-    const selected = String(selectedName || '').trim();
-    const globalNames = getOpenAIPresetNames(context);
-    const character = context?.characters?.[context?.characterId];
-    const cardList = character ? listCardBoundPresets(character) : [];
-
-    // Group card-bound presets under a dedicated <optgroup> above the
-    // local global list.  When the same name exists in both, mark only
-    // ONE <option selected> (browsers select the last `selected` in DOM
-    // order otherwise) and prefer the card-bound entry so the visual
-    // selection matches the card-first resolve rule used at generation
-    // time.
-    const cardHasSelected = selected && cardList.some(p => p.name === selected);
-
-    // getOpenAIPresetNames reads from the main preset selector's DOM,
-    // which includes the card-bound ghost options prepended at chat load
-    // (see openai.js:upsertCharacterBoundRuntimeOptions). Dropping those
-    // names from the "Local global" optgroup keeps the two groups mutually
-    // exclusive — otherwise a card-embedded preset appears twice in this
-    // selector (once under Card-bound, once under Local global).
-    const cardNameSet = new Set(cardList.map(p => p.name));
-    const localOnlyNames = globalNames.filter(name => !cardNameSet.has(name));
-
-    const options = [`<option value="">${escapeHtml(String(emptyLabel || i18n('(Current preset)')))}</option>`];
-
-    if (cardList.length > 0) {
-        const cardOptionsHtml = cardList.map((p) => {
-            const isSelected = cardHasSelected && p.name === selected;
-            const label = p.isDefault ? `${p.name} (${i18n('Default')})` : p.name;
-            return `<option value="${escapeHtml(p.name)}"${isSelected ? ' selected' : ''}>${escapeHtml(label)}</option>`;
-        }).join('');
-        options.push(`<optgroup label="${escapeHtml(i18n('Card-bound'))}">${cardOptionsHtml}</optgroup>`);
-    }
-
-    if (localOnlyNames.length > 0) {
-        const globalOptionsHtml = localOnlyNames.map((name) => {
-            const isSelected = !cardHasSelected && name === selected;
-            return `<option value="${escapeHtml(name)}"${isSelected ? ' selected' : ''}>${escapeHtml(name)}</option>`;
-        }).join('');
-        options.push(`<optgroup label="${escapeHtml(i18n('Local global'))}">${globalOptionsHtml}</optgroup>`);
-    }
-
-    if (selected && !cardHasSelected && !localOnlyNames.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
+export { getOpenAIPresetNames };
 
 export function getConnectionProfiles() {
-    return getChatCompletionConnectionProfiles();
+    return Luker.getContext().connectionProfiles.list();
 }
 
 export function sanitizeConnectionProfileName(value = '') {
@@ -188,7 +121,7 @@ export function getPresetPromptPresetName(preset = null) {
     );
 }
 
-export function sanitizeConnectionProfilesForAiPrompt(profiles = getConnectionProfiles()) {
+function sanitizeConnectionProfilesForAiPrompt(profiles = getConnectionProfiles()) {
     return (Array.isArray(profiles) ? profiles : [])
         .map((profile) => {
             const name = sanitizeConnectionProfileName(profile?.name);
@@ -220,8 +153,8 @@ export function sanitizeConnectionProfilesForAiPrompt(profiles = getConnectionPr
  * `getOpenAIPresetNames` reads the flat DOM which includes card-bound
  * ghost options (see openai.js:upsertCharacterBoundRuntimeOptions),
  * so we subtract the card set to derive the local-global-only list —
- * mirrors the split used by `renderOpenAIPresetOptions` and the
- * `getLocalPresetNames` helper in manage-bound-presets-dialog.js.
+ * mirrors the split used by the `getLocalPresetNames` helper in
+ * manage-bound-presets-dialog.js.
  *
  * @param {object} context Luker context
  * @returns {{local_global: string[], card_bound: string[]}}
@@ -249,14 +182,35 @@ export function buildAgentPromptPresetRoutingPromptData(context, settings = exte
     const split = sanitizeOpenAIPresetNamesForAiPrompt(context);
     return {
         global_orchestration_prompt_preset: sanitizePromptPresetName(settings?.llmNodePresetName || ''),
-        empty_value_behavior: 'Empty promptPresetName falls back to the global orchestration chat completion preset. If that is also empty, runtime uses the current chat completion preset configuration.',
+        empty_value_behavior: `Empty promptPresetName inherits the global orchestration chat completion preset. If that is also empty, runtime uses the built-in preset for the active mode: ${BUILTIN_PRESET_REFS.agentDirector} in director mode, or ${BUILTIN_PRESET_REFS.pluginOnly} in single/spec/agenda/loop modes. Use ${CURRENT_PRESET_SENTINEL} to follow the user's active main chat completion preset.`,
         default_policy: 'Do not set planner/agent promptPresetName unless the user explicitly asks for a specific chat completion preset route for that planner or agent.',
+        available_builtin_chat_completion_presets: [
+            BUILTIN_PRESET_REFS.pluginOnly,
+            BUILTIN_PRESET_REFS.agentDirector,
+        ],
+        current_preset_sentinel: CURRENT_PRESET_SENTINEL,
         // Split by origin so the AI can reason about scope. Card-bound
         // names only resolve on the currently active character card and
         // travel with the card on export; local-global names live in the
         // user's preset library and are safe to reference from any card.
         available_local_global_chat_completion_presets: split.local_global,
         available_card_bound_chat_completion_presets: split.card_bound,
+    };
+}
+
+/**
+ * Result of the iteration studio's `luker_orch_list_preset_routing` tool:
+ * the API and prompt-preset routing data, computed on every call from the
+ * live settings and the active character card.
+ *
+ * @param {object} context Luker context
+ * @param {object} [settings] orchestrator settings slot
+ * @returns {{api: object, prompt: object}}
+ */
+export function readAgentPresetRouting(context, settings = extension_settings[MODULE_NAME]) {
+    return {
+        api: buildAgentApiRoutingPromptData(settings),
+        prompt: buildAgentPromptPresetRoutingPromptData(context, settings),
     };
 }
 
@@ -289,68 +243,72 @@ export function buildAgentPromptPresetRoutingPromptData(context, settings = exte
  *        e.g. Save To Character Override detection)
  * @returns {{name: string, preset: object|null, origin: 'card'|'global'|null} | null}
  */
-export function resolveOrchestrationAgentApiPresetName(settings, preset = null, characterOverride = null) {
+/**
+ * 解析编排节点使用的 API 连接配置名。
+ * 默认按 `role: 'auxiliary'` 接入 `context.resolveTaskAi`，留空时自动继承全局后台辅助模型；
+ * 若显式传入 `role: 'main'` 则保留主聊天模型。
+ *
+ * @param {object} settings 编排器设置
+ * @param {object|null} preset 节点配置
+ * @param {object|null} [characterOverride] 指定角色卡覆盖
+ * @param {{role?: 'auxiliary'|'main'}} [options]
+ * @returns {{name: string, preset: object|null, origin: 'builtin'|'card'|'global'|null} | null}
+ */
+export function resolveOrchestrationAgentApiPresetName(settings, preset = null, characterOverride = null, { role = 'auxiliary' } = {}) {
+    const ctx = getLukerContext();
     const character = getActiveCharacter(characterOverride);
-    const resolveByName = getLukerContext()?.character?.presets?.resolveByName;
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const routed = resolveOrchestratorTaskAi(ctx, {
+        role,
+        ownConnection: getPresetApiPresetName(preset),
+        pluginConnection: sanitizeConnectionProfileName(settings?.llmNodeApiPresetName || ''),
+    });
     return resolveCardFirstPresetName({
-        explicitName: getPresetApiPresetName(preset),
-        fallbackName: sanitizeConnectionProfileName(settings?.llmNodeApiPresetName || ''),
+        explicitName: routed?.apiPresetName || '',
+        fallbackName: '',
         character,
         resolveByName,
     });
 }
 
 /**
- * Same as `resolveOrchestrationAgentApiPresetName` for chat-completion
- * prompt presets — card-first resolution rooted at
- * `settings.llmNodePresetName` when the agent field is empty.
+ * 解析编排节点使用的对话补全预设名（角色卡优先 + 模式感知内置预设回退）：
+ * 按「节点显式设置 → 编排全局默认 `llmNodePresetName` → 全局后台预设 `auxiliaryPreset` → 模式默认内置预设」解析；
+ * 其中 director 模式默认回退到 `luker:builtin:agent-director`，其他模式默认回退到 `luker:builtin:plugin-only`。
  *
  * @param {object} settings
  * @param {object|null} preset
  * @param {object|null} [characterOverride]
- * @returns {{name: string, preset: object|null, origin: 'card'|'global'|null} | null}
+ * @param {{ mode?: string, role?: 'auxiliary'|'main' }} [options]
+ * @returns {{name: string, preset: object|null, origin: 'card'|'global'|'builtin'|'current'|null}}
  */
-export function resolveOrchestrationAgentPromptPresetName(settings, preset = null, characterOverride = null) {
+export function resolveOrchestrationAgentPromptPresetName(
+    settings,
+    preset = null,
+    characterOverride = null,
+    { mode = '', role = 'auxiliary' } = {},
+) {
+    const ctx = getLukerContext();
     const character = getActiveCharacter(characterOverride);
-    const resolveByName = getLukerContext()?.character?.presets?.resolveByName;
-    return resolveCardFirstPresetName({
+    const resolveByName = ctx?.character?.presets?.resolveByName;
+    const effectiveMode = String(mode || settings?.executionMode || '').trim();
+    const auxPreset = role === 'main'
+        ? ''
+        : sanitizePromptPresetName(ctx?.getExtensionApi?.('connection-manager')?.getState?.()?.auxiliaryPreset || '');
+    return resolveModeAwarePromptPreset({
         explicitName: getPresetPromptPresetName(preset),
-        fallbackName: sanitizePromptPresetName(settings?.llmNodePresetName || ''),
+        fallbackName: sanitizePromptPresetName(settings?.llmNodePresetName || '') || auxPreset,
+        mode: effectiveMode,
         character,
         resolveByName,
     });
 }
 
 export function renderConnectionProfileOptions(selectedName = '', emptyLabel = i18n('(Current API config)')) {
-    const selected = sanitizeConnectionProfileName(selectedName);
-    const names = getConnectionProfiles().map(profile => profile.name);
-    const options = [`<option value="">${escapeHtml(String(emptyLabel || i18n('(Current API config)')))}</option>`];
-    for (const name of names) {
-        options.push(`<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}</option>`);
-    }
-    if (selected && !names.includes(selected)) {
-        options.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} ${escapeHtml(i18n('(missing)'))}</option>`);
-    }
-    return options.join('');
-}
-
-export function refreshOpenAIPresetSelectors(root, context, settings, prefix = '') {
-    const selectorValues = [
-        ['luker_orch_llm_api_preset', settings.llmNodeApiPresetName],
-        ['luker_orch_llm_preset', settings.llmNodePresetName],
-        ['luker_orch_request_api_preset', settings.requestApiPresetName],
-        ['luker_orch_request_llm_preset', settings.requestLlmPresetName],
-    ];
-
-    for (const [baseId, value] of selectorValues) {
-        const select = root.find(`#${prefix}${baseId}`);
-        if (!select.length) {
-            continue;
-        }
-        const isConnectionSelector = baseId.endsWith('_api_preset');
-        select.html(isConnectionSelector ? renderConnectionProfileOptions(value) : renderOpenAIPresetOptions(context, value));
-        select.val(String(value || '').trim());
-    }
+    return renderSharedConnectionProfileOptions(getConnectionProfiles(), sanitizeConnectionProfileName(selectedName), {
+        emptyLabel: String(emptyLabel || i18n('(Current API config)')),
+        missingLabel: i18n('(missing)'),
+    });
 }
 
 export async function resolveOrchestrationRuntimeWorldInfo(context, settings, {
